@@ -2,6 +2,8 @@
 
 ## 0.5.0
 
+- Linux 补发 ARM64 AppImage，并为 x64 和 ARM64 提供 DEB、RPM 安装包。官网「下载 Linux 版」打开 GitHub Release 的附件列表。
+
 - 新增 Linux x64 AppImage，支持 PDF 阅读、批注、页面处理和打印。
 - Linux 版支持中英文切换和检查更新。新版 AppImage 下载完成后可手动替换。
 - 中英文官网新增 Linux 下载入口，发布流程统一上传三平台安装包及 SHA-256 校验文件。

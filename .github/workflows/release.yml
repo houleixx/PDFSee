@@ -6,6 +6,10 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      supplement_linux:
+        description: 为当前版本补发 Linux ARM64 AppImage、DEB 和 RPM
+        type: boolean
+        default: false
       arch:
         description: DMG 架构
         required: true
@@ -26,6 +30,7 @@ concurrency:
 jobs:
   release:
     name: macOS installer
+    if: ${{ !inputs.supplement_linux }}
     runs-on: macos-15
     timeout-minutes: 90
     outputs:
@@ -139,6 +144,7 @@ jobs:
 
   windows:
     name: Windows installer (x64)
+    if: ${{ !inputs.supplement_linux }}
     runs-on: windows-2025
     timeout-minutes: 30
     outputs:
@@ -195,11 +201,25 @@ jobs:
             release/SHA256SUMS-windows.txt
 
   linux:
-    name: Linux AppImage (x64)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      appimage_name: ${{ steps.version.outputs.appimage_name }}
+    name: Linux packages (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            script: package:linux
+            appimage_suffix: ''
+            deb_arch: amd64
+            rpm_arch: x86_64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            script: package:linux:arm64
+            appimage_suffix: '-arm64'
+            deb_arch: arm64
+            rpm_arch: aarch64
     steps:
       - uses: actions/checkout@v4
 
@@ -207,8 +227,12 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Resolve release version
+      - name: Resolve Linux package names
         id: version
+        env:
+          APPIMAGE_SUFFIX: ${{ matrix.appimage_suffix }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          RPM_ARCH: ${{ matrix.rpm_arch }}
         run: |
           set -euo pipefail
           VERSION=$(node -p 'require("./package.json").version')
@@ -216,20 +240,31 @@ jobs:
             echo '发布标签必须与 package.json 的版本一致。' >&2
             exit 1
           fi
-          echo "appimage_name=PDFSee-linux-$VERSION.AppImage" >> "$GITHUB_OUTPUT"
+          echo "appimage=PDFSee-linux-$VERSION$APPIMAGE_SUFFIX.AppImage" >> "$GITHUB_OUTPUT"
+          echo "deb=PDFSee-linux-$VERSION-$DEB_ARCH.deb" >> "$GITHUB_OUTPUT"
+          echo "rpm=PDFSee-linux-$VERSION-$RPM_ARCH.rpm" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          npm install --no-audit --no-fund
 
       - name: Test
         run: npm test
 
-      - name: Build AppImage
-        run: npm run package:linux
-
-      - name: Check AppImage and generate checksum
+      - name: Build AppImage, DEB and RPM
         env:
-          APPIMAGE_NAME: ${{ steps.version.outputs.appimage_name }}
+          PACKAGE_SCRIPT: ${{ matrix.script }}
+        run: npm run "$PACKAGE_SCRIPT"
+
+      - name: Verify Linux packages
+        env:
+          APPIMAGE_NAME: ${{ steps.version.outputs.appimage }}
+          DEB: ${{ steps.version.outputs.deb }}
+          RPM: ${{ steps.version.outputs.rpm }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          RPM_ARCH: ${{ matrix.rpm_arch }}
         run: |
           set -euo pipefail
           cd release
@@ -238,26 +273,32 @@ jobs:
           test -x squashfs-root/AppRun
           test -s squashfs-root/resources/app.asar
           grep -Eq '^MimeType=.*application/pdf;' squashfs-root/*.desktop
-          sha256sum "$APPIMAGE_NAME" > SHA256SUMS-linux.txt
-          sha256sum --check SHA256SUMS-linux.txt
+          test "$(dpkg-deb -f "$DEB" Architecture)" = "$DEB_ARCH"
+          test "$(rpm -qp --qf '%{ARCH}' "$RPM")" = "$RPM_ARCH"
 
-      - name: Upload Linux AppImage
+      - name: Upload Linux packages
         uses: actions/upload-artifact@v4
         with:
-          name: linux-installer
+          name: linux-${{ matrix.arch }}-installer
           if-no-files-found: error
           path: |
-            release/${{ steps.version.outputs.appimage_name }}
-            release/SHA256SUMS-linux.txt
+            release/${{ steps.version.outputs.appimage }}
+            release/${{ steps.version.outputs.deb }}
+            release/${{ steps.version.outputs.rpm }}
 
   publish:
-    name: Publish GitHub Release
+    name: Publish GitHub Release assets
     needs: [release, windows, linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled() && needs.linux.result == 'success' &&
+      ((startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' && needs.windows.result == 'success') ||
+      (inputs.supplement_linux && github.ref_name == github.event.repository.default_branch))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+
       - name: Download installers
         uses: actions/download-artifact@v5
         with:
@@ -266,24 +307,64 @@ jobs:
           path: release
 
       - name: Verify and publish installers
+        id: published
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           DMG_NAME: ${{ needs.release.outputs.dmg_name }}
           EXE_NAME: ${{ needs.windows.outputs.exe_name }}
-          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          SUPPLEMENT_LINUX: ${{ inputs.supplement_linux }}
         run: |
           set -euo pipefail
+          VERSION=$(node -p 'require("./package.json").version')
+          TAG="v$VERSION"
+          linux_additions=(
+            "PDFSee-linux-$VERSION-arm64.AppImage"
+            "PDFSee-linux-$VERSION-amd64.deb" "PDFSee-linux-$VERSION-arm64.deb"
+            "PDFSee-linux-$VERSION-x86_64.rpm" "PDFSee-linux-$VERSION-aarch64.rpm"
+          )
           cd release
-          test -s "$DMG_NAME"
-          test -s "$EXE_NAME"
-          test -s "$APPIMAGE_NAME"
-          cat SHA256SUMS-macos.txt SHA256SUMS-windows.txt SHA256SUMS-linux.txt > SHA256SUMS.txt
-          sha256sum --check SHA256SUMS.txt
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "PDFSee $GITHUB_REF_NAME" --generate-notes
+          for file in "${linux_additions[@]}"; do test -s "$file"; done
+
+          if [[ "$SUPPLEMENT_LINUX" == true ]]; then
+            # Keep the original release, installers and main checksum intact.
+            EXISTING=$(gh release view "$TAG" --json isDraft,isPrerelease,assets)
+            jq -e '.isDraft == false and .isPrerelease == false' <<< "$EXISTING" >/dev/null
+            digest_file=SHA256SUMS-linux.txt
+            for file in "${linux_additions[@]}"; do
+              if jq -e --arg name "$file" 'any(.assets[]; .name == $name)' <<< "$EXISTING" >/dev/null; then
+                gh release download "$TAG" --pattern "$file" --clobber
+              else
+                gh release upload "$TAG" "$file"
+              fi
+            done
+            sha256sum "${linux_additions[@]}" > "$digest_file"
+            if jq -e --arg name "$digest_file" 'any(.assets[]; .name == $name)' <<< "$EXISTING" >/dev/null; then
+              gh release download "$TAG" --pattern "$digest_file" --clobber
+              sha256sum --check "$digest_file"
+            else
+              gh release upload "$TAG" "$digest_file"
+            fi
+            DMG_NAME="PDFSee-macos-$VERSION.dmg"
+            EXE_NAME="PDFSee-windows-$VERSION.exe"
+          else
+            test "$TAG" = "$GITHUB_REF_NAME"
+            x64_appimage="PDFSee-linux-$VERSION.AppImage"
+            test -s "$x64_appimage"
+            cat SHA256SUMS-macos.txt SHA256SUMS-windows.txt > SHA256SUMS.txt
+            sha256sum "$x64_appimage" "${linux_additions[@]}" >> SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+            assets=("$DMG_NAME" "$EXE_NAME" "$x64_appimage" "${linux_additions[@]}" SHA256SUMS.txt)
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "${assets[@]}" --clobber
+            else
+              gh release create "$TAG" "${assets[@]}" --verify-tag --title "PDFSee $TAG" --generate-notes
+            fi
           fi
-          gh release upload "$GITHUB_REF_NAME" "$DMG_NAME" "$EXE_NAME" "$APPIMAGE_NAME" SHA256SUMS.txt --clobber
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "dmg_name=$DMG_NAME" >> "$GITHUB_OUTPUT"
+          echo "exe_name=$EXE_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Check out website branch
         uses: actions/checkout@v5
@@ -295,9 +376,9 @@ jobs:
         working-directory: website-source
         env:
           WEBSITE_BRANCH: ${{ github.event.repository.default_branch }}
-          DMG_NAME: ${{ needs.release.outputs.dmg_name }}
-          EXE_NAME: ${{ needs.windows.outputs.exe_name }}
-          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          RELEASE_TAG: ${{ steps.published.outputs.tag }}
+          DMG_NAME: ${{ steps.published.outputs.dmg_name }}
+          EXE_NAME: ${{ steps.published.outputs.exe_name }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
@@ -305,12 +386,12 @@ jobs:
           for attempt in 1 2 3; do
             git fetch origin "refs/heads/$WEBSITE_BRANCH"
             git checkout --detach FETCH_HEAD
-            node scripts/update-website-downloads.cjs "$GITHUB_REF_NAME" "$DMG_NAME" "$EXE_NAME" "$APPIMAGE_NAME"
+            node scripts/update-website-downloads.cjs "$RELEASE_TAG" "$DMG_NAME" "$EXE_NAME" "PDFSee-linux-${RELEASE_TAG#v}.AppImage"
             if git diff --quiet -- website/index.html website/en/index.html; then
               exit 0
             fi
             git add -- website/index.html website/en/index.html
-            git commit -m "更新官网下载链接 $GITHUB_REF_NAME"
+            git commit -m "更新官网下载链接 $RELEASE_TAG"
             if git push origin "HEAD:refs/heads/$WEBSITE_BRANCH"; then
               exit 0
             fi

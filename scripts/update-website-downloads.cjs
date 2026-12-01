@@ -19,7 +19,8 @@ function isNewer(current) {
   return difference > 0n;
 }
 
-const base = 'https://github.com/houleixx/PDFSee/releases/download/';
+const releases = 'https://github.com/houleixx/PDFSee/releases';
+const base = releases + '/download/';
 const pages = ['index.html', 'en/index.html'].map(name => {
   const path = join(__dirname, '..', 'website', name);
   const html = readFileSync(path, 'utf8');
@@ -30,15 +31,18 @@ const pages = ['index.html', 'en/index.html'].map(name => {
   return { path, html, registered };
 });
 const hasNewerLinks = pages.some(({ registered }) => registered.some(([, url]) => {
-  if (!url.startsWith(base + 'v')) return false;
-  const current = url.slice(base.length + 1).split('/')[0];
+  const prefix = [base, releases + '/tag/'].find(prefix => url.startsWith(prefix + 'v'));
+  if (!prefix) return false;
+  const current = url.slice(prefix.length + 1).split('/')[0];
   return versionPattern.test(current) && isNewer(current);
 }));
 if (!hasNewerLinks) {
   for (const { path, html, registered } of pages) {
     let updated = html;
     for (const [match, url, platform] of registered) {
-      const target = `${base}${tag}/${installers[platform]}`;
+      const target = platform === 'linux'
+        ? `${releases}/tag/${tag}`
+        : `${base}${tag}/${installers[platform]}`;
       updated = updated.replace(match, match.replace(url, target));
     }
     if (updated !== html) writeFileSync(path, updated);

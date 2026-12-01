@@ -6,7 +6,7 @@
 
 网站目录 `website/` 直接作为 Cloudflare Pages 的构建输出目录。无需构建步骤。
 
-中英文首页的三个下载按钮使用 GitHub Release 安装包直链，首次发布 Linux 版前，Linux 按钮指向最新发布页。页面在首次绘制前判断平台，下载脚本再查询 GitHub 最新正式版本。查到对应安装包后会替换按钮地址，查询失败或缺少附件时继续使用 HTML 中的链接。GitHub Release 上传三个平台的安装包后，发布流程将新地址写入默认分支，由 Cloudflare Pages 更新网站。
+中英文首页的macOS 和 Windows 按钮使用 GitHub Release 安装包直链，Linux 按钮展开「其他平台下载」，按 x64 和 ARM64 列出 AppImage、DEB 和 RPM。页面在首次绘制前判断平台，下载脚本再查询 GitHub 最新正式版本。查到对应安装包后会替换按钮地址，查询失败或缺少附件时继续使用 HTML 中的链接。GitHub Release 上传安装包后，发布流程将新地址写入默认分支，由 Cloudflare Pages 更新网站。
 
 ## 问题反馈
 

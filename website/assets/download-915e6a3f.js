@@ -18,7 +18,9 @@
       const system = link.dataset.download;
       const name = `PDFSee-${system}-${version}.${extensions[system]}`;
       const url = `https://github.com/${repository}/releases/download/${tag}/${name}`;
-      if (assets.some(asset => asset.name === name && asset.browser_download_url === url)) link.href = url;
+      if (assets.some(asset => asset.name === name && asset.browser_download_url === url)) {
+        link.href = system === 'linux' ? `https://github.com/${repository}/releases/tag/${tag}` : url;
+      }
     }
   }).catch(() => {});
 })();

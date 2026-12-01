@@ -233,6 +233,8 @@
   "下载安装包": "Download installer",
   "稍后": "Later",
   "请通过系统软件包管理器安装 LibreOffice，然后重试转换。": "Install LibreOffice with your system package manager, then retry the conversion.",
+  "请在发布页下载对应架构的 DEB 或 RPM 安装包。": "Download the DEB or RPM package for your architecture from the release page.",
+  "打开发布页": "Open release page",
   "AppImage 将在后台下载，请手动替换当前版本。": "The AppImage will download in the background. Replace your current version manually.",
   "后台下载": "Download in background",
   "更新已下载，请关闭 PDFSee 后使用新的 AppImage。": "The update is ready. Close PDFSee before running the new AppImage.",

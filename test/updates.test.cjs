@@ -15,7 +15,8 @@ const arm = 'PDFSee-macos-1.10.0-arm64.dmg';
 const intel = 'PDFSee-macos-1.10.0-x64.dmg';
 const windows = 'PDFSee-windows-1.10.0.exe';
 const linux = 'PDFSee-linux-1.10.0.AppImage';
-const release = { tag_name: 'v1.10.0', assets: [arm, windows, intel, universal, linux].map(name => asset(name)) };
+const linuxArm = 'PDFSee-linux-1.10.0-arm64.AppImage';
+const release = { tag_name: 'v1.10.0', assets: [arm, windows, intel, universal, linux, linuxArm].map(name => asset(name)) };
 
 test('only a higher stable version offers an update', () => {
   assert.equal(selectUpdate(release, '1.9.99', 'darwin', 'arm64').version, '1.10.0');
@@ -38,9 +39,10 @@ test('selects the universal installer first and only falls back to a matching ar
   ] }, '1.0.0', 'darwin', 'arm64'), /没有适用于/);
 });
 
-test('selects the Linux AppImage only on x64', () => {
+test('selects the Linux AppImage for the matching architecture', () => {
   assert.equal(selectUpdate(release, '1.0.0', 'linux', 'x64').name, linux);
-  assert.throws(() => selectUpdate(release, '1.0.0', 'linux', 'arm64'), /没有适用于/);
+  assert.equal(selectUpdate(release, '1.0.0', 'linux', 'arm64').name, linuxArm);
+  assert.throws(() => selectUpdate({ ...release, assets: [asset(linux)] }, '1.0.0', 'linux', 'arm64'), /没有适用于/);
 });
 
 test('checks downloaded installer length and GitHub digest before use', async t => {
@@ -84,7 +86,7 @@ test('rate-limited API falls back to the latest release redirect and published c
 });
 
 const supported = ['darwin', 'win32'].includes(process.platform);
-const linuxX64 = process.platform === 'linux' && process.arch === 'x64';
+const supportedLinux = process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch);
 
 async function updaterFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'pdfsee-update-flow-'));
@@ -95,7 +97,7 @@ async function updaterFixture(t) {
   const opened = [];
   const state = { current: '1.9.0', release, choice: 1, offline: false };
   const dependencies = {
-    app: { getVersion: () => state.current, getPath: () => root, quit() {} },
+    app: { get isPackaged() { return !!state.packaged; }, getVersion: () => state.current, getPath: () => root, quit() {} },
     async show(options) {
       notices.push(options);
       return state.choice;
@@ -105,7 +107,8 @@ async function updaterFixture(t) {
         opened.push(await readFile(path));
         return '';
       },
-      showItemInFolder(path) { opened.push(path); }
+      showItemInFolder(path) { opened.push(path); },
+      async openExternal(url) { opened.push(url); }
     },
     net: { async fetch(url) {
       if (state.offline) throw new Error('offline');
@@ -168,17 +171,27 @@ test('accepted updates report download progress and clear the indicator after ha
   ]);
 });
 
-test('Linux downloads an executable AppImage and leaves installation to the user', { skip: !linuxX64 }, async t => {
+test('Linux downloads an executable AppImage and leaves installation to the user', { skip: !supportedLinux }, async t => {
   const { newUpdater, state, notices, downloads, progress, opened } = await updaterFixture(t);
   state.choice = 0;
   await newUpdater()();
   assert.equal(downloads.length, 1);
   assert.equal(notices[0].buttons[0], '后台下载');
   assert.equal(opened.length, 1);
-  assert.match(opened[0], /PDFSee-linux-1\.10\.0\.AppImage$/);
+  assert.ok(opened[0].endsWith(process.arch === 'arm64' ? linuxArm : linux));
   assert.deepEqual(await readFile(opened[0]), Buffer.alloc(100));
   assert.equal((await stat(opened[0])).mode & 0o777, 0o700);
   assert.equal(progress.at(-1), null);
+});
+
+test('Linux system packages link to the matching release page', { skip: !supportedLinux || !!process.env.APPIMAGE }, async t => {
+  const { newUpdater, state, notices, downloads, opened } = await updaterFixture(t);
+  state.choice = 0;
+  state.packaged = true;
+  await newUpdater()();
+  assert.equal(notices[0].buttons[0], '打开发布页');
+  assert.deepEqual(opened, ['https://github.com/houleixx/PDFSee/releases/tag/v1.10.0']);
+  assert.equal(downloads.length, 0);
 });
 
 test('startup network failures stay silent and manual failures are shown', async t => {

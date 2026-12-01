@@ -2,6 +2,8 @@
   "name": "pdfsee",
   "version": "0.5.0",
   "private": true,
+  "homepage": "https://pdfsee.pages.dev/",
+  "desktopName": "pdfsee.desktop",
   "description": "Local PDF reader and page tools",
   "main": "desktop/main.cjs",
   "scripts": {
@@ -10,7 +12,8 @@
     "package": "npm run build && electron-builder",
     "package:mac": "bash scripts/package-mac.sh",
     "package:win": "npm run package -- --win nsis --x64 --publish never",
-    "package:linux": "npm run package -- --linux AppImage --x64 --publish never",
+    "package:linux": "npm run package -- --linux --x64 --publish never '-c.appImage.artifactName=PDFSee-linux-${version}.${ext}'",
+    "package:linux:arm64": "npm run package -- --linux --arm64 --publish never",
     "test": "node --test"
   },
   "build": {
@@ -69,11 +72,19 @@
       "appimage": "1.0.3"
     },
     "linux": {
-      "target": "AppImage",
+      "target": ["AppImage", "deb", "rpm"],
+      "maintainer": "PDFSee contributors <houleixx@users.noreply.github.com>",
+      "syncDesktopName": true,
       "icon": "assets/PDFSee.png",
       "category": "Office",
       "mimeTypes": ["application/pdf"],
-      "artifactName": "PDFSee-linux-${version}.${ext}"
+      "artifactName": "PDFSee-linux-${version}-${arch}.${ext}"
+    },
+    "deb": {
+      "compression": "gz"
+    },
+    "rpm": {
+      "compression": "gzip"
     },
     "nsis": {
       "oneClick": false,

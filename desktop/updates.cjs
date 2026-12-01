@@ -33,6 +33,7 @@ function installerNames(version, platform, arch) {
   }
   if (platform === 'win32' && ['x64', 'arm64'].includes(arch)) return [`PDFSee-windows-${version}.exe`];
   if (platform === 'linux' && arch === 'x64') return [`PDFSee-linux-${version}.AppImage`];
+  if (platform === 'linux' && arch === 'arm64') return [`PDFSee-linux-${version}-arm64.AppImage`];
   return [];
 }
 
@@ -219,11 +220,13 @@ function createUpdater({ app, show, shell, net, getWindow, beginInstall, endInst
 
       if (automatic && !getWindow()) return;
       const isLinux = process.platform === 'linux';
+      const usesSystemPackage = isLinux && app.isPackaged && !process.env.APPIMAGE;
       const choice = await show({
         type: 'info', message: `发现 PDFSee ${update.version}`,
-        detail: isLinux ? 'AppImage 将在后台下载，请手动替换当前版本。'
+        detail: usesSystemPackage ? '请在发布页下载对应架构的 DEB 或 RPM 安装包。'
+          : isLinux ? 'AppImage 将在后台下载，请手动替换当前版本。'
           : `当前版本为 ${app.getVersion()}。安装包将在后台下载，安装时 PDFSee 可能会退出。`,
-        buttons: [isLinux ? '后台下载' : '后台下载并安装', '稍后', '忽略此版本'], defaultId: 0, cancelId: 1
+        buttons: [usesSystemPackage ? '打开发布页' : isLinux ? '后台下载' : '后台下载并安装', '稍后', '忽略此版本'], defaultId: 0, cancelId: 1
       });
       if (choice === 2) {
         await mkdir(root, { recursive: true });
@@ -231,6 +234,11 @@ function createUpdater({ app, show, shell, net, getWindow, beginInstall, endInst
         return;
       }
       if (choice !== 0) return;
+
+      if (usesSystemPackage) {
+        await shell.openExternal(`${releaseOrigin}/${repository}/releases/tag/v${update.version}`);
+        return;
+      }
 
       accepted = true;
       reportProgress({ version: update.version, phase: 'download', percent: null });

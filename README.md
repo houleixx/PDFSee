@@ -34,7 +34,7 @@ PDFSee 会在常见位置查找 LibreOffice。未找到时，macOS 和 Windows �
 
 安装后，或在 Linux 桌面环境中集成 AppImage 后，可在系统的「打开方式」里选择 PDFSee 作为默认 PDF 阅读器。macOS 上点击窗口的红色关闭按钮或按 `⌘W` 会退出应用，按 `⌘⇧W` 可单独关闭当前文档。
 
-应用启动后在后台检查 GitHub Releases 的正式版本。发现新版本时可选择后台下载、稍后处理或忽略此版本。忽略后，该版本不再提示，更高版本仍会提示。下载进度显示在窗口底部状态栏。也可以用 macOS「PDFSee」菜单或 Windows、Linux「帮助」菜单中的「检查更新…」手动查询。macOS 会优先选用通用包，已签名且有写入权限的安装可在校验后自动替换并重启，否则可在打开的磁盘映像中手动安装。Windows 会打开 NSIS 安装程序。Linux 会下载并校验新的 AppImage，关闭 PDFSee 后可手动换用。
+应用启动后在后台检查 GitHub Releases 的正式版本。发现新版本时可选择后台下载、稍后处理或忽略此版本。忽略后，该版本不再提示，更高版本仍会提示。下载进度显示在窗口底部状态栏。也可以用 macOS「PDFSee」菜单或 Windows、Linux「帮助」菜单中的「检查更新…」手动查询。macOS 会优先选用通用包，已签名且有写入权限的安装可在校验后自动替换并重启，否则可在打开的磁盘映像中手动安装。Windows 会打开 NSIS 安装程序。Linux 的 AppImage 版会下载并校验同架构的新包，关闭 PDFSee 后可手动换用。DEB 和 RPM 版会打开发布页，可下载同格式的新包。
 
 ## 测试与打包
 
@@ -46,7 +46,9 @@ npm test
 
 - 在 macOS 执行 `npm run package:mac`，生成当前架构的 Developer ID 签名 DMG。打包需要 Python 3、Swift 和 macOS 磁盘映像工具。脚本使用 dmgbuild 创建与 PicSee 一致的 Finder 布局和 Retina 背景。可传入 `-- --arm64`、`-- --x64` 或 `-- --universal` 指定架构。
 - 在 Windows 执行 `npm run package:win`，生成 x64 的 NSIS 安装程序 `PDFSee-windows-版本号.exe`。首次安装可在向导中选择安装目录，也可使用默认位置。
-- 在 Linux 执行 `npm run package:linux`，生成 x64 的 `PDFSee-linux-版本号.AppImage`。下载后赋予文件执行权限（例如 `chmod +x PDFSee-linux-0.5.0.AppImage`），再双击或从终端运行。
+- 在 Linux 安装 `rpm` 打包工具后，执行 `npm run package:linux`（x64）或 `npm run package:linux:arm64`（ARM64），生成 AppImage、DEB 和 RPM。官网「下载 Linux 版」打开 GitHub Release，可按架构和格式选择附件。
+  - AppImage 下载后需要赋予执行权限。例如 ARM64 执行 `chmod +x PDFSee-linux-0.5.0-arm64.AppImage`，再双击或从终端运行。
+  - Ubuntu 和 Debian 可用 `sudo apt install ./文件名.deb`，Fedora 可用 `sudo dnf install ./文件名.rpm`。
 
 打包产物输出到 `release/`。macOS 脚本默认使用钥匙串中与 PicSee 相同团队的 Developer ID Application 身份。使用其他团队时，可设置 `PDFSEE_MAC_TEAM_ID`。
 
