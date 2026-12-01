@@ -229,6 +229,7 @@ a {
 }
 
 .hero-actions {
+  container-type: inline-size;
   margin-top: 40px;
 }
 
@@ -240,6 +241,23 @@ a {
 
 .hero-ctas .btn-primary {
   padding-inline: 12px;
+}
+
+@container (max-width: 400px) {
+  html[lang="zh-CN"] .hero-ctas {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  html[lang="zh-CN"] .hero-ctas .btn-primary {
+    display: grid;
+    place-items: center;
+    font-size: 12px;
+    padding-inline: 6px;
+    text-align: center;
+    white-space: normal;
+  }
 }
 
 [data-download-platform="windows"] [data-download="windows"],
