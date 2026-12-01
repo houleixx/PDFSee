@@ -275,6 +275,11 @@ jobs:
           grep -Eq '^MimeType=.*application/pdf;' squashfs-root/*.desktop
           test "$(dpkg-deb -f "$DEB" Architecture)" = "$DEB_ARCH"
           test "$(rpm -qp --qf '%{ARCH}' "$RPM")" = "$RPM_ARCH"
+          rpm -qlp "$RPM" > rpm-files.txt
+          if grep -Eq '^/usr/lib(64)?/\.build-id/' rpm-files.txt; then
+            echo 'RPM 包含可能与其他 Electron 应用冲突的 build-id 链接。' >&2
+            exit 1
+          fi
 
       - name: Upload Linux packages
         uses: actions/upload-artifact@v4
