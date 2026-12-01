@@ -7,7 +7,7 @@ const version = tag?.startsWith('v') ? tag.slice(1) : '';
 if (!versionPattern.test(version) ||
     ![`PDFSee-macos-${version}.dmg`, `PDFSee-macos-${version}-arm64.dmg`, `PDFSee-macos-${version}-x64.dmg`].includes(macos) ||
     windows !== `PDFSee-windows-${version}.exe` ||
-    linux !== `PDFSee-linux-${version}.AppImage`) {
+    ![`PDFSee-linux-${version}-x86_64.AppImage`, `PDFSee-linux-${version}.AppImage`].includes(linux)) {
   throw new Error('发布版本与安装包文件名不匹配。');
 }
 

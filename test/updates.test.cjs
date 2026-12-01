@@ -14,9 +14,10 @@ const universal = 'PDFSee-macos-1.10.0.dmg';
 const arm = 'PDFSee-macos-1.10.0-arm64.dmg';
 const intel = 'PDFSee-macos-1.10.0-x64.dmg';
 const windows = 'PDFSee-windows-1.10.0.exe';
-const linux = 'PDFSee-linux-1.10.0.AppImage';
+const linux = 'PDFSee-linux-1.10.0-x86_64.AppImage';
+const linuxLegacy = 'PDFSee-linux-1.10.0.AppImage';
 const linuxArm = 'PDFSee-linux-1.10.0-arm64.AppImage';
-const release = { tag_name: 'v1.10.0', assets: [arm, windows, intel, universal, linux, linuxArm].map(name => asset(name)) };
+const release = { tag_name: 'v1.10.0', assets: [arm, windows, intel, universal, linuxLegacy, linux, linuxArm].map(name => asset(name)) };
 
 test('only a higher stable version offers an update', () => {
   assert.equal(selectUpdate(release, '1.9.99', 'darwin', 'arm64').version, '1.10.0');
@@ -41,6 +42,7 @@ test('selects the universal installer first and only falls back to a matching ar
 
 test('selects the Linux AppImage for the matching architecture', () => {
   assert.equal(selectUpdate(release, '1.0.0', 'linux', 'x64').name, linux);
+  assert.equal(selectUpdate({ ...release, assets: [asset(linuxLegacy)] }, '1.0.0', 'linux', 'x64').name, linuxLegacy);
   assert.equal(selectUpdate(release, '1.0.0', 'linux', 'arm64').name, linuxArm);
   assert.throws(() => selectUpdate({ ...release, assets: [asset(linux)] }, '1.0.0', 'linux', 'arm64'), /没有适用于/);
 });

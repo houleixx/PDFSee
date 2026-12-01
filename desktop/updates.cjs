@@ -32,7 +32,9 @@ function installerNames(version, platform, arch) {
     ];
   }
   if (platform === 'win32' && ['x64', 'arm64'].includes(arch)) return [`PDFSee-windows-${version}.exe`];
-  if (platform === 'linux' && arch === 'x64') return [`PDFSee-linux-${version}.AppImage`];
+  if (platform === 'linux' && arch === 'x64') {
+    return [`PDFSee-linux-${version}-x86_64.AppImage`, `PDFSee-linux-${version}.AppImage`];
+  }
   if (platform === 'linux' && arch === 'arm64') return [`PDFSee-linux-${version}-arm64.AppImage`];
   return [];
 }

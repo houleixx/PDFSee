@@ -12,7 +12,7 @@
     "package": "npm run build && electron-builder",
     "package:mac": "bash scripts/package-mac.sh",
     "package:win": "npm run package -- --win nsis --x64 --publish never",
-    "package:linux": "npm run package -- --linux --x64 --publish never '-c.appImage.artifactName=PDFSee-linux-${version}.${ext}'",
+    "package:linux": "npm run package -- --linux --x64 --publish never",
     "package:linux:arm64": "npm run package -- --linux --arm64 --publish never",
     "test": "node --test"
   },
@@ -75,7 +75,7 @@
       "target": ["AppImage", "deb", "rpm"],
       "maintainer": "PDFSee contributors <houleixx@users.noreply.github.com>",
       "syncDesktopName": true,
-      "icon": "assets/PDFSee.png",
+      "icon": "assets/linux",
       "category": "Office",
       "mimeTypes": ["application/pdf"],
       "artifactName": "PDFSee-linux-${version}-${arch}.${ext}"

@@ -47,6 +47,7 @@ npm test
 - 在 macOS 执行 `npm run package:mac`，生成当前架构的 Developer ID 签名 DMG。打包需要 Python 3、Swift 和 macOS 磁盘映像工具。脚本使用 dmgbuild 创建与 PicSee 一致的 Finder 布局和 Retina 背景。可传入 `-- --arm64`、`-- --x64` 或 `-- --universal` 指定架构。
 - 在 Windows 执行 `npm run package:win`，生成 x64 的 NSIS 安装程序 `PDFSee-windows-版本号.exe`。首次安装可在向导中选择安装目录，也可使用默认位置。
 - 在 Linux 安装 `rpm` 打包工具后，执行 `npm run package:linux`（x64）或 `npm run package:linux:arm64`（ARM64），生成 AppImage、DEB 和 RPM。官网「下载 Linux 版」打开 GitHub Release，可按架构和格式选择附件。
+  - x86-64 AppImage 文件名为 `PDFSee-linux-版本号-x86_64.AppImage`，ARM64 为 `PDFSee-linux-版本号-arm64.AppImage`。已安装的旧版 x86-64 AppImage 如果找不到更新包，可从官网手动下载新版。
   - AppImage 下载后需要赋予执行权限。例如 ARM64 执行 `chmod +x PDFSee-linux-0.5.0-arm64.AppImage`，再双击或从终端运行。
   - Ubuntu 和 Debian 可用 `sudo apt install ./文件名.deb`，Fedora 可用 `sudo dnf install ./文件名.rpm`。
 
