@@ -1,7 +1,7 @@
 const { execFile, spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { constants, createWriteStream } = require('node:fs');
-const { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } = require('node:fs/promises');
+const { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { basename, dirname, join, resolve } = require('node:path');
 const { Readable, Transform } = require('node:stream');
@@ -32,6 +32,7 @@ function installerNames(version, platform, arch) {
     ];
   }
   if (platform === 'win32' && ['x64', 'arm64'].includes(arch)) return [`PDFSee-windows-${version}.exe`];
+  if (platform === 'linux' && arch === 'x64') return [`PDFSee-linux-${version}.AppImage`];
   return [];
 }
 
@@ -217,10 +218,12 @@ function createUpdater({ app, show, shell, net, getWindow, beginInstall, endInst
       }
 
       if (automatic && !getWindow()) return;
+      const isLinux = process.platform === 'linux';
       const choice = await show({
         type: 'info', message: `发现 PDFSee ${update.version}`,
-        detail: `当前版本为 ${app.getVersion()}。安装包将在后台下载，安装时 PDFSee 可能会退出。`,
-        buttons: ['后台下载并安装', '稍后', '忽略此版本'], defaultId: 0, cancelId: 1
+        detail: isLinux ? 'AppImage 将在后台下载，请手动替换当前版本。'
+          : `当前版本为 ${app.getVersion()}。安装包将在后台下载，安装时 PDFSee 可能会退出。`,
+        buttons: [isLinux ? '后台下载' : '后台下载并安装', '稍后', '忽略此版本'], defaultId: 0, cancelId: 1
       });
       if (choice === 2) {
         await mkdir(root, { recursive: true });
@@ -242,6 +245,14 @@ function createUpdater({ app, show, shell, net, getWindow, beginInstall, endInst
           reportProgress({ version: update.version, phase: 'download', percent });
         }
       }, fetchRelease);
+
+      if (isLinux) {
+        await chmod(path, 0o700);
+        keepDownload = true;
+        await show({ type: 'info', message: '更新已下载，请关闭 PDFSee 后使用新的 AppImage。' });
+        shell.showItemInFolder(path);
+        return;
+      }
 
       reportProgress({ version: update.version, phase: 'install', percent: null });
       installing = beginInstall();

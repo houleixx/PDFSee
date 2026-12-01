@@ -8,14 +8,14 @@
       const platform = navigator.userAgentData?.platform || navigator.platform || '';
       const mobile = navigator.userAgentData?.mobile || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
         || (/^Mac/i.test(platform) && navigator.maxTouchPoints > 1);
-      const preferred = mobile ? '' : /^Win/i.test(platform) ? 'windows' : /^Mac/i.test(platform) ? 'macos' : '';
+      const preferred = mobile ? '' : /^Win/i.test(platform) ? 'windows' : /^Mac/i.test(platform) ? 'macos' : /^Linux/i.test(platform) ? 'linux' : '';
       if (preferred) document.documentElement.dataset.downloadPlatform = preferred;
     })();
   </script>
-  <script defer src="assets/download-ab9f56fc.js"></script>
+  <script defer src="assets/download-6a25e96c.js"></script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>PDFSee — 免费开源的桌面 PDF 阅读器与页面工具</title>
-  <meta name="description" content="PDFSee 是免费的开源桌面 PDF 工具，适用于 macOS 和 Windows。支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。文件在本机处理。">
+  <meta name="description" content="PDFSee 是免费的开源桌面 PDF 工具，适用于 macOS、Windows 和 Linux。支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。文件在本机处理。">
   <meta name="robots" content="index, follow, max-image-preview:large">
   <meta name="theme-color" content="#F7F7F4">
   <link rel="canonical" href="https://pdfsee.pages.dev/">
@@ -29,7 +29,7 @@
   <meta property="og:site_name" content="PDFSee">
   <meta property="og:url" content="https://pdfsee.pages.dev/">
   <meta property="og:title" content="PDFSee — 免费开源的桌面 PDF 阅读器与页面工具">
-  <meta property="og:description" content="PDFSee 是免费的开源桌面 PDF 工具，适用于 macOS 和 Windows。支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。文件在本机处理。">
+  <meta property="og:description" content="PDFSee 是免费的开源桌面 PDF 工具，适用于 macOS、Windows 和 Linux。支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。文件在本机处理。">
   <meta property="og:image" content="https://pdfsee.pages.dev/assets/social-preview-80a5182d.jpg">
   <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:width" content="1200">
@@ -37,7 +37,7 @@
   <meta property="og:image:alt" content="PDFSee 桌面 PDF 阅读器的产品展示">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="PDFSee — 免费开源的桌面 PDF 阅读器与页面工具">
-  <meta name="twitter:description" content="PDFSee 是免费的开源桌面 PDF 工具，适用于 macOS 和 Windows。支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。文件在本机处理。">
+  <meta name="twitter:description" content="PDFSee 是免费的开源桌面 PDF 工具，适用于 macOS、Windows 和 Linux。支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。文件在本机处理。">
   <meta name="twitter:image" content="https://pdfsee.pages.dev/assets/social-preview-80a5182d.jpg">
   <meta name="twitter:image:alt" content="PDFSee 桌面 PDF 阅读器的产品展示">
   <script type="application/ld+json">
@@ -58,7 +58,7 @@
         "url": "https://pdfsee.pages.dev/",
         "description": "支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。",
         "applicationCategory": "DocumentApplication",
-        "operatingSystem": "macOS, Windows",
+        "operatingSystem": "macOS, Windows, Linux",
         "isAccessibleForFree": true,
         "license": "https://github.com/houleixx/PDFSee/blob/main/LICENSE",
         "downloadUrl": "https://github.com/houleixx/PDFSee/releases/latest",
@@ -75,7 +75,7 @@
     ]
   }
   </script>
-  <link rel="stylesheet" href="assets/styles-0c69dd23.css">
+  <link rel="stylesheet" href="assets/styles-dd0ddac7.css">
 </head>
 <body>
   <!-- ========== Navigation ========== -->
@@ -114,11 +114,12 @@
             <li>彩色高亮 · 便签批注 · 撤销</li>
             <li>合并 · 拆分 · 提取页面</li>
             <li>PDF 转图片 · 长图 · 纯图 PDF · Word · PPT</li>
-            <li>macOS 与 Windows</li>
+            <li>macOS、Windows 与 Linux</li>
           </ul>
           <div class="hero-ctas" id="downloads">
             <a href="https://github.com/houleixx/PDFSee/releases/download/v0.4.2/PDFSee-macos-0.4.2.dmg" class="btn-primary" data-download="macos">下载 macOS 版</a>
             <a href="https://github.com/houleixx/PDFSee/releases/download/v0.4.2/PDFSee-windows-0.4.2.exe" class="btn-primary" data-download="windows">下载 Windows 版</a>
+            <a href="https://github.com/houleixx/PDFSee/releases/latest" class="btn-primary" data-download="linux">下载 Linux 版（x64）</a>
             <a href="https://github.com/houleixx/PDFSee" class="hero-source-link" target="_blank" rel="noopener"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M12 2C6.477 2 2 6.477 2 12c0 4.418 2.865 8.168 6.839 9.49.5.092.683-.217.683-.483 0-.237-.009-.866-.014-1.7-2.782.604-3.369-1.341-3.369-1.341-.455-1.156-1.11-1.464-1.11-1.464-.908-.62.069-.608.069-.608 1.004.071 1.532 1.031 1.532 1.031.892 1.529 2.341 1.087 2.91.831.091-.646.349-1.087.635-1.337-2.221-.253-4.556-1.111-4.556-4.947 0-1.093.391-1.987 1.03-2.687-.103-.253-.447-1.272.098-2.65 0 0 .84-.269 2.75 1.026A9.564 9.564 0 0 1 12 6.775a9.58 9.58 0 0 1 2.504.337c1.909-1.295 2.748-1.026 2.748-1.026.546 1.378.202 2.397.1 2.65.64.7 1.028 1.594 1.028 2.687 0 3.846-2.338 4.691-4.566 4.94.359.309.678.92.678 1.854 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.481A10.001 10.001 0 0 0 22 12c0-5.523-4.477-10-10-10Z"/></svg><span>查看 GitHub 源码</span></a>
           </div>
         </div>
@@ -226,7 +227,7 @@
       <div class="system-grid">
         <div class="system-item">
           <div class="label">系统要求</div>
-          <div class="value">macOS 与 Windows</div>
+          <div class="value">macOS、Windows 与 Linux</div>
         </div>
         <div class="system-item">
           <div class="label">技术栈</div>

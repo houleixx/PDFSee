@@ -1,6 +1,6 @@
 {
   "name": "pdfsee",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "private": true,
   "description": "Local PDF reader and page tools",
   "main": "desktop/main.cjs",
@@ -10,6 +10,7 @@
     "package": "npm run build && electron-builder",
     "package:mac": "bash scripts/package-mac.sh",
     "package:win": "npm run package -- --win nsis --x64 --publish never",
+    "package:linux": "npm run package -- --linux AppImage --x64 --publish never",
     "test": "node --test"
   },
   "build": {
@@ -63,6 +64,16 @@
     "win": {
       "target": "nsis",
       "icon": "assets/PDFSee.ico"
+    },
+    "toolsets": {
+      "appimage": "1.0.3"
+    },
+    "linux": {
+      "target": "AppImage",
+      "icon": "assets/PDFSee.png",
+      "category": "Office",
+      "mimeTypes": ["application/pdf"],
+      "artifactName": "PDFSee-linux-${version}.${ext}"
     },
     "nsis": {
       "oneClick": false,

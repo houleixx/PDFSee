@@ -194,9 +194,65 @@ jobs:
             release/${{ steps.version.outputs.exe_name }}
             release/SHA256SUMS-windows.txt
 
+  linux:
+    name: Linux AppImage (x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      appimage_name: ${{ steps.version.outputs.appimage_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Resolve release version
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p 'require("./package.json").version')
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo '发布标签必须与 package.json 的版本一致。' >&2
+            exit 1
+          fi
+          echo "appimage_name=PDFSee-linux-$VERSION.AppImage" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Test
+        run: npm test
+
+      - name: Build AppImage
+        run: npm run package:linux
+
+      - name: Check AppImage and generate checksum
+        env:
+          APPIMAGE_NAME: ${{ steps.version.outputs.appimage_name }}
+        run: |
+          set -euo pipefail
+          cd release
+          test -x "$APPIMAGE_NAME"
+          "./$APPIMAGE_NAME" --appimage-extract >/dev/null
+          test -x squashfs-root/AppRun
+          test -s squashfs-root/resources/app.asar
+          grep -Eq '^MimeType=.*application/pdf;' squashfs-root/*.desktop
+          sha256sum "$APPIMAGE_NAME" > SHA256SUMS-linux.txt
+          sha256sum --check SHA256SUMS-linux.txt
+
+      - name: Upload Linux AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-installer
+          if-no-files-found: error
+          path: |
+            release/${{ steps.version.outputs.appimage_name }}
+            release/SHA256SUMS-linux.txt
+
   publish:
     name: Publish GitHub Release
-    needs: [release, windows]
+    needs: [release, windows, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -215,17 +271,19 @@ jobs:
           GH_REPO: ${{ github.repository }}
           DMG_NAME: ${{ needs.release.outputs.dmg_name }}
           EXE_NAME: ${{ needs.windows.outputs.exe_name }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
         run: |
           set -euo pipefail
           cd release
           test -s "$DMG_NAME"
           test -s "$EXE_NAME"
-          cat SHA256SUMS-macos.txt SHA256SUMS-windows.txt > SHA256SUMS.txt
+          test -s "$APPIMAGE_NAME"
+          cat SHA256SUMS-macos.txt SHA256SUMS-windows.txt SHA256SUMS-linux.txt > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "PDFSee $GITHUB_REF_NAME" --generate-notes
           fi
-          gh release upload "$GITHUB_REF_NAME" "$DMG_NAME" "$EXE_NAME" SHA256SUMS.txt --clobber
+          gh release upload "$GITHUB_REF_NAME" "$DMG_NAME" "$EXE_NAME" "$APPIMAGE_NAME" SHA256SUMS.txt --clobber
 
       - name: Check out website branch
         uses: actions/checkout@v5
@@ -239,6 +297,7 @@ jobs:
           WEBSITE_BRANCH: ${{ github.event.repository.default_branch }}
           DMG_NAME: ${{ needs.release.outputs.dmg_name }}
           EXE_NAME: ${{ needs.windows.outputs.exe_name }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
@@ -246,7 +305,7 @@ jobs:
           for attempt in 1 2 3; do
             git fetch origin "refs/heads/$WEBSITE_BRANCH"
             git checkout --detach FETCH_HEAD
-            node scripts/update-website-downloads.cjs "$GITHUB_REF_NAME" "$DMG_NAME" "$EXE_NAME"
+            node scripts/update-website-downloads.cjs "$GITHUB_REF_NAME" "$DMG_NAME" "$EXE_NAME" "$APPIMAGE_NAME"
             if git diff --quiet -- website/index.html website/en/index.html; then
               exit 0
             fi

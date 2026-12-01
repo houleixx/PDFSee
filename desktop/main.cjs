@@ -5,6 +5,7 @@ const { readFileSync, renameSync, writeFileSync } = require('node:fs');
 const { access, chmod, copyFile, mkdtemp, open, readFile, realpath, rename, rm, stat, writeFile } = require('node:fs/promises');
 const { basename, dirname, extname, join, resolve, sep } = require('node:path');
 const { execFile } = require('node:child_process');
+const { fileURLToPath } = require('node:url');
 const { constants } = require('node:fs');
 const { createHash, randomUUID } = require('node:crypto');
 const { imagePages, createImageExport, createFormatExport } = require('./image-export.cjs');
@@ -333,6 +334,9 @@ async function saveAtomically(path, write) {
 }
 
 async function offerOfficeDownload() {
+  if (process.platform === 'linux') {
+    return { message: '请通过系统软件包管理器安装 LibreOffice，然后重试转换。' };
+  }
   const target = window;
   const response = await showWindowPrompt({
     type: 'info', message: '文档转 PDF 需要 LibreOffice',
@@ -660,8 +664,16 @@ handle('reveal', (_owner, path) => {
   if (outputs.has(path)) shell.showItemInFolder(path);
 });
 
-async function openFromSystem(path) {
+async function openFromSystem(path, workingDirectory = process.cwd()) {
+  if (/^file:/i.test(path)) {
+    try {
+      path = fileURLToPath(path);
+    } catch {
+      return;
+    }
+  }
   if (kindOf(path) !== 'pdf') return;
+  path = resolve(workingDirectory, path);
   if (!window || !ready.has(window.webContents.id)) {
     pending.push(path);
     return;
@@ -686,7 +698,7 @@ handle('ready', owner => {
   ready.add(owner);
   if (updateProgress) window.webContents.send('update-progress', updateProgress);
   if (updatePrompt?.owner === owner) window.webContents.send('update-prompt', updatePrompt.prompt);
-  if (!startupUpdateChecked && ['darwin', 'win32'].includes(process.platform)) {
+  if (!startupUpdateChecked && ['darwin', 'win32', 'linux'].includes(process.platform)) {
     startupUpdateChecked = true;
     startupUpdateTimer = setTimeout(() => { if (window) void checkForUpdates({ automatic: true }); }, 1500).unref();
   }
@@ -802,7 +814,8 @@ function installMenu() {
       { label: t('关闭文档'), accelerator: 'CmdOrCtrl+Shift+W', click: send('close') },
       { role: 'close', label: t('关闭窗口') },
       { type: 'separator' },
-      ...(process.platform === 'win32' ? [defaultPdfItem, languageItem] : []),
+      ...(process.platform === 'win32' ? [defaultPdfItem] : []),
+      ...(process.platform !== 'darwin' ? [languageItem] : []),
       { role: 'quit', label: t('退出') }
     ] },
     { label: t('编辑'), submenu: [{ role: 'copy', label: t('复制') }, { role: 'selectAll', label: t('全选') },
@@ -815,18 +828,18 @@ function installMenu() {
       }))
     }] },
     { label: t('窗口'), submenu: [{ role: 'minimize', label: t('最小化') }, { role: 'togglefullscreen', label: t('全屏') }] },
-    ...(process.platform === 'win32' ? [{ label: t('帮助'), submenu: [updateItem] }] : [])
+    ...(process.platform !== 'darwin' ? [{ label: t('帮助'), submenu: [updateItem] }] : [])
   ]));
 }
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', (_event, argv) => {
+  app.on('second-instance', (_event, argv, workingDirectory) => {
     if (!window && app.isReady()) createWindow();
     if (window?.isMinimized()) window.restore();
     window?.focus();
-    for (const file of argv.slice(1)) void openFromSystem(file);
+    for (const file of argv.slice(1)) void openFromSystem(file, workingDirectory);
   });
   app.whenReady().then(() => {
     protocol.handle('pdfsee', async request => {

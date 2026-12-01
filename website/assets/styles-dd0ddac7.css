@@ -236,19 +236,23 @@ a {
   margin-top: 40px;
 }
 
-[data-download-platform="windows"] [data-download="windows"] {
+[data-download-platform="windows"] [data-download="windows"],
+[data-download-platform="macos"] [data-download="macos"],
+[data-download-platform="linux"] [data-download="linux"] {
   order: -1;
 }
 
-[data-download-platform="windows"] [data-download="macos"],
-[data-download-platform="macos"] [data-download="windows"] {
+[data-download-platform="windows"] [data-download]:not([data-download="windows"]),
+[data-download-platform="macos"] [data-download]:not([data-download="macos"]),
+[data-download-platform="linux"] [data-download]:not([data-download="linux"]) {
   color: var(--primary-ink);
   background: var(--surface);
   border-color: var(--primary-border);
 }
 
-[data-download-platform="windows"] [data-download="macos"]:hover,
-[data-download-platform="macos"] [data-download="windows"]:hover {
+[data-download-platform="windows"] [data-download]:not([data-download="windows"]):hover,
+[data-download-platform="macos"] [data-download]:not([data-download="macos"]):hover,
+[data-download-platform="linux"] [data-download]:not([data-download="linux"]):hover {
   background: var(--primary-tint);
 }
 

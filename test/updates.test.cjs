@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
-const { mkdtemp, readFile, rm } = require('node:fs/promises');
+const { mkdtemp, readFile, rm, stat } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const test = require('node:test');
@@ -14,7 +14,8 @@ const universal = 'PDFSee-macos-1.10.0.dmg';
 const arm = 'PDFSee-macos-1.10.0-arm64.dmg';
 const intel = 'PDFSee-macos-1.10.0-x64.dmg';
 const windows = 'PDFSee-windows-1.10.0.exe';
-const release = { tag_name: 'v1.10.0', assets: [arm, windows, intel, universal].map(name => asset(name)) };
+const linux = 'PDFSee-linux-1.10.0.AppImage';
+const release = { tag_name: 'v1.10.0', assets: [arm, windows, intel, universal, linux].map(name => asset(name)) };
 
 test('only a higher stable version offers an update', () => {
   assert.equal(selectUpdate(release, '1.9.99', 'darwin', 'arm64').version, '1.10.0');
@@ -35,6 +36,11 @@ test('selects the universal installer first and only falls back to a matching ar
   assert.throws(() => selectUpdate({ ...release, assets: [
     asset(intel), asset(arm, 'https://example.com/file.dmg')
   ] }, '1.0.0', 'darwin', 'arm64'), /没有适用于/);
+});
+
+test('selects the Linux AppImage only on x64', () => {
+  assert.equal(selectUpdate(release, '1.0.0', 'linux', 'x64').name, linux);
+  assert.throws(() => selectUpdate(release, '1.0.0', 'linux', 'arm64'), /没有适用于/);
 });
 
 test('checks downloaded installer length and GitHub digest before use', async t => {
@@ -78,6 +84,7 @@ test('rate-limited API falls back to the latest release redirect and published c
 });
 
 const supported = ['darwin', 'win32'].includes(process.platform);
+const linuxX64 = process.platform === 'linux' && process.arch === 'x64';
 
 async function updaterFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'pdfsee-update-flow-'));
@@ -93,10 +100,13 @@ async function updaterFixture(t) {
       notices.push(options);
       return state.choice;
     },
-    shell: { async openPath(path) {
-      opened.push(await readFile(path));
-      return '';
-    } },
+    shell: {
+      async openPath(path) {
+        opened.push(await readFile(path));
+        return '';
+      },
+      showItemInFolder(path) { opened.push(path); }
+    },
     net: { async fetch(url) {
       if (state.offline) throw new Error('offline');
       if (url.startsWith('https://api.github.com/')) return Response.json(state.release);
@@ -156,6 +166,19 @@ test('accepted updates report download progress and clear the indicator after ha
     { version: '1.10.0', phase: 'install', percent: null },
     null
   ]);
+});
+
+test('Linux downloads an executable AppImage and leaves installation to the user', { skip: !linuxX64 }, async t => {
+  const { newUpdater, state, notices, downloads, progress, opened } = await updaterFixture(t);
+  state.choice = 0;
+  await newUpdater()();
+  assert.equal(downloads.length, 1);
+  assert.equal(notices[0].buttons[0], '后台下载');
+  assert.equal(opened.length, 1);
+  assert.match(opened[0], /PDFSee-linux-1\.10\.0\.AppImage$/);
+  assert.deepEqual(await readFile(opened[0]), Buffer.alloc(100));
+  assert.equal((await stat(opened[0])).mode & 0o777, 0o700);
+  assert.equal(progress.at(-1), null);
 });
 
 test('startup network failures stay silent and manual failures are shown', async t => {

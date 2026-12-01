@@ -13,9 +13,10 @@
     const { tag_name: tag, draft, prerelease, assets } = await response.json();
     if (draft || prerelease || !/^v\d+\.\d+\.\d+$/.test(tag) || !Array.isArray(assets)) return;
     const version = tag.slice(1);
+    const extensions = { macos: 'dmg', windows: 'exe', linux: 'AppImage' };
     for (const link of links) {
       const system = link.dataset.download;
-      const name = `PDFSee-${system}-${version}.${system === 'macos' ? 'dmg' : 'exe'}`;
+      const name = `PDFSee-${system}-${version}.${extensions[system]}`;
       const url = `https://github.com/${repository}/releases/download/${tag}/${name}`;
       if (assets.some(asset => asset.name === name && asset.browser_download_url === url)) link.href = url;
     }

@@ -1,14 +1,17 @@
 const { readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 
-const [tag, macos, windows] = process.argv.slice(2);
+const [tag, macos, windows, linux] = process.argv.slice(2);
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const version = tag?.startsWith('v') ? tag.slice(1) : '';
 if (!versionPattern.test(version) ||
     ![`PDFSee-macos-${version}.dmg`, `PDFSee-macos-${version}-arm64.dmg`, `PDFSee-macos-${version}-x64.dmg`].includes(macos) ||
-    windows !== `PDFSee-windows-${version}.exe`) {
+    windows !== `PDFSee-windows-${version}.exe` ||
+    linux !== `PDFSee-linux-${version}.AppImage`) {
   throw new Error('发布版本与安装包文件名不匹配。');
 }
+
+const installers = { macos, windows, linux };
 
 function isNewer(current) {
   const difference = current.split('.').map((part, index) => BigInt(part) - BigInt(version.split('.')[index]))
@@ -20,9 +23,9 @@ const base = 'https://github.com/houleixx/PDFSee/releases/download/';
 const pages = ['index.html', 'en/index.html'].map(name => {
   const path = join(__dirname, '..', 'website', name);
   const html = readFileSync(path, 'utf8');
-  const registered = [...html.matchAll(/href="([^"]+)" class="btn-primary" data-download="(macos|windows)"/g)];
-  if (registered.length !== 2 || new Set(registered.map(link => link[2])).size !== 2) {
-    throw new Error(`无法识别 ${name} 的两个平台下载入口。`);
+  const registered = [...html.matchAll(/href="([^"]+)" class="btn-primary" data-download="(macos|windows|linux)"/g)];
+  if (registered.length !== 3 || new Set(registered.map(link => link[2])).size !== 3) {
+    throw new Error(`无法识别 ${name} 的三个平台下载入口。`);
   }
   return { path, html, registered };
 });
@@ -35,7 +38,7 @@ if (!hasNewerLinks) {
   for (const { path, html, registered } of pages) {
     let updated = html;
     for (const [match, url, platform] of registered) {
-      const target = `${base}${tag}/${platform === 'macos' ? macos : windows}`;
+      const target = `${base}${tag}/${installers[platform]}`;
       updated = updated.replace(match, match.replace(url, target));
     }
     if (updated !== html) writeFileSync(path, updated);
