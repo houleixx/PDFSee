@@ -228,12 +228,18 @@ a {
   background: var(--primary);
 }
 
+.hero-actions {
+  margin-top: 40px;
+}
+
 .hero-ctas {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  margin-top: 40px;
+  gap: 8px;
+}
+
+.hero-ctas .btn-primary {
+  padding-inline: 12px;
 }
 
 [data-download-platform="windows"] [data-download="windows"],
@@ -258,6 +264,7 @@ a {
 
 .hero-source-link {
   display: inline-flex;
+  margin-top: 4px;
   align-items: center;
   min-height: 44px;
   gap: 8px;
