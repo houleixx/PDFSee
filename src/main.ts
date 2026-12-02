@@ -81,6 +81,69 @@ const click = (id: string, action: () => void) => { button(id).onclick = action;
 const toolSidebar = byId('tool-sidebar');
 const toolSidebarToggle = button('toggle-tool-sidebar');
 
+function enableSidebarResize(sidebar: HTMLElement, property: string, min: number, max: number) {
+  const handle = sidebar.querySelector<HTMLElement>('.sidebar-resizer')!;
+  const layout = sidebar.parentElement!;
+  const preference = `pdfsee.${sidebar.id}.width`;
+  const storedWidth = Number(localStorage.getItem(preference));
+  const setWidth = (width: number) => {
+    const value = Math.min(max, Math.max(min, Math.round(width)));
+    layout.style.setProperty(property, `${value}px`);
+    handle.setAttribute('aria-valuenow', String(value));
+  };
+  const saveWidth = () => localStorage.setItem(preference, handle.getAttribute('aria-valuenow')!);
+
+  handle.setAttribute('aria-valuemin', String(min));
+  handle.setAttribute('aria-valuemax', String(max));
+  if (storedWidth > 0 && Number.isFinite(storedWidth)) setWidth(storedWidth);
+  new ResizeObserver(() => {
+    if (sidebar.offsetWidth) handle.setAttribute('aria-valuenow', String(sidebar.offsetWidth));
+  }).observe(sidebar);
+
+  let drag: { pointerId: number; startX: number; startWidth: number; moved: boolean } | null = null;
+  handle.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || drag) return;
+    event.preventDefault();
+    drag = { pointerId: event.pointerId, startX: event.clientX, startWidth: sidebar.offsetWidth, moved: false };
+    handle.setPointerCapture(event.pointerId);
+    handle.classList.add('dragging');
+  });
+  handle.addEventListener('pointermove', event => {
+    if (drag?.pointerId !== event.pointerId) return;
+    const delta = event.clientX - drag.startX;
+    if (!drag.moved && !delta) return;
+    drag.moved = true;
+    setWidth(drag.startWidth + delta);
+  });
+  handle.addEventListener('lostpointercapture', event => {
+    if (drag?.pointerId !== event.pointerId) return;
+    if (drag.moved) saveWidth();
+    drag = null;
+    handle.classList.remove('dragging');
+  });
+  handle.addEventListener('dblclick', () => {
+    layout.style.removeProperty(property);
+    localStorage.removeItem(preference);
+    handle.setAttribute('aria-valuenow', String(sidebar.offsetWidth));
+  });
+  handle.addEventListener('keydown', event => {
+    let width = sidebar.offsetWidth;
+    switch (event.key) {
+      case 'ArrowLeft': width -= 10; break;
+      case 'ArrowRight': width += 10; break;
+      case 'Home': width = min; break;
+      case 'End': width = max; break;
+      default: return;
+    }
+    event.preventDefault();
+    setWidth(width);
+    saveWidth();
+  });
+}
+
+enableSidebarResize(toolSidebar, '--tool-sidebar-width', 156, 300);
+enableSidebarResize(byId('sidebar'), '--reader-sidebar-width', 112, 240);
+
 function setToolSidebarHidden(hidden: boolean) {
   toolSidebar.hidden = hidden;
   const label = hidden ? '显示工具栏' : '隐藏工具栏';

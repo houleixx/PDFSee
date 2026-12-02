@@ -62,9 +62,13 @@ button:focus-visible { background-color: var(--hover); }
 button.primary:focus-visible { background-color: var(--accent-hover); }
 button .icon { flex: none; }
 .icon { font-size: 17px; vertical-align: -.12em; }
-.shell { display: grid; grid-template-columns: 200px minmax(0, 1fr); height: 100dvh; }
+.shell { --default-tool-sidebar-width: 200px; display: grid; grid-template-columns: var(--tool-sidebar-width, var(--default-tool-sidebar-width)) minmax(0, 1fr); height: 100dvh; }
 .shell:has(> .rail[hidden]) { grid-template-columns: minmax(0, 1fr); }
 .rail { min-height: 0; display: flex; flex-direction: column; padding: 18px 15px 13px; border-right: 1px solid var(--rule); background: var(--rail); }
+.rail, .reader-sidebar { position: relative; }
+.sidebar-resizer { position: absolute; inset-block: 0; right: -5px; z-index: 2; width: 9px; cursor: col-resize; touch-action: none; }
+.sidebar-resizer:focus-visible:not(:hover, .dragging) { outline: 1px solid var(--muted); outline-offset: -1px; }
+body:has(.sidebar-resizer.dragging) { user-select: none; cursor: col-resize; }
 .rail nav { min-height: 0; overflow-y: auto; }
 .brand { flex-shrink: 0; display: flex; align-items: center; gap: 8px; margin: 0 0 16px 4px; font: 700 27px/.95 Georgia, serif; letter-spacing: -.05em; color: var(--ink); }
 .brand-mark { display: block; width: 28px; height: 28px; object-fit: contain; }
@@ -187,7 +191,8 @@ select {
 #total, #matches { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .reading-body { grid-row: 3; display: flex; min-height: 0; position: relative; }
 .reading-body.preview-snapshot { position: absolute; inset: 0; z-index: 1; background: var(--reader-backdrop); pointer-events: none; }
-.reader-sidebar { display: flex; flex: 0 0 140px; flex-direction: column; border-right: 1px solid var(--rule); background: var(--panel); }
+.reader-sidebar { display: flex; flex: 0 0 var(--reader-sidebar-width, 140px); flex-direction: column; border-right: 1px solid var(--rule); background: var(--panel); }
+.preview-snapshot .sidebar-resizer { display: none; }
 .sidebar-tabs { display: flex; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--rule); }
 .sidebar-tabs button { flex: 1; border: 0; border-radius: 5px; background: transparent; padding: 4px 0; font-size: 12px; }
 .sidebar-tabs .active { background: var(--accent-tint); color: var(--accent-ink); }
@@ -296,7 +301,7 @@ dialog input { width: 100%; }
 .close-document-discard:hover { background: var(--accent-tint); }
 @media print { #update-dialog, #update-dialog::backdrop { display: none; } }
 @media (max-width: 900px) {
-  .shell { grid-template-columns: 172px minmax(0, 1fr); }
+  .shell { --default-tool-sidebar-width: 172px; }
   .rail { padding-inline: 12px; }
 }
 

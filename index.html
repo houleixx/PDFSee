@@ -29,6 +29,7 @@
         <button class="nav-item" data-mode="office"><i class="icon icon-file-type"></i>文档转 PDF</button>
       </nav>
       <div class="local">文件在本机处理</div>
+      <div class="sidebar-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="tool-sidebar" aria-label="调整工具栏宽度"></div>
     </aside>
 
     <main class="main">
@@ -106,6 +107,7 @@
           <aside id="sidebar" class="reader-sidebar" aria-label="文档导航">
             <div class="sidebar-tabs"><button data-panel="thumbnails" class="active">页面</button><button data-panel="outline">目录</button></div>
             <div id="thumbnails" class="side-content"></div><div id="outline" class="side-content" hidden></div>
+            <div class="sidebar-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="sidebar" aria-label="调整 PDF 导航栏宽度"></div>
           </aside>
           <div class="viewport">
             <div id="viewer-container" class="viewer-scroll" tabindex="0"><div id="viewer" class="pdfViewer"></div></div>
