@@ -32,7 +32,7 @@ npm start
 
 PDFSee 会在常见位置查找 LibreOffice。未找到时，macOS 和 Windows 的「文档转 PDF」可在你确认后下载并校验官方安装包。Linux 可通过系统软件包管理器安装 LibreOffice。安装完成后即可重试转换。也可以将 LibreOffice 加入 `PATH`，或配置 `PDFSEE_SOFFICE` 指向实际可执行文件。
 
-安装后，或在 Linux 桌面环境中集成 AppImage 后，可在系统的「打开方式」里选择 PDFSee 作为默认 PDF 阅读器。macOS 上点击窗口的红色关闭按钮或按 `⌘W` 会退出应用，按 `⌘⇧W` 可单独关闭当前文档。
+安装后，可在系统的「打开方式」里选择 PDFSee 作为默认 PDF 阅读器。Linux 的 DEB、RPM 和 AppImage 版也可通过启动提示或「文件」→「设为默认 PDF 阅读器」请求系统设置。AppImage 会为当前用户注册应用菜单项，移动后可在新位置打开并再次使用菜单更新关联。macOS 上点击窗口的红色关闭按钮或按 `⌘W` 会退出应用，按 `⌘⇧W` 可单独关闭当前文档。
 
 应用启动后在后台检查 GitHub Releases 的正式版本。发现新版本时可选择后台下载、稍后处理或忽略此版本。忽略后，该版本不再提示，更高版本仍会提示。下载进度显示在窗口底部状态栏。也可以用 macOS「PDFSee」菜单或 Windows、Linux「帮助」菜单中的「检查更新…」手动查询。macOS 会优先选用通用包，已签名且有写入权限的安装可在校验后自动替换并重启，否则可在打开的磁盘映像中手动安装。Windows 会打开 NSIS 安装程序。Linux 的 AppImage 版会下载并校验同架构的新包，关闭 PDFSee 后可手动换用。DEB 和 RPM 版会打开发布页，可下载同格式的新包。
 

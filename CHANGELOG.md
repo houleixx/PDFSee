@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.5.1
+
+- 修复统信 UOS 安装 DEB 后因 Chromium 沙箱权限配置无法启动的问题。可使用新版 DEB 覆盖安装。
+- Linux 的 AppImage、DEB 和 RPM 新增默认 PDF 阅读器启动提示及「文件」菜单设置入口。
+
 ## 0.5.0
 
 - Linux 补发 ARM64 AppImage，并为 x64 和 ARM64 提供 DEB、RPM 安装包。官网「下载 Linux 版」打开 GitHub Release 的附件列表。

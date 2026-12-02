@@ -1,6 +1,6 @@
 {
   "name": "pdfsee",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "homepage": "https://pdfsee.pages.dev/",
   "desktopName": "pdfsee.desktop",
@@ -81,7 +81,8 @@
       "artifactName": "PDFSee-linux-${version}-${arch}.${ext}"
     },
     "deb": {
-      "compression": "gz"
+      "compression": "gz",
+      "afterInstall": "build/deb-after-install.tpl"
     },
     "rpm": {
       "compression": "gzip",

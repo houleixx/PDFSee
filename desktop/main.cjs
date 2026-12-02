@@ -14,7 +14,7 @@ const { findOffice } = require('./office.cjs');
 const { findInstaller, downloadInstaller } = require('./office-download.cjs');
 const { createUpdater } = require('./updates.cjs');
 const translations = require('./translations.json');
-const { isDefaultPdfApp, macAssociation, windowsDefaultSettings } = require('./default-pdf.cjs');
+const { isDefaultPdfApp, macAssociation, windowsDefaultSettings, setLinuxDefaultPdf } = require('./default-pdf.cjs');
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'pdfsee', privileges: {
   standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true
@@ -209,9 +209,10 @@ function handle(channel, callback) {
 
 const defaultPdfPromptPath = () => join(app.getPath('userData'), 'default-pdf-prompt-dismissed');
 let settingDefaultPdf = false;
+const isPackagedLinux = () => app.isPackaged && process.platform === 'linux';
 
 handle('should-prompt-default-pdf', async () => {
-  if (!app.isPackaged || !['darwin', 'win32'].includes(process.platform)) return false;
+  if (!app.isPackaged || !['darwin', 'win32', 'linux'].includes(process.platform)) return false;
   try {
     if (readFileSync(defaultPdfPromptPath(), 'utf8') === '1') return false;
   } catch (error) {
@@ -243,6 +244,9 @@ async function setDefaultPdf() {
     } else if (process.platform === 'darwin') {
       if (app.isPackaged && await macAssociation('set')) return;
       void showDefaultPdfInstructions();
+    } else if (isPackagedLinux()) {
+      if (await setLinuxDefaultPdf()) return;
+      void showDefaultPdfInstructions();
     }
   } catch (error) {
     console.warn('Default PDF association request failed:', error.message);
@@ -253,6 +257,15 @@ async function setDefaultPdf() {
 }
 
 function showDefaultPdfInstructions() {
+  if (isPackagedLinux()) {
+    return showWindowPrompt({
+      type: 'info',
+      message: '设为默认 PDF 阅读器',
+      detail: process.env.APPIMAGE
+        ? '系统未确认设置成功。请右键点击 PDF，打开「打开方式」，选择「PDFSee (AppImage)」并设为默认。若列表中没有该选项，请先在桌面环境中集成 AppImage。'
+        : '系统未确认设置成功。请右键点击 PDF，打开「打开方式」，选择「PDFSee」并设为默认。'
+    });
+  }
   const detail = process.platform === 'darwin'
     ? '在 Finder 中选中任意 PDF，打开「显示简介」，在「打开方式」中选择已安装的 PDFSee，再点击「全部更改」。'
     : '打开 Windows 设置中的「应用」→「默认应用」，搜索 .pdf 并选择 PDFSee。';
@@ -814,7 +827,7 @@ function installMenu() {
       { label: t('关闭文档'), accelerator: 'CmdOrCtrl+Shift+W', click: send('close') },
       { role: 'close', label: t('关闭窗口') },
       { type: 'separator' },
-      ...(process.platform === 'win32' ? [defaultPdfItem] : []),
+      ...(process.platform === 'win32' || isPackagedLinux() ? [defaultPdfItem] : []),
       ...(process.platform !== 'darwin' ? [languageItem] : []),
       { role: 'quit', label: t('退出') }
     ] },
