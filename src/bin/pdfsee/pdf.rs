@@ -171,6 +171,18 @@ impl<'engine> Document<'engine> {
         Ok(rgba_page(self.render_image(index)?))
     }
 
+    pub(super) fn render_watermark_preview(
+        &self,
+        index: u16,
+    ) -> Result<image::RgbaImage, PdfiumError> {
+        let page = self.0.pages().get(index.into())?;
+        let config = PdfRenderConfig::new()
+            .set_target_width(870)
+            .set_maximum_height(1233);
+        let bitmap = page.render_with_config(&config)?;
+        Ok(bitmap.as_image()?.into_rgba8())
+    }
+
     pub(super) fn render_reader(&self, index: u16) -> Result<RenderedPage, PdfiumError> {
         self.render_reader_page(index, false)
     }
@@ -566,6 +578,11 @@ pub enum Edit<'a> {
         rectangles: &'a [SearchRect],
         color: highlight::Color,
     },
+    Watermark {
+        pages: &'a [u16],
+        stamp: &'a super::watermark::Stamp,
+        angle: i16,
+    },
     DeletePage(u16),
     RotatePage,
     MovePage(super::page_order::PageMove),
@@ -579,7 +596,11 @@ impl Edit<'_> {
     pub(super) fn changes_pages(self) -> bool {
         matches!(
             self,
-            Self::DeletePage(_) | Self::RotatePage | Self::MovePage(_) | Self::InsertFiles { .. }
+            Self::DeletePage(_)
+                | Self::RotatePage
+                | Self::MovePage(_)
+                | Self::InsertFiles { .. }
+                | Self::Watermark { .. }
         )
     }
 
@@ -760,7 +781,9 @@ impl<'engine> Document<'engine> {
         edit: Edit<'_>,
     ) -> Result<(Self, UndoSnapshot), String> {
         let permissions = self.0.permissions();
-        let allowed = if matches!(
+        let allowed = if matches!(edit, Edit::Watermark { .. }) {
+            permissions.can_modify_document_content()
+        } else if matches!(
             edit,
             Edit::DeletePage(_) | Edit::RotatePage | Edit::MovePage(_) | Edit::InsertFiles { .. }
         ) {
@@ -805,6 +828,15 @@ impl<'engine> Document<'engine> {
         let mut staged = engine
             .load_pdf_from_byte_vec(snapshot, password)
             .map_err(message)?;
+        if let Edit::Watermark {
+            pages,
+            stamp,
+            angle,
+        } = edit
+        {
+            stamp.write(&staged, pages, angle).map_err(message)?;
+            return Ok((Self(staged), undo));
+        }
         if let Edit::DeletePage(page) = edit {
             if self.page_count() <= 1 {
                 return Err("A PDF must contain at least one page.".into());
@@ -978,7 +1010,7 @@ impl<'engine> Document<'engine> {
                 Edit::MovePage(_) | Edit::InsertFiles { .. } | Edit::RecolorHighlight { .. } => {
                     unreachable!()
                 }
-                Edit::DeletePage(_) => unreachable!(),
+                Edit::DeletePage(_) | Edit::Watermark { .. } => unreachable!(),
             }
         }
         Ok((Self(staged), undo))

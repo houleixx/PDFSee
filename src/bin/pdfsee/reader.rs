@@ -105,7 +105,7 @@ struct UndoEntry {
     revision: u64,
 }
 
-impl OpenDocument<'_> {
+impl<'engine> OpenDocument<'engine> {
     fn dirty(&self) -> bool {
         self.revision != self.saved_revision
     }
@@ -128,6 +128,32 @@ impl OpenDocument<'_> {
         self.search = Search::default();
         self.note_hits.clear();
         self.clear_page_interactions();
+    }
+
+    fn accept_edit(
+        &mut self,
+        staged: pdf::Document<'engine>,
+        snapshot: pdf::UndoSnapshot,
+        texture: egui::TextureHandle,
+        page: u16,
+        pages_changed: bool,
+    ) {
+        self.document = staged;
+        if self.undo.len() == 20 {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(UndoEntry {
+            snapshot,
+            pages_changed,
+            page: self.page,
+            revision: self.revision,
+        });
+        self.revision = self.next_revision;
+        self.next_revision += 1;
+        self.scroll_to_page |= self.page != page;
+        self.page = page;
+        self.texture = Some(texture);
+        self.clear_page_caches(pages_changed);
     }
 
     fn select_page(&mut self, context: &egui::Context, index: u16) {
@@ -403,6 +429,7 @@ pub(super) struct Reader<'engine> {
     password_prompt: Option<PasswordPrompt>,
     password_save: Option<PasswordSaveDialog>,
     pdf_tool: Option<PdfTool>,
+    watermark: Option<super::watermark::Form>,
     batch_options: Option<BatchOptions>,
     job: Option<super::background::Job>,
     print_options: Option<PrintOptions>,
@@ -470,6 +497,7 @@ impl<'engine> Reader<'engine> {
             password_prompt: None,
             password_save: None,
             pdf_tool: None,
+            watermark: None,
             batch_options: None,
             job: None,
             print_options: None,
@@ -633,16 +661,22 @@ impl<'engine> Reader<'engine> {
             && !self.has_blocking_edit_dialog()
             && self.close_request.is_none()
             && self.page_number_dialog.is_none()
+            && !self
+                .watermark
+                .as_ref()
+                .is_some_and(super::watermark::Form::confirming)
     }
 
     fn choose_workspace(&mut self, tool: Tool) {
         self.workspace = tool;
         self.error = None;
         self.pdf_tool = None;
+        self.watermark = None;
         self.batch_options = None;
         self.office_source = None;
         match tool {
             Tool::Reader | Tool::Office => {}
+            Tool::Watermark => self.watermark = Some(Default::default()),
             Tool::Merge => {
                 self.pdf_tool = Some(PdfTool::Merge {
                     paths: Vec::new(),
@@ -704,6 +738,10 @@ impl<'engine> Reader<'engine> {
             && !self.has_blocking_edit_dialog()
             && self.close_request.is_none()
             && self.page_number_dialog.is_none()
+            && !self
+                .watermark
+                .as_ref()
+                .is_some_and(super::watermark::Form::confirming)
     }
 
     fn apply_edit(&mut self, context: &egui::Context, edit: pdf::Edit<'_>) -> Result<(), String> {
@@ -715,23 +753,7 @@ impl<'engine> Reader<'engine> {
                 .edited(engine, open.password.as_deref(), open.page, edit)?;
         let page = edit.visible_page(open.page, open.document.page_count(), staged.page_count());
         let texture = load_texture(context, &staged, page).map_err(|error| error.to_string())?;
-        let pages_changed = edit.changes_pages();
-        open.document = staged;
-        if open.undo.len() == 20 {
-            open.undo.pop_front();
-        }
-        open.undo.push_back(UndoEntry {
-            snapshot,
-            pages_changed,
-            page: open.page,
-            revision: open.revision,
-        });
-        open.revision = open.next_revision;
-        open.next_revision += 1;
-        open.scroll_to_page |= open.page != page;
-        open.page = page;
-        open.texture = Some(texture);
-        open.clear_page_caches(pages_changed);
+        open.accept_edit(staged, snapshot, texture, page, edit.changes_pages());
         Ok(())
     }
 
@@ -809,13 +831,21 @@ impl<'engine> Reader<'engine> {
     }
 
     fn choose_copy_path(&self, index: usize, encrypted: bool) -> Result<Option<PathBuf>, String> {
+        let suffix = if encrypted { "protected" } else { "edited" };
+        self.choose_copy_path_with_suffix(index, suffix)
+    }
+
+    fn choose_copy_path_with_suffix(
+        &self,
+        index: usize,
+        suffix: &str,
+    ) -> Result<Option<PathBuf>, String> {
         let open = &self.documents[index];
         let stem = open
             .path
             .file_stem()
             .unwrap_or(open.path.as_os_str())
             .to_string_lossy();
-        let suffix = if encrypted { "protected" } else { "edited" };
         let Some(destination) = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
             .set_file_name(format!("{stem}-{suffix}.pdf"))
@@ -1268,6 +1298,11 @@ impl<'engine> Reader<'engine> {
 
     fn edit_menu(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
         let Some(index) = self.active else { return };
+        if ui.button(tr("Add Watermark…", "添加水印…")).clicked() {
+            self.choose_workspace(Tool::Watermark);
+            ui.close_menu();
+            return;
+        }
         ui.toggle_value(
             &mut self.documents[index].selection.enabled,
             tr("Select text", "选择文字"),
@@ -2425,6 +2460,9 @@ impl<'engine> Reader<'engine> {
                     }
                 });
                 egui::ComboBox::from_label(tr("Paper", "纸张"))
+                    .icon(|ui, rect, visuals, is_open, _| {
+                        workspace::paint_combo_arrow(ui, rect, visuals, is_open, 4.0);
+                    })
                     .selected_text(dialog.paper.label())
                     .show_ui(ui, |ui| {
                         for paper in super::printing::Paper::ALL {
@@ -3070,6 +3108,146 @@ impl<'engine> Reader<'engine> {
         self.active.is_some()
     }
 
+    fn show_watermark_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+        let Some(mut form) = self.watermark.take() else {
+            return;
+        };
+        let palette = Palette::new(context);
+        let width = (ui.available_width() - 20.0).clamp(0.0, 1110.0);
+        let height = (ui.available_height() - 20.0).max(0.0);
+        let operation = ui
+            .vertical_centered(|ui| {
+                ui.add_space(10.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        egui::Frame::new()
+                            .fill(palette.paper)
+                            .stroke(egui::Stroke::new(1.0, palette.rule))
+                            .corner_radius(13)
+                            .shadow(egui::Shadow {
+                                offset: [0, 6],
+                                blur: 18,
+                                spread: 0,
+                                color: egui::Color32::from_black_alpha(22),
+                            })
+                            .show(ui, |ui| {
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin::symmetric(20, 12))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            workspace::dialog_heading(ui, Tool::Watermark.label());
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(workspace::button_surface(
+                                                            egui::Button::new(tr(
+                                                                "Choose PDF…",
+                                                                "选择 PDF…",
+                                                            )),
+                                                            palette.action_background,
+                                                            egui::Stroke::new(
+                                                                1.0,
+                                                                palette.action_border,
+                                                            ),
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        self.choose_document(context);
+                                                    }
+                                                    if let Some(name) = self
+                                                        .active_document()
+                                                        .and_then(|open| open.path.file_name())
+                                                    {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    name.to_string_lossy(),
+                                                                )
+                                                                .size(12.0)
+                                                                .color(palette.secondary_label),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                let Some(index) = self.active else {
+                                    egui::Frame::new().inner_margin(20).show(ui, |ui| {
+                                        ui.weak(tr(
+                                            "Choose or drop a PDF to begin.",
+                                            "选择或拖入一份 PDF。",
+                                        ));
+                                    });
+                                    return None;
+                                };
+                                let open = &self.documents[index];
+                                form.set_source(&open.path, open.page);
+                                form.show(ui, &open.document, open.page)
+                                    .map(|action| (index, action))
+                            })
+                            .inner
+                    },
+                )
+                .inner
+            })
+            .inner;
+        if let Some((index, action)) = operation {
+            match self.save_watermark(context, &form, index, action) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => self.error = Some(error),
+            }
+        }
+        self.watermark = Some(form);
+    }
+
+    fn save_watermark(
+        &mut self,
+        context: &egui::Context,
+        form: &super::watermark::Form,
+        index: usize,
+        action: super::watermark::Action,
+    ) -> Result<bool, String> {
+        use super::watermark::Action;
+        let engine = self.engine.map_err(str::to_owned)?;
+        let destination = if action == Action::SaveCopy {
+            let Some(path) = self.choose_copy_path_with_suffix(index, tr("watermark", "水印"))?
+            else {
+                return Ok(false);
+            };
+            Some(path)
+        } else {
+            None
+        };
+        let open = &mut self.documents[index];
+        let page = open.page;
+        let pages = form.pages(page, open.document.page_count())?;
+        let (staged, snapshot) =
+            open.document
+                .edited(engine, open.password.as_deref(), page, form.edit(&pages))?;
+        if let Some(destination) = destination {
+            staged.save_edited_copy(&open.path, &destination)?;
+            self.choose_workspace(Tool::Reader);
+            self.notify_success(tr("Copy saved", "已保存副本"));
+        } else {
+            let texture =
+                load_texture(context, &staged, page).map_err(|error| error.to_string())?;
+            let version = staged.save_in_place(&open.path, open.source_version)?;
+            open.accept_edit(staged, snapshot, texture, page, true);
+            open.source_version = version;
+            open.saved_revision = open.revision;
+            self.choose_workspace(Tool::Reader);
+            self.notify_success(tr("Saved", "已保存"));
+        }
+        Ok(true)
+    }
+
     fn show_pdf_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
         let Some(mut tool) = self.pdf_tool.take() else {
             return;
@@ -3448,6 +3626,11 @@ impl<'engine> Reader<'engine> {
             _ if !self.editing_allowed() || self.edit_dialog.is_some() => {}
             MenuCommand::Reader(Action::Open) if self.engine.is_err() => {}
             MenuCommand::Reader(action) => self.run_reader_action(context, action),
+            MenuCommand::AddWatermark => {
+                if self.active.is_some() {
+                    self.choose_workspace(Tool::Watermark);
+                }
+            }
             MenuCommand::About => self.about.visible = true,
             MenuCommand::CheckForUpdates if self.update_download.is_none() => {
                 self.about.check_now(context);
@@ -4314,6 +4497,8 @@ impl eframe::App for Reader<'_> {
         let document_visible = self.workspace == Tool::Reader && self.active.is_some();
         let surface = if document_visible {
             palette.reader
+        } else if self.workspace == Tool::Watermark {
+            palette.panel
         } else {
             palette.paper
         };
@@ -4322,6 +4507,10 @@ impl eframe::App for Reader<'_> {
             .show(context, |ui| {
                 if let Err(error) = self.engine {
                     ui.label(error);
+                    return;
+                }
+                if self.workspace == Tool::Watermark {
+                    self.show_watermark_tool(ui, context);
                     return;
                 }
                 if self.workspace != Tool::Reader && self.job.is_none() {

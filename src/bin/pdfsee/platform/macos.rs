@@ -55,6 +55,7 @@ pub(super) enum MenuCommand {
     Appearance(egui::ThemePreference),
     CheckForUpdates,
     Language(Language),
+    AddWatermark,
 }
 
 const MENU_COMMANDS: &[MenuCommand] = &[
@@ -77,6 +78,7 @@ const MENU_COMMANDS: &[MenuCommand] = &[
     MenuCommand::Language(Language::SimplifiedChinese),
     MenuCommand::Reader(Action::SetPassword),
     MenuCommand::Reader(Action::RemovePassword),
+    MenuCommand::AddWatermark,
 ];
 
 pub(super) fn take_commands() -> Vec<MenuCommand> {
@@ -260,6 +262,7 @@ impl Registration {
                 let _: () = msg_send![edit, addItem:item];
             }
             add(edit, tr("Find in PDF…", "在 PDF 中查找…"), "f", 6);
+            add(edit, tr("Add Watermark…", "添加水印…"), "", 19);
             let view = submenu(main, tr("View", "视图"));
             let appearance = submenu(view, tr("Appearance", "外观"));
             add(appearance, tr("Follow System", "跟随系统"), "", 9);

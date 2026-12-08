@@ -37,6 +37,7 @@ mod shortcuts;
 mod system_ui_font;
 mod update_download;
 mod updates;
+mod watermark;
 #[cfg(windows)]
 #[path = "platform/windows_startup.rs"]
 mod windows_startup;

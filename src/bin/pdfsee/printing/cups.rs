@@ -62,6 +62,9 @@ impl QueuePicker {
         let mut refresh = false;
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_label(tr("Printer", "打印机"))
+                .icon(|ui, rect, visuals, is_open, _| {
+                    crate::workspace::paint_combo_arrow(ui, rect, visuals, is_open, 4.0);
+                })
                 .selected_text(if queue.is_empty() {
                     default
                 } else {

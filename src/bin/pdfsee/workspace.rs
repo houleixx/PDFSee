@@ -101,6 +101,7 @@ pub enum Tool {
     Split,
     Extract,
     Organize,
+    Watermark,
     Pages,
     LongImage,
     ImagePdf,
@@ -129,7 +130,13 @@ impl Tool {
         (("Workspace", "工作区"), &[Self::Reader]),
         (
             ("Page tools", "页面工具"),
-            &[Self::Merge, Self::Split, Self::Extract, Self::Organize],
+            &[
+                Self::Merge,
+                Self::Split,
+                Self::Extract,
+                Self::Organize,
+                Self::Watermark,
+            ],
         ),
         (
             ("PDF conversion", "PDF 转换"),
@@ -151,6 +158,7 @@ impl Tool {
             Self::Split => tr("Split PDF", "拆分 PDF"),
             Self::Extract => tr("Extract Pages", "提取页面"),
             Self::Organize => tr("Organize Pages", "整理页面"),
+            Self::Watermark => tr("Add Watermark", "添加水印"),
             Self::Pages => tr("PDF to Images", "PDF 逐页转图"),
             Self::LongImage => tr("PDF to Long Image", "PDF 转长图"),
             Self::ImagePdf => tr("Rasterize PDF", "PDF 转纯图 PDF"),
@@ -179,6 +187,10 @@ impl Tool {
             Self::Organize => tr(
                 "Reorder pages and adjust their orientation.",
                 "按指定顺序重排页面，并可调整输出方向。",
+            ),
+            Self::Watermark => tr(
+                "Add a multiline text watermark to selected PDF pages.",
+                "为指定 PDF 页面添加多行文字水印。",
             ),
             Self::Pages => tr(
                 "Export each selected page as an image.",
@@ -210,7 +222,7 @@ impl Tool {
 
     pub fn export_action(self) -> (&'static str, f32) {
         match self {
-            Self::Reader => unreachable!("the reader does not show a tool form"),
+            Self::Reader | Self::Watermark => unreachable!("this workspace has its own actions"),
             Self::Merge => (tr("Merge and Save", "合并并保存"), 128.0),
             Self::Split => (tr("Choose Folder and Split", "选择目录并拆分"), 192.0),
             Self::Extract => (tr("Extract and Save", "提取并保存"), 150.0),
@@ -231,6 +243,7 @@ impl Tool {
             Self::Split => rail_icon!("scissors"),
             Self::Extract => rail_icon!("files"),
             Self::Organize => rail_icon!("layout-grid"),
+            Self::Watermark => rail_icon!("watermark"),
             Self::Pages => rail_icon!("images"),
             Self::LongImage => rail_icon!("rectangle-vertical"),
             Self::ImagePdf => rail_icon!("file-image"),
@@ -1136,18 +1149,9 @@ pub fn field_combo(
                 .width(width)
                 .selected_text(selected)
                 .truncate()
-                .icon(move |ui, rect, visuals, _, _| {
-                    let center = rect.center();
+                .icon(move |ui, rect, visuals, is_open, _| {
                     let half_width = if form { 5.0 } else { 4.0 };
-                    let half_height = if form { 2.5 } else { 2.0 };
-                    ui.painter().add(egui::Shape::line(
-                        vec![
-                            center + egui::vec2(-half_width, -half_height),
-                            center + egui::vec2(0.0, half_height),
-                            center + egui::vec2(half_width, -half_height),
-                        ],
-                        visuals.fg_stroke,
-                    ));
+                    paint_combo_arrow(ui, rect, visuals, is_open, half_width);
                 })
                 .show_ui(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1156,6 +1160,29 @@ pub fn field_combo(
                 });
         },
     );
+}
+
+pub(super) fn paint_combo_arrow(
+    ui: &Ui,
+    rect: egui::Rect,
+    visuals: &egui::style::WidgetVisuals,
+    is_open: bool,
+    half_width: f32,
+) {
+    let center = rect.center();
+    let half_height = if is_open {
+        -half_width / 2.0
+    } else {
+        half_width / 2.0
+    };
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + egui::vec2(-half_width, -half_height),
+            center + egui::vec2(0.0, half_height),
+            center + egui::vec2(half_width, -half_height),
+        ],
+        visuals.fg_stroke,
+    ));
 }
 
 pub fn field_option<T: PartialEq>(
