@@ -144,17 +144,6 @@ impl About {
         let palette = workspace::Palette::new(context);
         let card = workspace::dialog_card(context, "about-pdfsee").show(context, |ui| {
             ui.set_width(388.0);
-            let widgets = &mut ui.visuals_mut().widgets;
-            for (widget, fill) in [
-                (&mut widgets.inactive, palette.paper),
-                (&mut widgets.hovered, palette.rail_hover),
-                (&mut widgets.active, palette.selected),
-            ] {
-                widget.weak_bg_fill = fill;
-                widget.bg_fill = fill;
-                widget.bg_stroke = egui::Stroke::new(1.0, palette.rule);
-                widget.expansion = 0.0;
-            }
             ui.horizontal(|ui| {
                 ui.add(workspace::image(ui.ctx(), workspace::LOGO, 44.0));
                 ui.add_space(6.0);
@@ -199,12 +188,23 @@ impl About {
                 ui.hyperlink_to(tr("Feedback", "反馈"), "https://pdfsee.pages.dev/feedback");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let close = ui.add(update_button(tr("Close", "关闭"), 72.0)).clicked();
+                    let border = egui::Stroke::new(1.0, palette.rule);
+                    let close = ui
+                        .add(workspace::button_surface(
+                            update_button(tr("Close", "关闭"), 72.0),
+                            palette.paper,
+                            border,
+                        ))
+                        .clicked();
                     if self.repository.is_some() {
                         check_again = ui
                             .add_enabled(
                                 !matches!(self.check, Check::Pending(_)),
-                                update_button(tr("Check for updates", "检查更新"), 125.0),
+                                workspace::button_surface(
+                                    update_button(tr("Check for updates", "检查更新"), 125.0),
+                                    palette.paper,
+                                    border,
+                                ),
                             )
                             .clicked();
                     }

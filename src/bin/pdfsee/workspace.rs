@@ -312,7 +312,28 @@ pub fn reader_menu(
     icon: &'static [u8],
     contents: impl FnOnce(&mut Ui),
 ) -> egui::Response {
-    egui::menu::menu_custom_button(ui, control_button(ui, icon), contents).response
+    let background = ui.painter().add(egui::Shape::Noop);
+    let menu = egui::menu::menu_custom_button(ui, control_button(ui, icon).frame(false), contents);
+    let response = menu.response;
+    if response.enabled() {
+        let palette = Palette::new(ui.ctx());
+        let (hover, press) = button_feedback(Color32::TRANSPARENT, palette.rail_hover, false);
+        let fill = if menu.inner.is_some() || response.is_pointer_button_down_on() {
+            press
+        } else if response.hovered() {
+            hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().set(
+            background,
+            egui::Shape::rect_filled(response.rect, BUTTON_CORNER_RADIUS, fill),
+        );
+        if menu.inner.is_none() {
+            button_focus(ui, &response, BUTTON_CORNER_RADIUS);
+        }
+    }
+    response
 }
 
 #[derive(Clone, Copy)]
@@ -1234,6 +1255,46 @@ pub fn form_button(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_menu_button_has_no_idle_fill() {
+        let context = egui::Context::default();
+        let frame = |pointer| {
+            let mut rect = egui::Rect::NOTHING;
+            let mut hover = Color32::TRANSPARENT;
+            let output = context.run(
+                egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(pointer)],
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        hover = Palette::new(context).rail_hover;
+                        rect = reader_menu(ui, toolbar_icon!("download"), |_| {}).rect;
+                    });
+                },
+            );
+            let fills: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(shape)
+                        if shape.rect == rect && shape.fill != Color32::TRANSPARENT =>
+                    {
+                        Some(shape.fill)
+                    }
+                    _ => None,
+                })
+                .collect();
+            (rect, fills, hover)
+        };
+        let outside = egui::pos2(500.0, 500.0);
+        let (rect, fills, _) = frame(outside);
+        assert!(fills.is_empty());
+        let (_, fills, hover) = frame(rect.center());
+        assert_eq!(fills, [hover]);
+        assert!(frame(outside).1.is_empty());
+    }
 
     #[test]
     fn primary_button_darkens_on_hover_without_changing_bounds() {
