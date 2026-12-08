@@ -1,0 +1,486 @@
+use super::{
+    localization::tr,
+    update_download::{curl, Package},
+    workspace,
+};
+use eframe::egui;
+use semver::Version;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+const REPOSITORY: Option<&str> = option_env!("PDFSEE_UPDATE_REPOSITORY");
+const IGNORE_KEY: &str = "pdfsee.ignored_update_version";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Release {
+    Current,
+    Available {
+        version: Version,
+        url: String,
+        package: Option<Package>,
+    },
+}
+
+enum Check {
+    Idle,
+    Pending(Receiver<Result<Release, String>>),
+    Done(Result<Release, String>),
+}
+
+pub struct About {
+    pub visible: bool,
+    repository: Option<&'static str>,
+    ignored: Option<Version>,
+    check: Check,
+    download_error: Option<String>,
+}
+
+impl About {
+    pub fn new(context: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
+        let mut about = Self {
+            visible: false,
+            repository: REPOSITORY.filter(|repository| repository_slug(repository)),
+            ignored: storage
+                .and_then(|storage| storage.get_string(IGNORE_KEY))
+                .and_then(|saved| Version::parse(&saved).ok()),
+            check: Check::Idle,
+            download_error: None,
+        };
+        about.start(context);
+        about
+    }
+
+    pub fn save(&self, storage: &mut dyn eframe::Storage) {
+        if let Some(version) = &self.ignored {
+            storage.set_string(IGNORE_KEY, version.to_string());
+        }
+    }
+
+    pub fn show_download_error(&mut self, error: String) {
+        self.visible = true;
+        self.download_error = Some(error);
+    }
+
+    pub(super) fn check_now(&mut self, context: &egui::Context) {
+        self.visible = true;
+        if !matches!(self.check, Check::Pending(_)) {
+            self.download_error = None;
+            self.start(context);
+        }
+    }
+
+    fn start(&mut self, context: &egui::Context) {
+        let Some(repository) = self.repository else {
+            return;
+        };
+        let (send, receive) = mpsc::sync_channel(1);
+        let context = context.clone();
+        match std::thread::Builder::new()
+            .name("pdfsee-update-check".into())
+            .spawn(move || {
+                let _ = send.send(fetch(repository));
+                context.request_repaint();
+            }) {
+            Ok(_) => self.check = Check::Pending(receive),
+            Err(error) => self.check = Check::Done(Err(error.to_string())),
+        }
+    }
+
+    pub fn show(&mut self, context: &egui::Context) -> Option<Package> {
+        if let Check::Pending(result) = &self.check {
+            match result.try_recv() {
+                Ok(result) => {
+                    if let Ok(Release::Available { version, .. }) = &result {
+                        self.visible |= self.ignored.as_ref() != Some(version);
+                    }
+                    self.check = Check::Done(result);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.check = Check::Done(Err(tr(
+                        "Update check ended unexpectedly.",
+                        "更新检查意外结束。",
+                    )
+                    .into()));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if !self.visible {
+            return None;
+        }
+        if let Check::Done(Ok(Release::Available {
+            version,
+            url,
+            package,
+        })) = &self.check
+        {
+            let ignored = self.ignored.as_ref() == Some(version);
+            return match update_prompt(
+                context,
+                version,
+                url,
+                package.as_ref(),
+                ignored,
+                self.download_error.as_deref(),
+            ) {
+                UpdateAction::Dismiss => {
+                    self.visible = false;
+                    None
+                }
+                UpdateAction::Ignore => {
+                    self.ignored = Some(version.clone());
+                    self.visible = false;
+                    None
+                }
+                UpdateAction::Download => {
+                    self.download_error = None;
+                    package.clone()
+                }
+                UpdateAction::None => None,
+            };
+        }
+        let mut check_again = false;
+        let palette = workspace::Palette::new(context);
+        let card = workspace::dialog_card(context, "about-pdfsee").show(context, |ui| {
+            ui.set_width(388.0);
+            let widgets = &mut ui.visuals_mut().widgets;
+            for (widget, fill) in [
+                (&mut widgets.inactive, palette.paper),
+                (&mut widgets.hovered, palette.rail_hover),
+                (&mut widgets.active, palette.selected),
+            ] {
+                widget.weak_bg_fill = fill;
+                widget.bg_fill = fill;
+                widget.bg_stroke = egui::Stroke::new(1.0, palette.rule);
+                widget.expansion = 0.0;
+            }
+            ui.horizontal(|ui| {
+                ui.add(workspace::image(ui.ctx(), workspace::LOGO, 44.0));
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    workspace::dialog_heading(ui, tr("About PDFSee", "关于 PDFSee"));
+                    ui.label(
+                        egui::RichText::new(format!("{} {VERSION}", tr("Version", "版本")))
+                            .color(palette.secondary_label),
+                    );
+                });
+            });
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(10.0);
+            if self.repository.is_none() {
+                workspace::form_hint(
+                    ui,
+                    tr("This build has no update source.", "此构建未配置更新来源。"),
+                );
+            } else {
+                match &self.check {
+                    Check::Idle => {}
+                    Check::Pending(_) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(tr("Checking for updates…", "正在检查更新…"));
+                        });
+                    }
+                    Check::Done(Ok(Release::Current)) => {
+                        ui.label(tr("You have the latest version.", "当前已是最新版本。"));
+                    }
+                    Check::Done(Ok(Release::Available { .. })) => unreachable!(),
+                    Check::Done(Err(error)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                }
+            }
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.hyperlink_to(tr("Feedback", "反馈"), "https://pdfsee.pages.dev/feedback");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let close = ui.add(update_button(tr("Close", "关闭"), 72.0)).clicked();
+                    if self.repository.is_some() {
+                        check_again = ui
+                            .add_enabled(
+                                !matches!(self.check, Check::Pending(_)),
+                                update_button(tr("Check for updates", "检查更新"), 125.0),
+                            )
+                            .clicked();
+                    }
+                    close
+                })
+                .inner
+            })
+            .inner
+        });
+        if card.inner || card.should_close() {
+            self.visible = false;
+        }
+        if check_again {
+            self.check_now(context);
+        }
+        None
+    }
+}
+
+enum UpdateAction {
+    None,
+    Dismiss,
+    Ignore,
+    Download,
+}
+
+fn update_prompt(
+    context: &egui::Context,
+    version: &Version,
+    url: &str,
+    package: Option<&Package>,
+    ignored: bool,
+    error: Option<&str>,
+) -> UpdateAction {
+    let palette = workspace::Palette::new(context);
+    let mut action = UpdateAction::None;
+    let card = workspace::dialog_card(context, "update-available").show(context, |ui| {
+        ui.set_width((context.screen_rect().width() - 80.0).clamp(280.0, 474.0));
+        ui.horizontal_top(|ui| {
+            ui.add(workspace::image(ui.ctx(), workspace::LOGO, 50.0));
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                workspace::dialog_heading(ui, tr("PDFSee update available", "PDFSee 有新版本"));
+                ui.label(
+                    egui::RichText::new(format!("{VERSION} → {version}"))
+                        .size(14.0)
+                        .color(palette.secondary_label),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if ui
+                    .add(workspace::button_surface(
+                        egui::Button::new(egui::RichText::new("×").size(21.0))
+                            .min_size(egui::vec2(26.0, 26.0)),
+                        egui::Color32::TRANSPARENT,
+                        egui::Stroke::NONE,
+                    ))
+                    .on_hover_text(tr("Close dialog", "关闭对话框"))
+                    .clicked()
+                {
+                    action = UpdateAction::Dismiss;
+                }
+            });
+        });
+        ui.add_space(14.0);
+        let description = if package.is_some() {
+            tr(
+                "Installation starts after the download completes.",
+                "下载完成后将启动安装。",
+            )
+        } else {
+            tr(
+                "Visit the release page for available installers.",
+                "请在发布页查看可用的安装包。",
+            )
+        };
+        ui.label(
+            egui::RichText::new(description)
+                .family(egui::FontFamily::Name("dialog-body".into()))
+                .size(14.0)
+                .color(palette.label),
+        );
+        if let Some(error) = error {
+            ui.add_space(6.0);
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+            if package.is_some() {
+                ui.hyperlink_to(tr("Release notes", "查看发布说明"), url);
+            }
+            if !ignored
+                && ui
+                    .add(workspace::button_surface(
+                        egui::Button::new(tr("Ignore this version", "忽略此版本")),
+                        egui::Color32::TRANSPARENT,
+                        egui::Stroke::NONE,
+                    ))
+                    .clicked()
+            {
+                action = UpdateAction::Ignore;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if package.is_none() {
+                    tr("Open release page", "打开发布页")
+                } else if error.is_some() {
+                    tr("Retry download", "重试下载")
+                } else {
+                    tr("Download and install", "下载并安装")
+                };
+                if ui
+                    .add(workspace::button_surface(
+                        update_button(
+                            egui::RichText::new(label).color(egui::Color32::WHITE),
+                            116.0,
+                        ),
+                        palette.primary,
+                        egui::Stroke::NONE,
+                    ))
+                    .clicked()
+                {
+                    if package.is_some() {
+                        action = UpdateAction::Download;
+                    } else {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+                if ui
+                    .add(workspace::button_surface(
+                        update_button(tr("Later", "稍后"), 72.0),
+                        palette.paper,
+                        egui::Stroke::new(1.0, palette.rule),
+                    ))
+                    .clicked()
+                {
+                    action = UpdateAction::Dismiss;
+                }
+            });
+        });
+    });
+    if card.should_close() {
+        UpdateAction::Dismiss
+    } else {
+        action
+    }
+}
+
+fn update_button(label: impl Into<egui::RichText>, width: f32) -> egui::Button<'static> {
+    egui::Button::new(label.into().size(13.0).strong())
+        .min_size(egui::vec2(width, 32.0))
+        .corner_radius(6)
+}
+
+fn repository_slug(value: &str) -> bool {
+    let Some((owner, repo)) = value.split_once('/') else {
+        return false;
+    };
+    [owner, repo].into_iter().all(|part| {
+        !part.is_empty()
+            && !matches!(part, "." | "..")
+            && part
+                .bytes()
+                .all(|value| value.is_ascii_alphanumeric() || b"-_.".contains(&value))
+    })
+}
+
+fn fetch(repository: &str) -> Result<Release, String> {
+    let mut command = curl();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command
+        .args([
+            "--max-time",
+            "15",
+            "--max-filesize",
+            "2097152",
+            "--header",
+            "Accept: application/vnd.github+json",
+        ])
+        .arg(format!(
+            "https://api.github.com/repos/{repository}/releases/latest"
+        ))
+        .output()
+        .map_err(|error| format!("{}: {error}", tr("Could not run curl", "无法运行 curl")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{}: {}",
+            tr("Could not check for updates", "无法检查更新"),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_release(
+        repository,
+        &output.stdout,
+        &Version::parse(VERSION).expect("Cargo package version"),
+    )
+    .ok_or_else(|| {
+        tr(
+            "The release server returned an invalid response.",
+            "发布服务返回的数据无效。",
+        )
+        .into()
+    })
+}
+
+fn parse_release(repository: &str, response: &[u8], current: &Version) -> Option<Release> {
+    if response.len() > MAX_RESPONSE {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(response).ok()?;
+    if json.get("draft")?.as_bool()? || json.get("prerelease")?.as_bool()? {
+        return None;
+    }
+    let tag = json.get("tag_name")?.as_str()?;
+    let version = Version::parse(tag.strip_prefix('v')?).ok()?;
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return None;
+    }
+    Some(if version > *current {
+        Release::Available {
+            version,
+            url: format!("https://github.com/{repository}/releases/tag/{tag}"),
+            package: Package::for_current_platform(&json, repository, tag),
+        }
+    } else {
+        Release::Current
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_check_uses_only_new_stable_releases_from_the_configured_repository() {
+        let repo = "example/pdfsee";
+        assert!(repository_slug(repo));
+        for invalid in ["a/..", "../a", "https://github.com/a/b", "a/b?z=1"] {
+            assert!(!repository_slug(invalid));
+        }
+        let current = Version::parse("0.2.9").unwrap();
+        for (tag, draft, prerelease, result) in [
+            (
+                "v0.2.10",
+                false,
+                false,
+                Some(Release::Available {
+                    version: Version::parse("0.2.10").unwrap(),
+                    url: "https://github.com/example/pdfsee/releases/tag/v0.2.10".into(),
+                    package: None,
+                }),
+            ),
+            ("v0.2.8", false, false, Some(Release::Current)),
+            ("v0.2.9", false, false, Some(Release::Current)),
+            ("v9.0.0", true, false, None),
+            ("v9.0.0", false, true, None),
+            ("v9.0.0-rc.1", false, false, None),
+            ("https://other.example/", false, false, None),
+        ] {
+            let response = serde_json::json!({
+                "tag_name": tag,
+                "draft": draft,
+                "prerelease": prerelease,
+                "html_url": "https://other.example/"
+            });
+            assert_eq!(
+                parse_release(repo, response.to_string().as_bytes(), &current),
+                result
+            );
+        }
+    }
+}

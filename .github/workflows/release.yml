@@ -1,433 +1,327 @@
 name: Build desktop installers
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
-      supplement_linux:
-        description: 为当前版本补发 Linux ARM64 AppImage、DEB 和 RPM
+      notarize_macos:
+        description: Sign and notarize the macOS DMG using repository secrets
         type: boolean
         default: false
-      replace_linux:
-        description: 补发时用新构建替换当前版本的全部 Linux 安装包
-        type: boolean
-        default: false
-      arch:
-        description: DMG 架构
-        required: true
-        default: universal
-        type: choice
-        options:
-          - universal
-          - arm64
-          - x64
+  push:
+    tags: ['v*']
 
 permissions:
   contents: read
 
 concurrency:
-  group: installers-${{ github.ref }}
+  group: desktop-installers-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  RUST_VERSION: '1.89.0'
+  PDFSEE_UPDATE_REPOSITORY: ${{ github.repository }}
+
 jobs:
-  release:
-    name: macOS installer
-    if: ${{ !inputs.supplement_linux }}
+  macos:
+    name: macOS universal DMG
     runs-on: macos-15
     timeout-minutes: 90
-    outputs:
-      dmg_name: ${{ steps.version.outputs.dmg_name }}
-    defaults:
-      run:
-        shell: bash
+    env:
+      NOTARIZE: ${{ github.ref_type == 'tag' || inputs.notarize_macos == true }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
         with:
-          node-version: '24'
-
-      - name: Resolve release version
-        id: version
-        env:
-          INPUT_ARCH: ${{ inputs.arch }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        shell: bash
         run: |
           set -euo pipefail
-          VERSION=$(node -p 'require("./package.json").version')
-          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
-            echo '发布标签必须与 package.json 的版本一致。' >&2
-            exit 1
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" x86_64-apple-darwin aarch64-apple-darwin
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+          python3 -m pip install -r scripts/dmg-requirements.txt
+          echo "PDFSEE_DMGBUILD=$(command -v dmgbuild)" >> "$GITHUB_ENV"
+          if ! /usr/bin/arch -x86_64 /usr/bin/true; then
+            sudo softwareupdate --install-rosetta --agree-to-license
           fi
-          ARCH=${INPUT_ARCH:-universal}
-          case "$ARCH" in
-            universal|arm64|x64) ;;
-            *) exit 2 ;;
-          esac
-          DMG_NAME="PDFSee-macos-$VERSION.dmg"
-          if [[ "$ARCH" != universal ]]; then
-            DMG_NAME="PDFSee-macos-$VERSION-$ARCH.dmg"
-          fi
-          echo "arch=$ARCH" >> "$GITHUB_OUTPUT"
-          echo "dmg_name=$DMG_NAME" >> "$GITHUB_OUTPUT"
-
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Test
-        run: npm test
-
-      - name: Import Developer ID certificate
+          /usr/bin/arch -x86_64 /usr/bin/true
+      - name: Test desktop and rendering
+        run: python3 scripts/desktop-smoke.py "${{ runner.temp }}/pdfsee-smoke"
+      - name: Import Developer ID into a temporary keychain
+        if: env.NOTARIZE == 'true'
+        shell: bash
         env:
           MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           set -euo pipefail
-          for name in MACOS_CERTIFICATE_BASE64 MACOS_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
+          for name in MACOS_CERTIFICATE_BASE64 MACOS_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD; do
             if [[ -z "${!name}" ]]; then
               echo "::error::Missing secret $name"
               exit 1
             fi
           done
           umask 077
-          CERTIFICATE_PATH="$RUNNER_TEMP/pdfsee-developer-id.p12"
-          KEYCHAIN_PATH="$RUNNER_TEMP/pdfsee-signing.keychain-db"
-          printf '%s' "$MACOS_CERTIFICATE_BASE64" | base64 --decode > "$CERTIFICATE_PATH"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$CERTIFICATE_PATH" -P "$MACOS_CERTIFICATE_PASSWORD" -t cert -f pkcs12 -k "$KEYCHAIN_PATH" -T /usr/bin/codesign -T /usr/bin/security
-          security list-keychains -d user -s "$KEYCHAIN_PATH" "$HOME/Library/Keychains/login.keychain-db"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          rm -f "$CERTIFICATE_PATH"
-
-      - name: Build, sign and notarize DMG
+          keychain="$RUNNER_TEMP/pdfsee-signing.keychain-db"
+          certificate="$RUNNER_TEMP/pdfsee-developer-id.p12"
+          trap 'rm -f "$certificate"' EXIT
+          printf '%s' "$MACOS_CERTIFICATE_BASE64" | base64 --decode > "$certificate"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$certificate" -P "$MACOS_CERTIFICATE_PASSWORD" -f pkcs12 \
+            -k "$keychain" -T /usr/bin/codesign
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain"
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application:/{print $2}')
+          if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo "::error::Expected exactly one valid Developer ID Application identity."
+            exit 1
+          fi
+          echo "PDFSEE_CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: Package and verify both macOS architectures
+        if: env.NOTARIZE != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/package-desktop.py --format dmg --universal \
+            --pdfium-archive "$RUNNER_TEMP/pdfsee-smoke/pdfium.tgz" \
+            --smoke-pdf "$RUNNER_TEMP/pdfsee-smoke/smoke.pdf"
+          cd dist
+          shasum -a 256 -c *.sha256
+      - name: Package, notarize and verify the distribution DMG
+        if: env.NOTARIZE == 'true'
+        shell: bash
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-          PDFSEE_MAC_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          RELEASE_ARCH: ${{ steps.version.outputs.arch }}
-        run: npm run package:mac -- "--$RELEASE_ARCH"
-
-      - name: Verify notarized installer
-        env:
-          DMG_NAME: ${{ steps.version.outputs.dmg_name }}
         run: |
           set -euo pipefail
-          DMG_PATH="release/$DMG_NAME"
-          xcrun stapler validate "$DMG_PATH"
-          spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG_PATH"
-          hdiutil verify "$DMG_PATH"
-          cd release
-          shasum -a 256 "$DMG_NAME" > SHA256SUMS-macos.txt
-
+          python3 scripts/package-desktop.py --format dmg --universal --notarize \
+            --pdfium-archive "$RUNNER_TEMP/pdfsee-smoke/pdfium.tgz" \
+            --smoke-pdf "$RUNNER_TEMP/pdfsee-smoke/smoke.pdf"
+          cd dist
+          shasum -a 256 -c *.sha256
       - name: Upload verified DMG
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: macos-installer
+          name: macos-universal-${{ env.NOTARIZE == 'true' && 'notarized' || 'local-signature' }}
+          path: dist/PDFSee-macos-*
           if-no-files-found: error
-          path: |
-            release/${{ steps.version.outputs.dmg_name }}
-            release/SHA256SUMS-macos.txt
-
-      - name: Remove signing material
-        if: always()
+      - name: Remove signing keychain
+        if: always() && env.NOTARIZE == 'true'
+        shell: bash
         run: |
-          set -euo pipefail
-          KEYCHAIN_PATH="$RUNNER_TEMP/pdfsee-signing.keychain-db"
-          if [[ -f "$KEYCHAIN_PATH" ]]; then
-            security delete-keychain "$KEYCHAIN_PATH"
-          fi
+          keychain="$RUNNER_TEMP/pdfsee-signing.keychain-db"
+          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
           rm -f "$RUNNER_TEMP/pdfsee-developer-id.p12"
 
   windows:
-    name: Windows installer (x64)
-    if: ${{ !inputs.supplement_linux }}
-    runs-on: windows-2025
-    timeout-minutes: 30
-    outputs:
-      exe_name: ${{ steps.version.outputs.exe_name }}
-    defaults:
-      run:
-        shell: bash
+    name: Windows ${{ matrix.arch }} portable ZIP
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
         with:
-          node-version: '24'
-
-      - name: Resolve release version
-        id: version
-        run: |
-          set -euo pipefail
-          VERSION=$(node -p 'require("./package.json").version')
-          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
-            echo '发布标签必须与 package.json 的版本一致。' >&2
-            exit 1
-          fi
-          echo "exe_name=PDFSee-windows-$VERSION.exe" >> "$GITHUB_OUTPUT"
-
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Test
-        run: npm test
-
-      - name: Build NSIS installer
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install native Rust toolchain
+        shell: pwsh
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm run package:win
-
-      - name: Check installer and generate checksum
-        env:
-          EXE_NAME: ${{ steps.version.outputs.exe_name }}
+          RUST_TARGET: ${{ matrix.target }}
         run: |
-          set -euo pipefail
-          cd release
-          test -s "$EXE_NAME"
-          sha256sum "$EXE_NAME" > SHA256SUMS-windows.txt
-          sha256sum --check SHA256SUMS-windows.txt
+          $toolchain = "$env:RUST_VERSION-$env:RUST_TARGET"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+      - name: Test desktop and rendering
+        shell: pwsh
+        run: python scripts/desktop-smoke.py "$env:RUNNER_TEMP/pdfsee-smoke"
+      - name: Build and smoke-test the packaged application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'pdfsee-smoke'
+          python scripts/package-desktop.py --format zip --pdfium-archive "$work/pdfium.tgz" --smoke-pdf "$work/smoke.pdf"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/PDFSee-windows-*.zip*
+          if-no-files-found: error
+          compression-level: 0
 
-      - name: Upload Windows installer
-        uses: actions/upload-artifact@v4
+  windows_installer:
+    name: Windows ARM64 and x64 installer
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-arm64
+          path: windows-zips
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-x64
+          path: windows-zips
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis --yes --no-progress
+      - name: Build the dual-architecture NSIS installer
+        shell: pwsh
+        run: python scripts/package-desktop.py --windows-universal windows-zips
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-installer
+          path: dist/PDFSee-windows-*-arm64-x64.exe*
           if-no-files-found: error
-          path: |
-            release/${{ steps.version.outputs.exe_name }}
-            release/SHA256SUMS-windows.txt
+          compression-level: 0
+
+  windows_installer_smoke:
+    name: Verify Windows installer on ${{ matrix.arch }}
+    needs: windows_installer
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-installer
+          path: windows-installer
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-${{ matrix.arch }}
+          path: windows-zip
+      - name: Install and render a PDF with the native payload
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'pdfsee-installer-smoke'
+          $destination = Join-Path $work 'installed'
+          $reference = Join-Path $work 'reference'
+          $sample = Join-Path $work 'smoke.pdf'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          python -c "import runpy, sys; from pathlib import Path; runpy.run_path('scripts/desktop-smoke.py')['write_sample'](Path(sys.argv[1]))" $sample
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = Get-Item windows-installer/*.exe
+          $zip = Get-Item windows-zip/*.zip
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $reference
+          $result = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$destination" -Wait -PassThru
+          if ($result.ExitCode -ne 0) {
+            throw "Installer exited with $($result.ExitCode)"
+          }
+          foreach ($file in 'pdfsee.exe', 'pdfium.dll') {
+            $expected = Get-FileHash -LiteralPath "$reference/$($zip.BaseName)/$file"
+            $installed = Get-FileHash -LiteralPath "$destination/$file"
+            if ($expected.Hash -ne $installed.Hash) { throw "Wrong payload selected for $file" }
+          }
+          $versionInfo = (Get-Item "$destination/pdfsee.exe").VersionInfo
+          if ($versionInfo.FileDescription -ne 'PDFSee' -or $versionInfo.ProductName -ne 'PDFSee') {
+            throw 'PDFSee executable display name is missing'
+          }
+          $result = Start-Process -FilePath "$destination/pdfsee.exe" -ArgumentList @(
+            '--check-runtime', "`"$sample`""
+          ) -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "Installed PDFSee exited with $($result.ExitCode)" }
+          $lock = [IO.File]::Open("$destination/pdfsee.exe", 'Open', 'Read', 'Read')
+          try {
+            $result = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$destination" -Wait -PassThru
+            if ($result.ExitCode -ne 4) { throw "Expected the file-in-use exit code, got $($result.ExitCode)" }
+          } finally {
+            $lock.Dispose()
+          }
+          $uninstaller = Join-Path $destination 'Uninstall PDFSee.exe'
+          $result = Start-Process -FilePath $uninstaller -ArgumentList "/S _?=$destination" -Wait -PassThru
+          if ($result.ExitCode -ne 0 -or (Test-Path "$destination/pdfsee.exe")) {
+            throw 'PDFSee uninstall failed'
+          }
 
   linux:
-    name: Linux packages (${{ matrix.arch }})
+    name: Linux and UOS ${{ matrix.arch }} packages
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x64
             runner: ubuntu-24.04
-            script: package:linux
-            appimage_suffix: '-x86_64'
             deb_arch: amd64
-            rpm_arch: x86_64
           - arch: arm64
             runner: ubuntu-24.04-arm
-            script: package:linux:arm64
-            appimage_suffix: '-arm64'
             deb_arch: arm64
-            rpm_arch: aarch64
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
         with:
-          node-version: '24'
-
-      - name: Resolve Linux package names
-        id: version
-        env:
-          APPIMAGE_SUFFIX: ${{ matrix.appimage_suffix }}
-          DEB_ARCH: ${{ matrix.deb_arch }}
-          RPM_ARCH: ${{ matrix.rpm_arch }}
+          persist-credentials: false
+      - name: Build and test against glibc 2.28
+        shell: bash
         run: |
           set -euo pipefail
-          VERSION=$(node -p 'require("./package.json").version')
-          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
-            echo '发布标签必须与 package.json 的版本一致。' >&2
-            exit 1
-          fi
-          echo "appimage=PDFSee-linux-$VERSION$APPIMAGE_SUFFIX.AppImage" >> "$GITHUB_OUTPUT"
-          echo "deb=PDFSee-linux-$VERSION-$DEB_ARCH.deb" >> "$GITHUB_OUTPUT"
-          echo "rpm=PDFSee-linux-$VERSION-$RPM_ARCH.rpm" >> "$GITHUB_OUTPUT"
-
-      - name: Install dependencies
+          mkdir -p dist "$RUNNER_TEMP/pdfsee-smoke"
+          docker run --rm \
+            --env RUST_VERSION --env GITHUB_REF_TYPE --env GITHUB_REF_NAME --env PDFSEE_UPDATE_REPOSITORY \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/dist,dst=/out" \
+            --mount "type=bind,src=$RUNNER_TEMP/pdfsee-smoke,dst=/smoke" \
+            debian:10.13-slim \
+            bash /src/scripts/build-linux-release.sh
+      - name: Check X11 window and build AppImage and RPM
+        shell: bash
+        env:
+          DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
+          set -euo pipefail
+          # libfuse is unnecessary because the AppImage tools are run in extraction mode.
           sudo apt-get update
-          sudo apt-get install -y rpm
-          npm install --no-audit --no-fund
-
-      - name: Test
-        run: npm test
-
-      - name: Build AppImage, DEB and RPM
-        env:
-          PACKAGE_SCRIPT: ${{ matrix.script }}
-        run: npm run "$PACKAGE_SCRIPT"
-
-      - name: Verify Linux packages
-        env:
-          APPIMAGE_NAME: ${{ steps.version.outputs.appimage }}
-          DEB: ${{ steps.version.outputs.deb }}
-          RPM: ${{ steps.version.outputs.rpm }}
-          DEB_ARCH: ${{ matrix.deb_arch }}
-          RPM_ARCH: ${{ matrix.rpm_arch }}
-        run: |
-          set -euo pipefail
-          cd release
-          test -x "$APPIMAGE_NAME"
-          "./$APPIMAGE_NAME" --appimage-extract >/dev/null
-          test -x squashfs-root/AppRun
-          test -s squashfs-root/resources/app.asar
-          grep -Eq '^MimeType=.*application/pdf;' squashfs-root/*.desktop
-          test "$(dpkg-deb -f "$DEB" Architecture)" = "$DEB_ARCH"
-          test "$(rpm -qp --qf '%{ARCH}' "$RPM")" = "$RPM_ARCH"
-          dpkg-deb -x "$DEB" deb-content
-          test -s deb-content/usr/share/icons/hicolor/512x512/apps/pdfsee.png
-          rpm -qlp "$RPM" > rpm-files.txt
-          grep -Fx '/usr/share/icons/hicolor/512x512/apps/pdfsee.png' rpm-files.txt
-          if grep -Eq '^/usr/lib(64)?/\.build-id/' rpm-files.txt; then
-            echo 'RPM 包含可能与其他 Electron 应用冲突的 build-id 链接。' >&2
-            exit 1
-          fi
-
-      - name: Upload Linux packages
-        uses: actions/upload-artifact@v4
+          sudo apt-get install -y rpm file desktop-file-utils squashfs-tools libgl1 libegl1 libxkbcommon-x11-0 \
+            xvfb xauth xdotool libxcursor1 libxi6 libxrandr2
+          packages=(dist/PDFSee-linux-*-"$DEB_ARCH".deb)
+          test -f "${packages[0]}"
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          dpkg-deb -x "${packages[0]}" "$work"
+          bash scripts/check-linux-window.sh "$work/opt/pdfsee/pdfsee" "$RUNNER_TEMP/pdfsee-smoke/smoke.pdf"
+          python3 scripts/package-linux-formats.py "${packages[0]}" --smoke-pdf "$RUNNER_TEMP/pdfsee-smoke/smoke.pdf"
+          cd dist
+          for checksum in *.sha256; do sha256sum -c "$checksum"; done
+      - uses: actions/upload-artifact@v7
         with:
-          name: linux-${{ matrix.arch }}-installer
+          name: linux-uos-${{ matrix.arch }}
+          path: dist/PDFSee-linux-*
           if-no-files-found: error
-          path: |
-            release/${{ steps.version.outputs.appimage }}
-            release/${{ steps.version.outputs.deb }}
-            release/${{ steps.version.outputs.rpm }}
-
-  publish:
-    name: Publish GitHub Release assets
-    needs: [release, windows, linux]
-    if: >-
-      !cancelled() && needs.linux.result == 'success' &&
-      ((startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' && needs.windows.result == 'success') ||
-      (inputs.supplement_linux && github.ref_name == github.event.repository.default_branch))
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Download installers
-        uses: actions/download-artifact@v5
-        with:
-          pattern: '*-installer'
-          merge-multiple: true
-          path: release
-
-      - name: Verify and publish installers
-        id: published
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          DMG_NAME: ${{ needs.release.outputs.dmg_name }}
-          EXE_NAME: ${{ needs.windows.outputs.exe_name }}
-          SUPPLEMENT_LINUX: ${{ inputs.supplement_linux }}
-          REPLACE_LINUX: ${{ inputs.replace_linux }}
-        run: |
-          set -euo pipefail
-          VERSION=$(node -p 'require("./package.json").version')
-          TAG="v$VERSION"
-          linux_additions=(
-            "PDFSee-linux-$VERSION-arm64.AppImage"
-            "PDFSee-linux-$VERSION-amd64.deb" "PDFSee-linux-$VERSION-arm64.deb"
-            "PDFSee-linux-$VERSION-x86_64.rpm" "PDFSee-linux-$VERSION-aarch64.rpm"
-          )
-          cd release
-          for file in "${linux_additions[@]}"; do test -s "$file"; done
-
-          if [[ "$SUPPLEMENT_LINUX" == true && "$REPLACE_LINUX" == true ]]; then
-            EXISTING=$(gh release view "$TAG" --json isDraft,isPrerelease,assets)
-            jq -e '.isDraft == false and .isPrerelease == false' <<< "$EXISTING" >/dev/null
-            DMG_NAME="PDFSee-macos-$VERSION.dmg"
-            EXE_NAME="PDFSee-windows-$VERSION.exe"
-            x64_appimage="PDFSee-linux-$VERSION-x86_64.AppImage"
-            test -s "$x64_appimage"
-            gh release download "$TAG" --pattern SHA256SUMS.txt --clobber
-            awk -v mac="$DMG_NAME" -v win="$EXE_NAME" '
-              $2 == mac || $2 == "*" mac { print; mac_count++ }
-              $2 == win || $2 == "*" win { print; win_count++ }
-              END { if (mac_count != 1 || win_count != 1) exit 1 }
-            ' SHA256SUMS.txt > SHA256SUMS-desktop.txt
-            sha256sum "$x64_appimage" "${linux_additions[@]}" > SHA256SUMS-linux.txt
-            sha256sum --check SHA256SUMS-linux.txt
-            cat SHA256SUMS-desktop.txt SHA256SUMS-linux.txt > SHA256SUMS.txt
-            gh release upload "$TAG" "$x64_appimage" "${linux_additions[@]}" SHA256SUMS.txt SHA256SUMS-linux.txt --clobber
-            legacy_appimage="PDFSee-linux-$VERSION.AppImage"
-            if jq -e --arg name "$legacy_appimage" 'any(.assets[]; .name == $name)' <<< "$EXISTING" >/dev/null; then
-              gh release delete-asset "$TAG" "$legacy_appimage" --yes
-            fi
-          elif [[ "$SUPPLEMENT_LINUX" == true ]]; then
-            # Keep the original release, installers and main checksum intact.
-            EXISTING=$(gh release view "$TAG" --json isDraft,isPrerelease,assets)
-            jq -e '.isDraft == false and .isPrerelease == false' <<< "$EXISTING" >/dev/null
-            digest_file=SHA256SUMS-linux.txt
-            for file in "${linux_additions[@]}"; do
-              if jq -e --arg name "$file" 'any(.assets[]; .name == $name)' <<< "$EXISTING" >/dev/null; then
-                gh release download "$TAG" --pattern "$file" --clobber
-              else
-                gh release upload "$TAG" "$file"
-              fi
-            done
-            sha256sum "${linux_additions[@]}" > "$digest_file"
-            if jq -e --arg name "$digest_file" 'any(.assets[]; .name == $name)' <<< "$EXISTING" >/dev/null; then
-              gh release download "$TAG" --pattern "$digest_file" --clobber
-              sha256sum --check "$digest_file"
-            else
-              gh release upload "$TAG" "$digest_file"
-            fi
-            DMG_NAME="PDFSee-macos-$VERSION.dmg"
-            EXE_NAME="PDFSee-windows-$VERSION.exe"
-          else
-            test "$TAG" = "$GITHUB_REF_NAME"
-            x64_appimage="PDFSee-linux-$VERSION-x86_64.AppImage"
-            test -s "$x64_appimage"
-            cat SHA256SUMS-macos.txt SHA256SUMS-windows.txt > SHA256SUMS.txt
-            sha256sum "$x64_appimage" "${linux_additions[@]}" >> SHA256SUMS.txt
-            sha256sum --check SHA256SUMS.txt
-            assets=("$DMG_NAME" "$EXE_NAME" "$x64_appimage" "${linux_additions[@]}" SHA256SUMS.txt)
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release upload "$TAG" "${assets[@]}" --clobber
-            else
-              gh release create "$TAG" "${assets[@]}" --verify-tag --title "PDFSee $TAG" --generate-notes
-            fi
-          fi
-
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "dmg_name=$DMG_NAME" >> "$GITHUB_OUTPUT"
-          echo "exe_name=$EXE_NAME" >> "$GITHUB_OUTPUT"
-
-      - name: Check out website branch
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          path: website-source
-
-      - name: Update website download links
-        working-directory: website-source
-        env:
-          WEBSITE_BRANCH: ${{ github.event.repository.default_branch }}
-          RELEASE_TAG: ${{ steps.published.outputs.tag }}
-          DMG_NAME: ${{ steps.published.outputs.dmg_name }}
-          EXE_NAME: ${{ steps.published.outputs.exe_name }}
-        run: |
-          set -euo pipefail
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          for attempt in 1 2 3; do
-            git fetch origin "refs/heads/$WEBSITE_BRANCH"
-            git checkout --detach FETCH_HEAD
-            node scripts/update-website-downloads.cjs "$RELEASE_TAG" "$DMG_NAME" "$EXE_NAME" "PDFSee-linux-${RELEASE_TAG#v}-x86_64.AppImage"
-            if git diff --quiet -- website/index.html website/en/index.html; then
-              exit 0
-            fi
-            git add -- website/index.html website/en/index.html
-            git commit -m "更新官网下载链接 $RELEASE_TAG"
-            if git push origin "HEAD:refs/heads/$WEBSITE_BRANCH"; then
-              exit 0
-            fi
-          done
-          exit 1

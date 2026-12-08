@@ -8,6 +8,7 @@ import subprocess
 
 application = defines["app"]
 background = defines["background"]
+application_name = os.path.basename(application)
 
 format = "UDZO"
 filesystem = "HFS+"
@@ -32,7 +33,7 @@ include_icon_view_settings = True
 include_list_view_settings = False
 
 arrange_by = None
-icon_locations = {"PDFSee.app": (150, 164), "Applications": (410, 164)}
+icon_locations = {application_name: (150, 164), "Applications": (410, 164)}
 icon_size = 80
 text_size = 13
 label_pos = "bottom"
@@ -45,6 +46,6 @@ def create_hook(mount_point, options):
     """Reject packaging metadata that invalidates the copied app's signature."""
     subprocess.run(
         ["/usr/bin/codesign", "--verify", "--deep", "--strict",
-         os.path.join(mount_point, "PDFSee.app")],
+         os.path.join(mount_point, application_name)],
         check=True,
     )
