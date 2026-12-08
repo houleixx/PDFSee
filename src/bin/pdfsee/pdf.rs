@@ -984,6 +984,81 @@ impl<'engine> Document<'engine> {
         Ok((Self(staged), undo))
     }
 
+    pub(super) fn save_with_opening_password(
+        &self,
+        engine: &'engine Pdfium,
+        path: &Path,
+        expected: Option<SourceVersion>,
+        current_password: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<(Self, SourceVersion), String> {
+        use lopdf::{
+            encryption::crypt_filters::{Aes256CryptFilter, CryptFilter},
+            EncryptionState, EncryptionVersion, Permissions,
+        };
+        use std::{collections::BTreeMap, sync::Arc};
+
+        let snapshot = self.reader_snapshot().map_err(message)?;
+        let mut document = lopdf::Document::load_mem_with_password(
+            &snapshot,
+            current_password.unwrap_or_default(),
+        )
+        .map_err(message)?;
+        let permissions = document
+            .encryption_state
+            .as_ref()
+            .map_or_else(Permissions::all, EncryptionState::permissions);
+        // Permissions may require a security handler even when opening is unrestricted.
+        if password.is_some() || permissions != Permissions::all() {
+            let mut key = [0; 32];
+            getrandom::fill(&mut key).map_err(message)?;
+            let mut owner_secret = [0; 32];
+            getrandom::fill(&mut owner_secret).map_err(message)?;
+            let owner_password = format!("{:x}", Sha256::digest(owner_secret));
+            if !document.trailer.has(b"ID") {
+                let id = lopdf::Object::string_literal(Sha256::digest(&snapshot)[..16].to_vec());
+                document.trailer.set("ID", vec![id.clone(), id]);
+            }
+            if document.version.as_str() < "1.7" {
+                document.version = "1.7".into();
+            }
+            let filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+            let encryption = EncryptionState::try_from(EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), filter)]),
+                file_encryption_key: &key,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: &owner_password,
+                user_password: password.unwrap_or_default(),
+                permissions,
+            })
+            .map_err(message)?;
+            document.encrypt(&encryption).map_err(message)?;
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).map_err(message)?;
+        if password.is_some() && Self::from_snapshot(engine, bytes.clone(), None).is_ok() {
+            return Err(super::localization::tr(
+                "Choose a non-empty opening password.",
+                "请输入有效的非空打开密码。",
+            )
+            .into());
+        }
+        let replacement = Self::from_snapshot(engine, bytes.clone(), password).map_err(message)?;
+        if replacement.page_count() != self.page_count() {
+            return Err(super::localization::tr(
+                "The resulting PDF has an unexpected page count.",
+                "处理后的 PDF 页数有误，文件未保存。",
+            )
+            .into());
+        }
+        let version = Self::write_versioned(path, expected, |file| {
+            file.write_all(&bytes).map_err(message)
+        })?;
+        Ok((replacement, version))
+    }
+
     pub fn save_edited_copy(
         &self,
         source: &Path,
@@ -1011,6 +1086,16 @@ impl<'engine> Document<'engine> {
         path: &Path,
         expected: Option<SourceVersion>,
     ) -> Result<SourceVersion, String> {
+        Self::write_versioned(path, expected, |file| {
+            self.0.save_to_writer(file).map_err(message)
+        })
+    }
+
+    fn write_versioned(
+        path: &Path,
+        expected: Option<SourceVersion>,
+        write: impl FnOnce(&mut File) -> Result<(), String>,
+    ) -> Result<SourceVersion, String> {
         const SOURCE_CHANGED: &str =
             "The PDF on disk changed. Save an edited copy to preserve both versions.";
         let permissions = if let Some(expected) = expected {
@@ -1032,9 +1117,7 @@ impl<'engine> Document<'engine> {
         };
 
         let mut staged = stage_output(path)?;
-        self.0
-            .save_to_writer(staged.as_file_mut())
-            .map_err(message)?;
+        write(staged.as_file_mut())?;
         let mut staged_reader = staged.reopen().map_err(|error| error.to_string())?;
         staged_reader.rewind().map_err(|error| error.to_string())?;
         let version =
@@ -1119,9 +1202,119 @@ pub fn stage_output(path: &Path) -> Result<tempfile::NamedTempFile, String> {
 }
 
 #[cfg(test)]
+pub(super) fn test_engine() -> &'static std::sync::Arc<Pdfium> {
+    static ENGINE: std::sync::OnceLock<std::sync::Arc<Pdfium>> = std::sync::OnceLock::new();
+    ENGINE.get_or_init(|| std::sync::Arc::new(load_engine().unwrap()))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    #[ignore = "requires the PDFium 7350 shared library"]
+    fn saves_and_changes_pdf_opening_password() {
+        let engine = test_engine();
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.pdf");
+        let protected = directory.path().join("protected.pdf");
+        let mut fixture = engine.create_new_pdf().unwrap();
+        let font = fixture.fonts_mut().helvetica();
+        fixture
+            .pages_mut()
+            .create_page_at_end(PdfPagePaperSize::a4())
+            .unwrap()
+            .objects_mut()
+            .create_text_object(
+                PdfPoints::new(20.0),
+                PdfPoints::new(40.0),
+                "Password fixture",
+                font,
+                PdfPoints::new(24.0),
+            )
+            .unwrap();
+        fixture.save_to_file(&source).unwrap();
+        let (document, original) = Document::open_tracked(&engine, &source, None).unwrap();
+        let (encrypted, version) = document
+            .save_with_opening_password(&engine, &protected, None, None, Some("打开密码-123"))
+            .unwrap();
+        assert_eq!(SourceVersion::read(&source).unwrap(), original);
+        assert!(Document::open(&engine, &protected, None).is_err());
+        assert!(Document::open(&engine, &protected, Some("wrong")).is_err());
+        assert_eq!(
+            encrypted.0.pages().first().unwrap().text().unwrap().all(),
+            "Password fixture"
+        );
+
+        let (updated, version) = encrypted
+            .save_with_opening_password(
+                &engine,
+                &protected,
+                Some(version),
+                Some("打开密码-123"),
+                Some("new-password"),
+            )
+            .unwrap();
+        assert!(Document::open(&engine, &protected, Some("打开密码-123")).is_err());
+        assert!(Document::open(&engine, &protected, Some("new-password")).is_ok());
+        let saved_version = updated.save_in_place(&protected, version).unwrap();
+        assert!(Document::open(&engine, &protected, None).is_err());
+        assert!(Document::open(&engine, &protected, Some("new-password")).is_ok());
+        assert!(updated
+            .save_with_opening_password(
+                &engine,
+                &protected,
+                Some(original),
+                Some("new-password"),
+                Some("another"),
+            )
+            .is_err());
+        assert_eq!(SourceVersion::read(&protected).unwrap(), saved_version);
+
+        let plain_copy = directory.path().join("without-password.pdf");
+        updated
+            .save_with_opening_password(&engine, &plain_copy, None, Some("new-password"), None)
+            .unwrap();
+        assert!(Document::open(&engine, &protected, None).is_err());
+        assert_eq!(SourceVersion::read(&protected).unwrap(), saved_version);
+        updated
+            .save_with_opening_password(
+                &engine,
+                &protected,
+                Some(saved_version),
+                Some("new-password"),
+                None,
+            )
+            .unwrap();
+        for path in [plain_copy, protected] {
+            let plain = Document::open(&engine, &path, None).unwrap();
+            assert_eq!(
+                plain.0.pages().first().unwrap().text().unwrap().all(),
+                "Password fixture"
+            );
+        }
+
+        let restricted = directory.path().join("restricted.pdf");
+        let mut fixture = lopdf::Document::load(&source).unwrap();
+        let encryption = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V2 {
+            document: &fixture,
+            owner_password: "owner",
+            user_password: "reader",
+            key_length: 40,
+            permissions: lopdf::Permissions::empty(),
+        })
+        .unwrap();
+        fixture.encrypt(&encryption).unwrap();
+        fixture.save(&restricted).unwrap();
+        let (locked, version) =
+            Document::open_tracked(engine, &restricted, Some("reader")).unwrap();
+        locked
+            .save_with_opening_password(engine, &restricted, Some(version), Some("reader"), None)
+            .unwrap();
+        let unlocked = Document::open(engine, &restricted, None).unwrap();
+        assert!(unlocked.snapshot_for_printing().is_err());
+    }
 
     fn verify_concurrent_page_reads(engine: &Pdfium, path: &Path) {
         let start = std::sync::Barrier::new(2);
@@ -1142,7 +1335,7 @@ mod tests {
     #[test]
     #[ignore = "requires the PDFium 7350 shared library"]
     fn opens_renders_exports_and_merges_documents() {
-        let engine = std::sync::Arc::new(load_engine().unwrap());
+        let engine = std::sync::Arc::clone(test_engine());
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("阅读样本.pdf");
         let output = directory.path().join("文字导出.docx");

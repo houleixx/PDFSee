@@ -56,7 +56,6 @@ pub fn show(
     dialog: &mut Dialog,
     context: &egui::Context,
     annotations: &[Annotation],
-    error: Option<&str>,
     open: &mut bool,
 ) -> Option<EditAction> {
     if let Dialog::DeletePage(page) = *dialog {
@@ -70,9 +69,6 @@ pub fn show(
                 "Delete this page from the document?",
                 "要从当前文档中删除这一页吗？",
             ));
-            if let Some(error) = error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -176,9 +172,6 @@ pub fn show(
     }
     let mut content_bounds = None;
     let mut content = |ui: &mut egui::Ui| {
-        if let Some(error) = error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
         match dialog {
             Dialog::Note {
                 index,
@@ -736,7 +729,7 @@ mod tests {
         };
         let mut open = true;
         let output = context.run(egui::RawInput::default(), |context| {
-            show(&mut dialog, context, &[], None, &mut open);
+            show(&mut dialog, context, &[], &mut open);
         });
         let texture = output
             .shapes

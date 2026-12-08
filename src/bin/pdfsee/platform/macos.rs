@@ -75,6 +75,8 @@ const MENU_COMMANDS: &[MenuCommand] = &[
     MenuCommand::Language(Language::System),
     MenuCommand::Language(Language::English),
     MenuCommand::Language(Language::SimplifiedChinese),
+    MenuCommand::Reader(Action::SetPassword),
+    MenuCommand::Reader(Action::RemovePassword),
 ];
 
 pub(super) fn take_commands() -> Vec<MenuCommand> {
@@ -123,6 +125,8 @@ unsafe fn submenu(parent: Id, title: &str) -> Id {
 pub(super) struct Registration {
     observer: Id,
     menu_installed: Cell<bool>,
+    password_item: Cell<Id>,
+    remove_password_item: Cell<Id>,
 }
 
 impl Registration {
@@ -152,7 +156,19 @@ impl Registration {
             Self {
                 observer,
                 menu_installed: Cell::new(false),
+                password_item: Cell::new(std::ptr::null_mut()),
+                remove_password_item: Cell::new(std::ptr::null_mut()),
             }
+        }
+    }
+
+    pub(super) fn update_password_menu(&self, title: &str, can_remove: bool) {
+        unsafe {
+            let item = self.password_item.get();
+            let remove = self.remove_password_item.get();
+            let _: () = msg_send![item, setTitle:ns_string(title)];
+            let hidden = if can_remove { NO } else { YES };
+            let _: () = msg_send![remove, setHidden:hidden];
         }
     }
 
@@ -221,12 +237,19 @@ impl Registration {
                 (tr("Open PDF…", "打开 PDF…"), "o", 0),
                 (tr("Save", "保存"), "s", 1),
                 (tr("Save As…", "另存为…"), "S", 2),
+                (tr("Set Opening Password…", "设置打开密码…"), "", 17),
+                (tr("Remove Opening Password…", "移除打开密码…"), "", 18),
                 (tr("Print…", "打印…"), "p", 3),
                 (tr("Save Print Layout…", "保存打印版 PDF…"), "", 12),
                 (tr("Close Document", "关闭文档"), "W", 4),
                 (tr("Close Window", "关闭窗口"), "w", 5),
             ] {
-                add(file, title, key, tag);
+                let item = add(file, title, key, tag);
+                if tag == 17 {
+                    self.password_item.set(item);
+                } else if tag == 18 {
+                    self.remove_password_item.set(item);
+                }
             }
             let edit = submenu(main, tr("Edit", "编辑"));
             for (title, key, selector) in [

@@ -6,6 +6,8 @@ pub enum Action {
     Print,
     Save,
     SaveCopy,
+    SetPassword,
+    RemovePassword,
     Find,
     NextMatch,
     PreviousMatch,

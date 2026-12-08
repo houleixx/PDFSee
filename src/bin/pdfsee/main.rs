@@ -31,7 +31,6 @@ mod pdf_snapshot;
 mod printing;
 mod reader;
 mod reader_render;
-mod reveal;
 mod search;
 mod selection;
 mod shortcuts;

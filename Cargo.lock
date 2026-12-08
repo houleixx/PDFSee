@@ -2389,6 +2389,7 @@ dependencies = [
  "bytemuck",
  "eframe",
  "find-msvc-tools",
+ "getrandom 0.4.3",
  "image",
  "lopdf",
  "objc",

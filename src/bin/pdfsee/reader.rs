@@ -87,6 +87,17 @@ impl PageNumberDialog {
     }
 }
 
+#[derive(Default)]
+struct PasswordSaveDialog {
+    save_as: bool,
+    remove_password: bool,
+    require_password: bool,
+    in_place: bool,
+    password: String,
+    confirmation: String,
+    visible: [bool; 2],
+}
+
 struct UndoEntry {
     snapshot: pdf::UndoSnapshot,
     pages_changed: bool,
@@ -390,11 +401,11 @@ pub(super) struct Reader<'engine> {
     rail_width: workspace::SidebarWidth,
     reader_width: workspace::SidebarWidth,
     password_prompt: Option<PasswordPrompt>,
+    password_save: Option<PasswordSaveDialog>,
     pdf_tool: Option<PdfTool>,
     batch_options: Option<BatchOptions>,
     job: Option<super::background::Job>,
     print_options: Option<PrintOptions>,
-    print_submitted: bool,
     #[cfg(target_os = "macos")]
     native_print: Option<std::sync::mpsc::Receiver<bool>>,
     retry_tool: Option<PdfTool>,
@@ -403,7 +414,8 @@ pub(super) struct Reader<'engine> {
     page_number_dialog: Option<PageNumberDialog>,
     allow_close: bool,
     error: Option<String>,
-    saved_file: Option<PathBuf>,
+    error_notice: Option<String>,
+    success_notice: Option<(&'static str, std::time::Instant)>,
 }
 
 impl<'engine> Reader<'engine> {
@@ -456,11 +468,11 @@ impl<'engine> Reader<'engine> {
                 240.0,
             ),
             password_prompt: None,
+            password_save: None,
             pdf_tool: None,
             batch_options: None,
             job: None,
             print_options: None,
-            print_submitted: false,
             #[cfg(target_os = "macos")]
             native_print: None,
             retry_tool: None,
@@ -469,7 +481,8 @@ impl<'engine> Reader<'engine> {
             page_number_dialog: None,
             allow_close: false,
             error: None,
-            saved_file: None,
+            error_notice: engine.err().map(str::to_owned),
+            success_notice: None,
         }
     }
 
@@ -532,7 +545,16 @@ impl<'engine> Reader<'engine> {
                 return;
             }
             Err(error) => {
-                self.error = Some(format!("Could not open {}: {error}", path.display()));
+                let reason = match error {
+                    PdfiumError::IoError(error) => error.to_string(),
+                    PdfiumError::PdfiumLibraryInternalError(error) => format!("{error:?}"),
+                    error => error.to_string(),
+                };
+                self.error = Some(format!(
+                    "{} {}: {reason}",
+                    tr("Could not open", "无法打开"),
+                    path.display(),
+                ));
                 return;
             }
         };
@@ -585,7 +607,6 @@ impl<'engine> Reader<'engine> {
     fn activate(&mut self, context: &egui::Context, index: Option<usize>) {
         self.active = index;
         self.error = None;
-        self.saved_file = None;
         let title = self
             .active_document()
             .and_then(|open| open.path.file_name())
@@ -594,11 +615,17 @@ impl<'engine> Reader<'engine> {
                 |name| name.to_string_lossy().into_owned(),
             );
         context.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &self.native_menu {
+            menu.update_password_menu(self.password_action_title(), self.has_opening_password());
+        }
     }
 
     fn workspace_can_switch(&self) -> bool {
         self.engine.is_ok()
             && self.password_prompt.is_none()
+            && self.password_save.is_none()
+            && self.error_notice.is_none()
             && self.association.is_none()
             && self.office_install_prompt.is_none()
             && self.job.is_none()
@@ -666,6 +693,8 @@ impl<'engine> Reader<'engine> {
 
     fn editing_allowed(&self) -> bool {
         self.password_prompt.is_none()
+            && self.password_save.is_none()
+            && self.error_notice.is_none()
             && self.pdf_tool.is_none()
             && self.batch_options.is_none()
             && self.association.is_none()
@@ -703,7 +732,6 @@ impl<'engine> Reader<'engine> {
         open.page = page;
         open.texture = Some(texture);
         open.clear_page_caches(pages_changed);
-        self.saved_file = None;
         Ok(())
     }
 
@@ -739,7 +767,6 @@ impl<'engine> Reader<'engine> {
                 open.undo.pop_back();
                 open.clear_page_caches(pages_changed);
                 self.error = None;
-                self.saved_file = None;
             }
             Err(error) => self.error = Some(error),
         }
@@ -753,31 +780,48 @@ impl<'engine> Reader<'engine> {
                 .save_in_place(&open.path, open.source_version)
                 .map_err(|error| format!("{}: {error}", open.path.display()))?;
             open.saved_revision = open.revision;
-            self.saved_file = None;
+            self.notify_success(tr("Saved", "已保存"));
         }
         Ok(())
     }
 
-    fn save_edited_copy(&mut self, context: &egui::Context) {
-        let Some(index) = self.active else { return };
-        if let Err(error) = self.save_copy_for_tab(context, index) {
-            self.error = Some(error);
+    fn begin_password_save(&mut self, save_as: bool) {
+        if let Some(open) = self.active_document() {
+            let require_password = !save_as || open.password.is_some();
+            self.error = None;
+            self.password_save = Some(PasswordSaveDialog {
+                save_as,
+                require_password,
+                ..Default::default()
+            });
         }
     }
 
     fn save_copy_for_tab(&mut self, context: &egui::Context, index: usize) -> Result<bool, String> {
+        let Some(destination) = self.choose_copy_path(index, false)? else {
+            return Ok(false);
+        };
+        let open = &self.documents[index];
+        let version = open.document.save_edited_copy(&open.path, &destination)?;
+        self.finish_saved_document(context, index, destination, version);
+        self.notify_success(tr("Copy saved", "已保存副本"));
+        Ok(true)
+    }
+
+    fn choose_copy_path(&self, index: usize, encrypted: bool) -> Result<Option<PathBuf>, String> {
         let open = &self.documents[index];
         let stem = open
             .path
             .file_stem()
             .unwrap_or(open.path.as_os_str())
             .to_string_lossy();
+        let suffix = if encrypted { "protected" } else { "edited" };
         let Some(destination) = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
-            .set_file_name(format!("{stem}-edited.pdf"))
+            .set_file_name(format!("{stem}-{suffix}.pdf"))
             .save_file()
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if !destination
             .extension()
@@ -800,7 +844,16 @@ impl<'engine> Reader<'engine> {
             )
             .into());
         }
-        let version = open.document.save_edited_copy(&open.path, &destination)?;
+        Ok(Some(destination))
+    }
+
+    fn finish_saved_document(
+        &mut self,
+        context: &egui::Context,
+        index: usize,
+        destination: PathBuf,
+        version: pdf::SourceVersion,
+    ) {
         let open = &mut self.documents[index];
         open.path = destination
             .canonicalize()
@@ -810,8 +863,6 @@ impl<'engine> Reader<'engine> {
         if self.active == Some(index) {
             self.activate(context, Some(index));
         }
-        self.saved_file = None;
-        Ok(true)
     }
 
     fn open_note(&mut self, index: usize, marker: egui::Rect) {
@@ -886,13 +937,7 @@ impl<'engine> Reader<'engine> {
                 Some(editing::PageTool::HighlightText { .. })
             );
         let mut visible = true;
-        if let Some(action) = editing::show(
-            &mut dialog,
-            context,
-            &annotations,
-            self.error.as_deref(),
-            &mut visible,
-        ) {
+        if let Some(action) = editing::show(&mut dialog, context, &annotations, &mut visible) {
             if let editing::EditAction::MoveNote(annotation) = action {
                 if let Some(index) = self.active {
                     self.documents[index].page_tool = Some(editing::PageTool::MoveNote(annotation));
@@ -1106,9 +1151,6 @@ impl<'engine> Reader<'engine> {
                         .on_hover_text(name.as_ref());
                     });
                 });
-                if let Some(error) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
                 let button_height = 32.0;
                 let space_to_bottom = ui.min_rect().bottom() - ui.cursor().top();
                 ui.add_space((space_to_bottom - button_height).max(22.0));
@@ -1339,7 +1381,7 @@ impl<'engine> Reader<'engine> {
             )
             .clicked()
         {
-            self.save_edited_copy(context);
+            self.begin_password_save(true);
             ui.close_menu();
         }
     }
@@ -1593,7 +1635,528 @@ impl<'engine> Reader<'engine> {
             } else {
                 open.document.export_png(open.page, &path).err()
             };
-            self.saved_file = self.error.is_none().then_some(path);
+            if self.error.is_none() {
+                self.notify_success(tr("Export complete", "导出成功"));
+            }
+        }
+    }
+
+    fn has_opening_password(&self) -> bool {
+        self.active_document()
+            .is_some_and(|open| open.password.is_some())
+    }
+
+    fn password_action_title(&self) -> &'static str {
+        if self.has_opening_password() {
+            tr("Change Opening Password…", "更改打开密码…")
+        } else {
+            tr("Set Opening Password…", "设置打开密码…")
+        }
+    }
+
+    fn show_password_save(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.password_save.take() else {
+            return;
+        };
+        let Some(index) = self.active else { return };
+        let open = &self.documents[index];
+        let palette = Palette::new(context);
+        let card = workspace::dialog_card(context, "password-save").show(context, |ui| {
+            ui.set_width(if dialog.save_as { 326.0 } else { 306.0 });
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 5.0);
+            let title = if dialog.save_as {
+                tr("Save As", "另存为")
+            } else if dialog.remove_password {
+                tr("Remove Opening Password", "移除打开密码")
+            } else if open.password.is_some() {
+                tr("Change Opening Password", "更改打开密码")
+            } else {
+                tr("Set Opening Password", "设置打开密码")
+            };
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
+                let center = rect.center();
+                let painter = ui.painter();
+                let stroke = egui::Stroke::new(1.6, palette.icon_accent);
+                painter.rect_filled(rect, 10.0, palette.selected);
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(
+                        center + egui::vec2(0.0, -3.0),
+                        egui::vec2(9.0, 14.0),
+                    ),
+                    4.0,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                painter.rect(
+                    egui::Rect::from_center_size(
+                        center + egui::vec2(0.0, 4.0),
+                        egui::vec2(16.0, 12.0),
+                    ),
+                    3.0,
+                    palette.selected,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                ui.vertical(|ui| {
+                    workspace::dialog_heading(ui, title);
+                    if dialog.save_as {
+                        let name = open
+                            .path
+                            .file_name()
+                            .unwrap_or(open.path.as_os_str())
+                            .to_string_lossy();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(name.as_ref()).color(palette.secondary_label),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(name.as_ref());
+                    } else {
+                        ui.label(
+                            egui::RichText::new(if dialog.remove_password {
+                                tr(
+                                    "The saved PDF will open without a password.",
+                                    "保存后，打开此 PDF 无需密码。",
+                                )
+                            } else {
+                                tr(
+                                    "Opening the saved PDF will require a password.",
+                                    "保存后，打开此 PDF 需要密码。",
+                                )
+                            })
+                            .color(palette.secondary_label),
+                        );
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            let mut focus_password = false;
+            if dialog.save_as {
+                ui.separator();
+                ui.add_space(4.0);
+                let option = tr("Require a password to open", "需要密码才能打开");
+                let selected = dialog.require_password;
+                let changed = ui
+                    .scope(|ui| {
+                        let visuals = ui.visuals_mut();
+                        visuals.override_text_color = Some(palette.label);
+                        for (state, outline) in [
+                            (&mut visuals.widgets.inactive, palette.secondary_label),
+                            (&mut visuals.widgets.hovered, palette.accent),
+                            (&mut visuals.widgets.active, palette.accent),
+                        ] {
+                            state.corner_radius = egui::CornerRadius::same(3);
+                            state.expansion = 0.0;
+                            let border = if selected { palette.primary } else { outline };
+                            state.bg_fill = if selected {
+                                palette.primary
+                            } else {
+                                palette.paper
+                            };
+                            state.bg_stroke = egui::Stroke::new(1.25, border);
+                            state.fg_stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
+                        }
+                        ui.checkbox(&mut dialog.require_password, option).changed()
+                    })
+                    .inner;
+                if changed {
+                    dialog.visible = [false; 2];
+                    focus_password = dialog.require_password;
+                    ui.ctx().request_repaint();
+                }
+                if dialog.require_password {
+                    ui.add_space(8.0);
+                }
+            }
+            let mut valid = true;
+            if dialog.require_password {
+                let keep_current = dialog.save_as && open.password.is_some();
+                if keep_current {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "Leave both fields empty to keep the current password.",
+                            "两项留空可保留当前密码。",
+                        ))
+                        .color(palette.secondary_label),
+                    );
+                    ui.add_space(4.0);
+                }
+                let placeholder =
+                    if keep_current && dialog.password.is_empty() && dialog.confirmation.is_empty()
+                    {
+                        "••••••••"
+                    } else {
+                        ""
+                    };
+                let password = Self::password_save_field(
+                    ui,
+                    tr("Opening password", "打开密码"),
+                    &mut dialog.password,
+                    &mut dialog.visible[0],
+                    placeholder,
+                );
+                if focus_password {
+                    password.request_focus();
+                }
+                ui.add_space(6.0);
+                Self::password_save_field(
+                    ui,
+                    tr("Confirm password", "确认密码"),
+                    &mut dialog.confirmation,
+                    &mut dialog.visible[1],
+                    placeholder,
+                );
+                let invalid = dialog.password.len() > 127 || dialog.password.contains('\0');
+                let mismatch =
+                    !dialog.confirmation.is_empty() && dialog.password != dialog.confirmation;
+                if invalid || mismatch {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        if invalid {
+                            tr(
+                                "Use a password no longer than 127 UTF-8 bytes.",
+                                "密码不能超过 127 个 UTF-8 字节。",
+                            )
+                        } else {
+                            tr("Passwords do not match.", "两次输入的密码不一致。")
+                        },
+                    );
+                }
+                valid =
+                    (keep_current && dialog.password.is_empty() && dialog.confirmation.is_empty())
+                        || (!invalid
+                            && !dialog.password.trim().is_empty()
+                            && dialog.password == dialog.confirmation);
+            }
+            if !dialog.save_as {
+                ui.add_space(6.0);
+                ui.separator();
+                for (in_place, label) in [
+                    (
+                        false,
+                        if dialog.remove_password {
+                            tr("Save a password-free copy", "另存为无密码副本")
+                        } else {
+                            tr("Save an encrypted copy", "另存为加密副本")
+                        },
+                    ),
+                    (true, tr("Save to original file", "保存到原文件")),
+                ] {
+                    let selected = dialog.in_place == in_place;
+                    ui.scope(|ui| {
+                        let outline = if selected {
+                            palette.accent
+                        } else {
+                            palette.secondary_label
+                        };
+                        let visuals = ui.visuals_mut();
+                        visuals.override_text_color = Some(palette.label);
+                        for state in [
+                            &mut visuals.widgets.inactive,
+                            &mut visuals.widgets.active,
+                            &mut visuals.widgets.hovered,
+                        ] {
+                            state.bg_fill = palette.paper;
+                            state.bg_stroke = egui::Stroke::new(1.25, outline);
+                            state.fg_stroke.color = palette.accent;
+                            state.expansion = 0.0;
+                        }
+                        ui.radio_value(&mut dialog.in_place, in_place, label);
+                    });
+                }
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+            // Measure the footer independently of the modal area size from the previous frame.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 30.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let submit = ui
+                        .add_enabled(
+                            valid,
+                            workspace::button_surface(
+                                egui::Button::new(
+                                    egui::RichText::new(tr("Continue Saving", "继续保存"))
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .min_size(egui::vec2(98.0, 30.0)),
+                                palette.primary,
+                                egui::Stroke::NONE,
+                            ),
+                        )
+                        .clicked();
+                    let cancel = ui
+                        .add(workspace::button_surface(
+                            egui::Button::new(tr("Cancel", "取消"))
+                                .min_size(egui::vec2(70.0, 30.0)),
+                            palette.paper,
+                            egui::Stroke::new(1.0, palette.rule),
+                        ))
+                        .clicked();
+                    (submit, cancel)
+                },
+            )
+            .inner
+        });
+        let (submit, cancel) = card.inner;
+        if cancel || card.should_close() {
+            return;
+        }
+        if submit {
+            match self.finish_password_save(context, index, &dialog) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => self.error = Some(error),
+            }
+        }
+        self.password_save = Some(dialog);
+    }
+
+    fn password_save_field(
+        ui: &mut egui::Ui,
+        label: &str,
+        value: &mut String,
+        visible: &mut bool,
+        placeholder: &str,
+    ) -> egui::Response {
+        let label = ui.label(label);
+        let right = ui.available_rect_before_wrap().right();
+        let text = Self::password_input(
+            ui,
+            egui::TextEdit::singleline(value)
+                .password(!*visible)
+                .hint_text(placeholder),
+            34,
+        )
+        .labelled_by(label.id);
+        let eye = egui::Rect::from_center_size(
+            egui::pos2(right - 17.0, text.rect.center().y),
+            egui::vec2(28.0, 27.0),
+        );
+        let action = if *visible {
+            tr("Hide password", "隐藏密码")
+        } else {
+            tr("Show password", "显示密码")
+        };
+        let toggle = ui
+            .interact(eye, text.id.with("visibility"), egui::Sense::click())
+            .on_hover_text(action);
+        toggle.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), action)
+        });
+        let visuals = ui.style().interact(&toggle);
+        if toggle.hovered() || toggle.has_focus() {
+            ui.painter().rect_filled(eye, 4.0, visuals.bg_fill);
+        }
+        let center = eye.center();
+        let stroke = visuals.fg_stroke;
+        for direction in [-1.0, 1.0] {
+            ui.painter()
+                .add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    [
+                        center + egui::vec2(-8.0, 0.0),
+                        center + egui::vec2(-3.5, direction * 6.0),
+                        center + egui::vec2(3.5, direction * 6.0),
+                        center + egui::vec2(8.0, 0.0),
+                    ],
+                    false,
+                    egui::Color32::TRANSPARENT,
+                    stroke,
+                ));
+        }
+        ui.painter().circle_stroke(center, 2.0, stroke);
+        if *visible {
+            ui.painter().line_segment(
+                [
+                    center + egui::vec2(-7.0, 6.0),
+                    center + egui::vec2(7.0, -6.0),
+                ],
+                stroke,
+            );
+        }
+        if toggle.clicked() {
+            *visible = !*visible;
+        }
+        text
+    }
+
+    fn password_input(
+        ui: &mut egui::Ui,
+        input: egui::TextEdit<'_>,
+        right_padding: i8,
+    ) -> egui::Response {
+        let palette = Palette::new(ui.ctx());
+        ui.scope(|ui| {
+            let visuals = ui.visuals_mut();
+            visuals.extreme_bg_color = palette.paper;
+            visuals.selection.stroke = egui::Stroke::new(1.25, palette.accent);
+            for state in [
+                &mut visuals.widgets.inactive,
+                &mut visuals.widgets.active,
+                &mut visuals.widgets.hovered,
+            ] {
+                state.bg_stroke = egui::Stroke::new(1.0, palette.rule);
+                state.corner_radius = egui::CornerRadius::same(6);
+                state.expansion = 0.0;
+            }
+            ui.add_sized(
+                [ui.available_width(), 30.0],
+                input
+                    .font(egui::TextStyle::Body)
+                    .vertical_align(egui::Align::Center)
+                    .margin(egui::Margin {
+                        left: 8,
+                        right: right_padding,
+                        top: 6,
+                        bottom: 6,
+                    }),
+            )
+        })
+        .inner
+    }
+
+    fn finish_password_save(
+        &mut self,
+        context: &egui::Context,
+        index: usize,
+        dialog: &PasswordSaveDialog,
+    ) -> Result<bool, String> {
+        let was_protected = self.documents[index].password.is_some();
+        let keep_password = dialog.require_password && dialog.password.is_empty();
+        if keep_password || (!dialog.require_password && !was_protected) {
+            return self.save_copy_for_tab(context, index);
+        }
+        let password = dialog.require_password.then_some(dialog.password.as_str());
+        let engine = self.engine.map_err(str::to_owned)?;
+        let open = &self.documents[index];
+        let (destination, expected) = if dialog.in_place {
+            (open.path.clone(), Some(open.source_version))
+        } else {
+            let Some(destination) = self.choose_copy_path(index, password.is_some())? else {
+                return Ok(false);
+            };
+            (destination, None)
+        };
+        let (document, version) = open.document.save_with_opening_password(
+            engine,
+            &destination,
+            expected,
+            open.password.as_deref(),
+            password,
+        )?;
+        let open = &mut self.documents[index];
+        open.renderer = None;
+        open.document = document;
+        open.password = password.map(str::to_owned);
+        // Older undo snapshots carry the previous security settings.
+        open.undo.clear();
+        self.finish_saved_document(context, index, destination, version);
+        let label = if password.is_none() {
+            if dialog.in_place {
+                tr("Opening password removed", "已移除打开密码")
+            } else {
+                tr("Password-free copy saved", "已保存无密码副本")
+            }
+        } else if !dialog.in_place {
+            tr("Encrypted copy saved", "已保存加密副本")
+        } else if was_protected {
+            tr("Opening password updated", "已更新打开密码")
+        } else {
+            tr("Opening password set", "已设置打开密码")
+        };
+        self.notify_success(label);
+        Ok(true)
+    }
+
+    fn notify_success(&mut self, label: &'static str) {
+        self.success_notice = Some((label, std::time::Instant::now()));
+    }
+
+    fn show_success_notice(&mut self, context: &egui::Context) {
+        let Some((label, started)) = self.success_notice else {
+            return;
+        };
+        let duration = std::time::Duration::from_millis(1600);
+        let remaining = duration.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            self.success_notice = None;
+            return;
+        }
+        context.request_repaint_after(remaining);
+        egui::Area::new(egui::Id::new("operation-success-notice"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .show(context, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(37, 42, 48))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        let font =
+                            egui::FontId::new(14.0, egui::FontFamily::Name("ui-bold".into()));
+                        let text =
+                            ui.painter()
+                                .layout_no_wrap(label.into(), font, egui::Color32::WHITE);
+                        ui.set_width(text.size().x.max(72.0));
+                        ui.vertical_centered(|ui| {
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+                            let center = rect.center();
+                            ui.painter().add(egui::Shape::line(
+                                vec![
+                                    center + egui::vec2(-9.0, 0.0),
+                                    center + egui::vec2(-3.0, 6.0),
+                                    center + egui::vec2(9.0, -6.0),
+                                ],
+                                egui::Stroke::new(2.5, egui::Color32::from_rgb(121, 220, 163)),
+                            ));
+                            ui.add_space(5.0);
+                            ui.label(text);
+                        });
+                    });
+            });
+    }
+
+    fn show_error_notice(&mut self, context: &egui::Context) {
+        if let Some(error) = self.error.take() {
+            let details = error
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.error_notice = Some(details);
+            self.success_notice = None;
+        }
+        let Some(error) = &self.error_notice else {
+            return;
+        };
+        let dialog =
+            workspace::dialog_card(context, "operation-error-notice").show(context, |ui| {
+                ui.set_width(360.0);
+                workspace::dialog_heading(ui, tr("Operation failed", "操作失败"));
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(error).wrap().selectable(true));
+                    });
+                ui.add_space(10.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 30.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| workspace::form_button(ui, tr("OK", "确定"), 76.0, true),
+                )
+                .inner
+            });
+        if dialog.inner || dialog.should_close() {
+            self.error_notice = None;
         }
     }
 
@@ -1612,18 +2175,25 @@ impl<'engine> Reader<'engine> {
             ui.add(egui::Label::new(name.as_ref()).truncate())
                 .on_hover_text(name.as_ref());
             ui.add_space(8.0);
-            let input = ui.add_sized(
-                [350.0, 28.0],
+            let input = Self::password_input(
+                ui,
                 egui::TextEdit::singleline(&mut prompt.password)
                     .password(true)
-                    .hint_text(tr("PDF password", "PDF 密码")),
+                    .hint_text(tr("PDF password", "PDF 密码"))
+                    .hint_text_font(egui::TextStyle::Body),
+                8,
             );
             if !input.has_focus() && !input.lost_focus() {
                 input.request_focus();
             }
             if prompt.incorrect {
+                let color = if ui.visuals().dark_mode {
+                    egui::Color32::from_rgb(215, 150, 145)
+                } else {
+                    Palette::new(context).accent
+                };
                 ui.colored_label(
-                    ui.visuals().error_fg_color,
+                    color,
                     tr("Incorrect password. Try again.", "密码错误，请重试。"),
                 );
             }
@@ -1833,8 +2403,7 @@ impl<'engine> Reader<'engine> {
             return;
         };
         #[cfg(any(windows, target_os = "linux"))]
-        let (visible, action) =
-            print_dialog::show(context, &mut dialog, open, self.error.as_deref());
+        let (visible, action) = print_dialog::show(context, &mut dialog, open);
         #[cfg(not(any(windows, target_os = "linux")))]
         let (visible, action) = {
             let mut action = None;
@@ -1845,9 +2414,6 @@ impl<'engine> Reader<'engine> {
             };
             let card = workspace::dialog_card(context, "print-layout").show(context, |ui| {
                 workspace::dialog_heading(ui, title);
-                if let Some(error) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Pages", "页码"));
                     ui.add(
@@ -2012,8 +2578,6 @@ impl<'engine> Reader<'engine> {
             self.native_print = (!save_file).then_some(receive_print);
         }
         self.job = Some(job);
-        self.saved_file = None;
-        self.print_submitted = false;
         self.error = None;
         Ok(true)
     }
@@ -2134,7 +2698,10 @@ impl<'engine> Reader<'engine> {
                     let result = result
                         .and_then(|()| prepared.try_recv().map_err(|error| error.to_string()));
                     match result {
-                        Ok(submitted) => self.print_submitted = submitted,
+                        Ok(true) => {
+                            self.notify_success(tr("Print job submitted", "已提交打印任务"))
+                        }
+                        Ok(false) => {}
                         Err(error) if error == super::background::CANCELED_MESSAGE => {}
                         Err(error) => self.error = Some(error),
                     }
@@ -2144,12 +2711,9 @@ impl<'engine> Reader<'engine> {
                 let previous_tool = self.retry_tool.take();
                 match result {
                     Ok(()) if destination.is_none() => {
-                        self.print_submitted = true;
+                        self.notify_success(tr("Print job submitted", "已提交打印任务"));
                     }
-                    Ok(()) => {
-                        self.print_submitted = false;
-                        self.saved_file = destination;
-                    }
+                    Ok(()) => self.notify_success(tr("Export complete", "导出成功")),
                     Err(error) if error == super::background::CANCELED_MESSAGE => {
                         if let Some(tool) = previous_tool {
                             self.pdf_tool = Some(tool);
@@ -2206,9 +2770,6 @@ impl<'engine> Reader<'engine> {
         let mut submit = false;
         ui.scope(|ui| {
             workspace::tool_intro(ui, self.workspace);
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
             let source = self.tool_source(ui, context);
             let all = tr("All Pages", "全部页面");
             let custom = tr("Selected Pages", "指定页码");
@@ -2411,7 +2972,6 @@ impl<'engine> Reader<'engine> {
             destination,
             context.clone(),
         )?;
-        self.saved_file = None;
         self.job = Some(job);
         Ok(())
     }
@@ -2477,7 +3037,6 @@ impl<'engine> Reader<'engine> {
             context.clone(),
         )?;
         self.error = None;
-        self.saved_file = None;
         self.job = Some(job);
         Ok(true)
     }
@@ -2518,9 +3077,6 @@ impl<'engine> Reader<'engine> {
         let mut save = false;
         ui.scope(|ui| {
             workspace::tool_intro(ui, self.workspace);
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
             let source = if matches!(tool, PdfTool::ExportPages { .. } | PdfTool::Split { .. }) {
                 self.tool_source(ui, context)
             } else {
@@ -2760,10 +3316,9 @@ impl<'engine> Reader<'engine> {
                 return Ok(false);
             };
             self.save_pdf_tool(context, tool, &output)?;
-            self.saved_file = self.job.is_none().then_some(output);
-        }
-        if self.job.is_some() {
-            self.saved_file = None;
+            if self.job.is_none() {
+                self.notify_success(tr("Export complete", "导出成功"));
+            }
         }
         self.error = None;
         Ok(true)
@@ -2850,6 +3405,7 @@ impl<'engine> Reader<'engine> {
     #[cfg(target_os = "macos")]
     pub(super) fn install_native_menu(&mut self, menu: super::macos_open::Registration) {
         menu.install_menu(&self.language);
+        menu.update_password_menu(self.password_action_title(), self.has_opening_password());
         self.native_menu = Some(menu);
     }
 
@@ -2862,6 +3418,7 @@ impl<'engine> Reader<'engine> {
         #[cfg(target_os = "macos")]
         if let Some(menu) = &self.native_menu {
             menu.install_menu(&self.language);
+            menu.update_password_menu(self.password_action_title(), self.has_opening_password());
         }
         context.request_repaint();
     }
@@ -2946,7 +3503,18 @@ impl<'engine> Reader<'engine> {
                 match action {
                     Action::Print => self.open_print(context),
                     Action::Save => self.error = self.save_tab(index).err(),
-                    Action::SaveCopy => self.save_edited_copy(context),
+                    Action::SaveCopy => self.begin_password_save(true),
+                    Action::SetPassword => self.begin_password_save(false),
+                    Action::RemovePassword => {
+                        if self.has_opening_password() {
+                            self.error = None;
+                            self.password_save = Some(PasswordSaveDialog {
+                                remove_password: true,
+                                ..Default::default()
+                            });
+                        }
+                    }
+
                     Action::Find => self.documents[index].search.open(),
                     Action::PreviousMatch | Action::NextMatch => {
                         let open = &mut self.documents[index];
@@ -3007,6 +3575,16 @@ impl<'engine> Reader<'engine> {
                                 ),
                                 (tr("Save", "保存"), Action::Save, has_document),
                                 (tr("Save As…", "另存为…"), Action::SaveCopy, has_document),
+                                (
+                                    self.password_action_title(),
+                                    Action::SetPassword,
+                                    has_document,
+                                ),
+                                (
+                                    tr("Remove Opening Password…", "移除打开密码…"),
+                                    Action::RemovePassword,
+                                    self.has_opening_password(),
+                                ),
                                 (tr("Print…", "打印…"), Action::Print, has_document),
                             ] {
                                 if ui
@@ -3143,9 +3721,6 @@ impl<'engine> Reader<'engine> {
                     ui.visuals().error_fg_color,
                     tr("Enter a valid page number.", "请输入有效的页码。"),
                 );
-            }
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -3579,7 +4154,7 @@ impl eframe::App for Reader<'_> {
                                     })
                                     .inner
                                 {
-                                    self.save_edited_copy(context);
+                                    self.begin_password_save(true);
                                 }
                                 let trailing_width = 4.0 * workspace::READER_CONTROL_WIDTH
                                     + 3.0 * ui.spacing().item_spacing.x;
@@ -3736,8 +4311,6 @@ impl eframe::App for Reader<'_> {
         let mut page_gesture = None;
         let mut page_response = None;
         let mut activated_link = None;
-        let mut open_output = None;
-        let mut reveal_output = None;
         let document_visible = self.workspace == Tool::Reader && self.active.is_some();
         let surface = if document_visible {
             palette.reader
@@ -3774,9 +4347,6 @@ impl eframe::App for Reader<'_> {
                                         self.show_batch_export(ui, context);
                                     } else {
                                         workspace::tool_intro(ui, self.workspace);
-                                        if let Some(error) = &self.error {
-                                            ui.colored_label(ui.visuals().error_fg_color, error);
-                                        }
                                         if self.workspace == Tool::Office {
                                             self.show_office_tool(ui, context);
                                         }
@@ -3786,49 +4356,6 @@ impl eframe::App for Reader<'_> {
                         });
                     });
                     return;
-                }
-                if self.pdf_tool.is_none()
-                    && self.edit_dialog.is_none()
-                    && self.batch_options.is_none()
-                    && self.print_options.is_none()
-                {
-                    if let Some(error) = &self.error {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
-                }
-                if self.print_submitted {
-                    ui.horizontal(|ui| {
-                        ui.label(tr("Print job submitted.", "已提交打印任务。"));
-                        if ui.button(tr("Dismiss", "关闭提示")).clicked() {
-                            self.print_submitted = false;
-                        }
-                    });
-                }
-                if let Some(path) = &self.saved_file {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("{} {}", tr("Saved", "已保存"), path.display()));
-                        if path
-                            .extension()
-                            .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
-                            && ui
-                                .add_enabled(
-                                    self.editing_allowed(),
-                                    egui::Button::new(tr("Open PDF", "打开 PDF")),
-                                )
-                                .clicked()
-                        {
-                            open_output = Some(path.clone());
-                        }
-                        if ui
-                            .add_enabled(
-                                self.editing_allowed(),
-                                egui::Button::new(tr("Show in file manager", "在文件管理器中显示")),
-                            )
-                            .clicked()
-                        {
-                            reveal_output = Some(path.clone());
-                        }
-                    });
                 }
                 if let Some(index) = self.active {
                     let enabled = self.editing_allowed();
@@ -4124,30 +4651,6 @@ impl eframe::App for Reader<'_> {
         if let Some(response) = page_response {
             response.context_menu(|ui| self.edit_menu(ui, context));
         }
-        if let Some(path) = open_output {
-            self.open(context, path, None);
-        }
-        if let Some(path) = reveal_output {
-            self.error = None;
-            let destination = path.clone();
-            match super::background::Job::start(
-                tr("Opening file manager", "正在打开文件管理器"),
-                Some(destination),
-                None,
-                context.clone(),
-                move |_| {
-                    super::reveal::show(&path).map_err(|error| {
-                        format!(
-                            "{}: {error}",
-                            tr("Could not open the file manager", "无法打开文件管理器")
-                        )
-                    })
-                },
-            ) {
-                Ok(job) => self.job = Some(job),
-                Err(error) => self.error = Some(error),
-            }
-        }
         if let Some(target) = activated_link {
             self.activate_link(context, target);
         }
@@ -4233,6 +4736,7 @@ impl eframe::App for Reader<'_> {
         self.show_close_prompt(context);
         if self.close_request.is_none() && !self.allow_close {
             self.show_password_prompt(context);
+            self.show_password_save(context);
             self.show_page_number_dialog(context);
             self.show_background_job(context);
             self.show_office_install_prompt(context);
@@ -4274,6 +4778,8 @@ impl eframe::App for Reader<'_> {
                 }
             }
         }
+        self.show_error_notice(context);
+        self.show_success_notice(context);
         if self.rail_visible != rail_was_visible {
             if let Some(storage) = frame.storage_mut() {
                 eframe::set_value(storage, TOOL_SIDEBAR_VISIBLE_KEY, &self.rail_visible);
@@ -4690,7 +5196,10 @@ pub(super) fn verify_open_queue(
     reader.save_tab(reader.active.unwrap()).unwrap();
     assert_ne!(std::fs::read(&save_path).unwrap(), before);
     assert!(!reader.active_document().unwrap().dirty());
-    assert!(reader.saved_file.is_none());
+    assert_eq!(
+        reader.success_notice.map(|(label, _)| label),
+        Some(tr("Saved", "已保存"))
+    );
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -4766,4 +5275,61 @@ fn restores_the_saved_tool_sidebar_visibility() {
         let reopened = Reader::new(Err("test"), VecDeque::new(), Some(&storage), &context);
         assert_eq!(reopened.rail_visible, visible);
     }
+}
+
+#[test]
+#[ignore = "requires the PDFium 7350 shared library"]
+fn save_as_recovers_collapsed_height_after_reopening() {
+    let engine = pdf::test_engine();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sample.pdf");
+    let mut sample = engine.create_new_pdf().unwrap();
+    sample
+        .pages_mut()
+        .create_page_at_end(pdfium_render::prelude::PdfPagePaperSize::a4())
+        .unwrap();
+    sample.save_to_file(&path).unwrap();
+
+    let context = egui::Context::default();
+    super::localization::install_fonts(&context);
+    let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &context);
+    let measure = |reader: &mut Reader<'_>| {
+        for _ in 0..2 {
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 700.0),
+                    )),
+                    max_texture_side: Some(4096),
+                    ..Default::default()
+                },
+                |context| reader.show_password_save(context),
+            );
+        }
+        context.memory(|memory| {
+            memory
+                .area_rect(egui::Id::new("password-save"))
+                .unwrap()
+                .height()
+        })
+    };
+    let _ = context.run(
+        egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        },
+        |context| reader.open(context, path.clone(), None),
+    );
+    reader.begin_password_save(true);
+    let collapsed = measure(&mut reader);
+    reader.password_save.as_mut().unwrap().require_password = true;
+    let expanded = measure(&mut reader);
+    assert!(expanded > collapsed + 70.0, "{expanded} vs {collapsed}");
+
+    reader.password_save = None;
+    let _ = context.run(egui::RawInput::default(), |_| {});
+    reader.begin_password_save(true);
+    let reopened = measure(&mut reader);
+    assert_eq!(reopened, collapsed);
 }

@@ -43,7 +43,6 @@ pub(super) fn show(
     context: &egui::Context,
     dialog: &mut PrintOptions,
     open: &OpenDocument<'_>,
-    error: Option<&str>,
 ) -> (bool, Option<bool>) {
     let size = context.screen_rect().size();
     let width = (size.x - 32.0).clamp(560.0, 706.0);
@@ -130,9 +129,6 @@ pub(super) fn show(
                         },
                     );
                 });
-                if let Some(error) = error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
             });
             ui.separator();
             let valid = dialog.print_controls.pages(&dialog.range, open).is_ok();
