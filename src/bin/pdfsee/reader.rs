@@ -430,6 +430,7 @@ pub(super) struct Reader<'engine> {
     password_save: Option<PasswordSaveDialog>,
     pdf_tool: Option<PdfTool>,
     watermark: Option<super::watermark::Form>,
+    watermark_source_closed: bool,
     batch_options: Option<BatchOptions>,
     job: Option<super::background::Job>,
     print_options: Option<PrintOptions>,
@@ -498,6 +499,7 @@ impl<'engine> Reader<'engine> {
             password_save: None,
             pdf_tool: None,
             watermark: None,
+            watermark_source_closed: false,
             batch_options: None,
             job: None,
             print_options: None,
@@ -557,7 +559,7 @@ impl<'engine> Reader<'engine> {
         let Ok(engine) = self.engine else { return };
         let path = path.canonicalize().unwrap_or(path);
         if let Some(index) = self.documents.iter().position(|open| open.path == path) {
-            self.activate(context, Some(index));
+            self.activate_opened_pdf(context, index);
             return;
         }
         let (document, source_version) = match pdf::Document::open_tracked(engine, &path, password)
@@ -622,10 +624,17 @@ impl<'engine> Reader<'engine> {
                     note_hits: HashMap::new(),
                     note_drag: editing::NoteDrag::default(),
                 });
-                self.activate(context, Some(self.documents.len() - 1));
+                self.activate_opened_pdf(context, self.documents.len() - 1);
             }
             Err(error) => self.error = Some(format!("Could not render the first page: {error}")),
         }
+    }
+
+    fn activate_opened_pdf(&mut self, context: &egui::Context, index: usize) {
+        if self.workspace == Tool::Watermark {
+            self.watermark_source_closed = false;
+        }
+        self.activate(context, Some(index));
     }
 
     fn active_document(&self) -> Option<&OpenDocument<'engine>> {
@@ -671,12 +680,13 @@ impl<'engine> Reader<'engine> {
         self.workspace = tool;
         self.error = None;
         self.pdf_tool = None;
-        self.watermark = None;
         self.batch_options = None;
         self.office_source = None;
         match tool {
             Tool::Reader | Tool::Office => {}
-            Tool::Watermark => self.watermark = Some(Default::default()),
+            Tool::Watermark => {
+                self.watermark.get_or_insert_with(Default::default);
+            }
             Tool::Merge => {
                 self.pdf_tool = Some(PdfTool::Merge {
                     paths: Vec::new(),
@@ -1037,6 +1047,10 @@ impl<'engine> Reader<'engine> {
     }
 
     fn close_tab(&mut self, context: &egui::Context, index: usize) {
+        if self.workspace == Tool::Watermark && self.active == Some(index) {
+            self.watermark_source_closed = true;
+            self.watermark = Some(Default::default());
+        }
         self.documents.remove(index);
         let active = self.active.and_then(|active| {
             if self.documents.is_empty() {
@@ -1299,6 +1313,7 @@ impl<'engine> Reader<'engine> {
     fn edit_menu(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
         let Some(index) = self.active else { return };
         if ui.button(tr("Add Watermark…", "添加水印…")).clicked() {
+            self.watermark_source_closed = false;
             self.choose_workspace(Tool::Watermark);
             ui.close_menu();
             return;
@@ -1772,31 +1787,12 @@ impl<'engine> Reader<'engine> {
             if dialog.save_as {
                 ui.separator();
                 ui.add_space(4.0);
-                let option = tr("Require a password to open", "需要密码才能打开");
-                let selected = dialog.require_password;
-                let changed = ui
-                    .scope(|ui| {
-                        let visuals = ui.visuals_mut();
-                        visuals.override_text_color = Some(palette.label);
-                        for (state, outline) in [
-                            (&mut visuals.widgets.inactive, palette.secondary_label),
-                            (&mut visuals.widgets.hovered, palette.accent),
-                            (&mut visuals.widgets.active, palette.accent),
-                        ] {
-                            state.corner_radius = egui::CornerRadius::same(3);
-                            state.expansion = 0.0;
-                            let border = if selected { palette.primary } else { outline };
-                            state.bg_fill = if selected {
-                                palette.primary
-                            } else {
-                                palette.paper
-                            };
-                            state.bg_stroke = egui::Stroke::new(1.25, border);
-                            state.fg_stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
-                        }
-                        ui.checkbox(&mut dialog.require_password, option).changed()
-                    })
-                    .inner;
+                let changed = workspace::form_checkbox(
+                    ui,
+                    &mut dialog.require_password,
+                    tr("Require a password to open", "需要密码才能打开"),
+                )
+                .changed();
                 if changed {
                     dialog.visible = [false; 2];
                     focus_password = dialog.require_password;
@@ -3109,95 +3105,54 @@ impl<'engine> Reader<'engine> {
     }
 
     fn show_watermark_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+        let Some(index) = self.active.filter(|_| !self.watermark_source_closed) else {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(32.0);
+                ui.vertical_centered(|ui| {
+                    let width = (ui.available_width() - 50.0).clamp(0.0, 610.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            workspace::tool_intro(ui, Tool::Watermark);
+                            if workspace::file_choice(
+                                ui,
+                                tr("Choose a PDF or drop it here", "选择 PDF 或拖到此处"),
+                                "",
+                            ) {
+                                self.choose_document(context);
+                            }
+                        },
+                    );
+                });
+            });
+            return;
+        };
+        let name = self.documents[index]
+            .path
+            .file_name()
+            .unwrap_or(self.documents[index].path.as_os_str())
+            .to_string_lossy();
+        let (replace, close) = super::watermark::document_bar(ui, &name);
+        if close {
+            self.request_close_tab(context, index);
+            if self.watermark_source_closed {
+                context.request_repaint();
+                return;
+            }
+        }
+        if replace {
+            self.choose_document(context);
+        }
+
         let Some(mut form) = self.watermark.take() else {
             return;
         };
-        let palette = Palette::new(context);
-        let width = (ui.available_width() - 20.0).clamp(0.0, 1110.0);
-        let height = (ui.available_height() - 20.0).max(0.0);
-        let operation = ui
-            .vertical_centered(|ui| {
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(width);
-                        egui::Frame::new()
-                            .fill(palette.paper)
-                            .stroke(egui::Stroke::new(1.0, palette.rule))
-                            .corner_radius(13)
-                            .shadow(egui::Shadow {
-                                offset: [0, 6],
-                                blur: 18,
-                                spread: 0,
-                                color: egui::Color32::from_black_alpha(22),
-                            })
-                            .show(ui, |ui| {
-                                egui::Frame::new()
-                                    .inner_margin(egui::Margin::symmetric(20, 12))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            workspace::dialog_heading(ui, Tool::Watermark.label());
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .add(workspace::button_surface(
-                                                            egui::Button::new(tr(
-                                                                "Choose PDF…",
-                                                                "选择 PDF…",
-                                                            )),
-                                                            palette.action_background,
-                                                            egui::Stroke::new(
-                                                                1.0,
-                                                                palette.action_border,
-                                                            ),
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        self.choose_document(context);
-                                                    }
-                                                    if let Some(name) = self
-                                                        .active_document()
-                                                        .and_then(|open| open.path.file_name())
-                                                    {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(
-                                                                    name.to_string_lossy(),
-                                                                )
-                                                                .size(12.0)
-                                                                .color(palette.secondary_label),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-                                let Some(index) = self.active else {
-                                    egui::Frame::new().inner_margin(20).show(ui, |ui| {
-                                        ui.weak(tr(
-                                            "Choose or drop a PDF to begin.",
-                                            "选择或拖入一份 PDF。",
-                                        ));
-                                    });
-                                    return None;
-                                };
-                                let open = &self.documents[index];
-                                form.set_source(&open.path, open.page);
-                                form.show(ui, &open.document, open.page)
-                                    .map(|action| (index, action))
-                            })
-                            .inner
-                    },
-                )
-                .inner
-            })
-            .inner;
-        if let Some((index, action)) = operation {
+        let index = self.active.unwrap_or(index);
+        let open = &self.documents[index];
+        form.set_source(&open.path, open.page);
+        if let Some(action) = form.show(ui, &open.document, open.page) {
             match self.save_watermark(context, &form, index, action) {
                 Ok(true) => return,
                 Ok(false) => {}
@@ -3628,6 +3583,7 @@ impl<'engine> Reader<'engine> {
             MenuCommand::Reader(action) => self.run_reader_action(context, action),
             MenuCommand::AddWatermark => {
                 if self.active.is_some() {
+                    self.watermark_source_closed = false;
                     self.choose_workspace(Tool::Watermark);
                 }
             }
@@ -4072,25 +4028,6 @@ impl eframe::App for Reader<'_> {
                         .truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let open = ui
-                            .add_enabled_ui(
-                                self.workspace_can_switch() && self.engine.is_ok(),
-                                |ui| {
-                                    workspace::action(
-                                        ui,
-                                        toolbar_icon!("folder-open"),
-                                        tr("Open PDF", "打开 PDF"),
-                                        egui::vec2(103.0, workspace::HEADER_BUTTON_HEIGHT),
-                                        true,
-                                        false,
-                                    )
-                                },
-                            )
-                            .inner;
-                        if open.clicked() {
-                            self.choose_workspace(Tool::Reader);
-                            self.choose_document(context);
-                        }
                         let feedback = workspace::action(
                             ui,
                             toolbar_icon!("message-square-text"),
@@ -4103,6 +4040,27 @@ impl eframe::App for Reader<'_> {
                             context.open_url(egui::OpenUrl::new_tab(
                                 "https://pdfsee.pages.dev/feedback",
                             ));
+                        }
+                        if self.workspace == Tool::Reader {
+                            let open = ui
+                                .add_enabled_ui(
+                                    self.workspace_can_switch() && self.engine.is_ok(),
+                                    |ui| {
+                                        workspace::action(
+                                            ui,
+                                            toolbar_icon!("folder-open"),
+                                            tr("Open PDF", "打开 PDF"),
+                                            egui::vec2(103.0, workspace::HEADER_BUTTON_HEIGHT),
+                                            true,
+                                            false,
+                                        )
+                                    },
+                                )
+                                .inner;
+                            if open.clicked() {
+                                self.choose_workspace(Tool::Reader);
+                                self.choose_document(context);
+                            }
                         }
                     });
                 });
@@ -4421,6 +4379,12 @@ impl eframe::App for Reader<'_> {
                 if self.show_update_status(ui, &palette) {
                     return;
                 }
+                if self.workspace == Tool::Watermark
+                    && (self.watermark_source_closed || self.active.is_none())
+                {
+                    ui.label(tr("No PDF selected.", "尚未选择 PDF。"));
+                    return;
+                }
                 let inputs = match &self.pdf_tool {
                     Some(PdfTool::Merge { paths, .. }) => Some(paths.len()),
                     Some(PdfTool::Images { inputs, .. }) => Some(inputs.len()),
@@ -4476,7 +4440,19 @@ impl eframe::App for Reader<'_> {
                     .filter_map(|file| file.path)
                     .collect::<Vec<_>>()
             });
-            if !dropped.is_empty()
+            if self.workspace == Tool::Watermark {
+                let pdf = dropped.iter().find(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                });
+                if let Some(path) = pdf {
+                    self.pending_inputs.push_back(path.clone());
+                } else if self.active.is_some() && !self.watermark_source_closed {
+                    if let Some(form) = &mut self.watermark {
+                        form.accept_dropped_picture(&dropped);
+                    }
+                }
+            } else if !dropped.is_empty()
                 && dropped
                     .iter()
                     .all(|path| super::image_convert::supports(path))
@@ -4497,13 +4473,16 @@ impl eframe::App for Reader<'_> {
         let document_visible = self.workspace == Tool::Reader && self.active.is_some();
         let surface = if document_visible {
             palette.reader
-        } else if self.workspace == Tool::Watermark {
-            palette.panel
         } else {
             palette.paper
         };
+        let margin = if self.workspace == Tool::Watermark {
+            0
+        } else {
+            6
+        };
         egui::CentralPanel::default()
-            .frame(palette.frame(surface, 6, 6))
+            .frame(palette.frame(surface, margin, margin))
             .show(context, |ui| {
                 if let Err(error) = self.engine {
                     ui.label(error);
@@ -5434,6 +5413,106 @@ fn native_appearance_menu_switches_theme_while_annotation_is_open() {
         assert_eq!(context.theme(), egui::Theme::Dark);
         assert!(reader.edit_dialog.is_some());
     });
+}
+
+#[cfg(test)]
+#[test]
+fn keeps_the_watermark_form_between_workspace_switches() {
+    let context = egui::Context::default();
+    let mut reader = Reader::new(Err("test"), VecDeque::new(), None, &context);
+    reader.choose_workspace(Tool::Watermark);
+    assert!(reader.watermark.is_some());
+
+    for tool in [Tool::Reader, Tool::Organize, Tool::Images] {
+        reader.choose_workspace(tool);
+        assert!(
+            reader.watermark.is_some(),
+            "switching tools discarded the draft"
+        );
+        reader.choose_workspace(Tool::Watermark);
+        assert!(reader.watermark.is_some());
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the PDFium 7350 shared library"]
+fn watermark_document_tab_closes_to_the_empty_state_and_accepts_another_pdf() {
+    let engine = pdf::test_engine();
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.pdf");
+    let second = directory.path().join("second.pdf");
+    let mut sample = engine.create_new_pdf().unwrap();
+    sample
+        .pages_mut()
+        .create_page_at_end(pdfium_render::prelude::PdfPagePaperSize::a4())
+        .unwrap();
+    sample.save_to_file(&first).unwrap();
+    std::fs::copy(&first, &second).unwrap();
+
+    let context = egui::Context::default();
+    super::localization::install_fonts(&context);
+    let _ = context.run(
+        egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    let mut reader = Reader::new(Ok(&engine), VecDeque::new(), None, &context);
+    reader.open(&context, first, None);
+    reader.open(&context, second.clone(), None);
+    reader.choose_workspace(Tool::Watermark);
+    let mut draw = |events| {
+        context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 370.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    reader.show_watermark_tool(ui, context);
+                });
+            },
+        )
+    };
+    let _ = draw(Vec::new());
+    let frame = draw(Vec::new());
+    let close = frame
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "×" => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .expect("the watermark source has a close button");
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos: close,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = draw(vec![egui::Event::PointerMoved(close), pointer(true)]);
+    let _ = draw(vec![pointer(false)]);
+    let empty = draw(Vec::new());
+    let empty_label = tr("Choose a PDF or drop it here", "选择 PDF 或拖到此处");
+    assert!(empty.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == empty_label
+    )));
+    assert!(reader.watermark_source_closed);
+    assert_eq!(reader.documents.len(), 1);
+    reader.open(&context, second.clone(), None);
+    assert!(!reader.watermark_source_closed);
+    assert_eq!(
+        reader.active_document().unwrap().path,
+        second.canonicalize().unwrap()
+    );
 }
 
 #[cfg(test)]

@@ -189,8 +189,8 @@ impl Tool {
                 "按指定顺序重排页面，并可调整输出方向。",
             ),
             Self::Watermark => tr(
-                "Add a multiline text watermark to selected PDF pages.",
-                "为指定 PDF 页面添加多行文字水印。",
+                "Add a text or image watermark to PDF pages.",
+                "为 PDF 页面添加文字或图片水印。",
             ),
             Self::Pages => tr(
                 "Export each selected page as an image.",
@@ -1003,8 +1003,9 @@ pub fn file_choice(ui: &mut Ui, label: &str, kind: &str) -> bool {
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 90.0), egui::Sense::click());
     ui.painter().rect_filled(rect, 9.0, palette.panel);
     dashed_border(ui, rect, palette.rule);
+    let offset = if kind.is_empty() { -16.0 } else { -24.0 };
     let upload =
-        egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 24.0), Vec2::splat(16.0));
+        egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, offset), Vec2::splat(16.0));
     ui.painter().image(
         texture(ui.ctx(), toolbar_icon!("upload")).id(),
         upload,
@@ -1012,7 +1013,7 @@ pub fn file_choice(ui: &mut Ui, label: &str, kind: &str) -> bool {
         palette.accent,
     );
     ui.painter().text(
-        rect.center() + egui::vec2(0.0, 1.0),
+        rect.center() + egui::vec2(0.0, offset + 25.0),
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::new(13.0, egui::FontFamily::Name("ui-bold".into())),
@@ -1038,6 +1039,32 @@ pub fn form_label(ui: &mut Ui, text: &str) {
             .family(egui::FontFamily::Name("ui-bold".into())),
     );
     ui.add_space(4.0);
+}
+
+pub fn form_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> egui::Response {
+    let palette = Palette::new(ui.ctx());
+    ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        visuals.override_text_color = Some(palette.label);
+        for (state, outline) in [
+            (&mut visuals.widgets.inactive, palette.secondary_label),
+            (&mut visuals.widgets.hovered, palette.accent),
+            (&mut visuals.widgets.active, palette.accent),
+        ] {
+            state.corner_radius = egui::CornerRadius::same(3);
+            state.expansion = 0.0;
+            let border = if *checked { palette.primary } else { outline };
+            state.bg_fill = if *checked {
+                palette.primary
+            } else {
+                palette.paper
+            };
+            state.bg_stroke = Stroke::new(1.25, border);
+            state.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+        }
+        ui.checkbox(checked, label)
+    })
+    .inner
 }
 
 pub fn form_text(ui: &mut Ui, value: &mut String, placeholder: &str) {

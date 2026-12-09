@@ -582,6 +582,7 @@ pub enum Edit<'a> {
         pages: &'a [u16],
         stamp: &'a super::watermark::Stamp,
         angle: i16,
+        tiled: bool,
     },
     DeletePage(u16),
     RotatePage,
@@ -832,9 +833,10 @@ impl<'engine> Document<'engine> {
             pages,
             stamp,
             angle,
+            tiled,
         } = edit
         {
-            stamp.write(&staged, pages, angle).map_err(message)?;
+            stamp.write(&staged, pages, angle, tiled).map_err(message)?;
             return Ok((Self(staged), undo));
         }
         if let Edit::DeletePage(page) = edit {

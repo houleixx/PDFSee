@@ -120,7 +120,7 @@ fn insert_one(
     Ok(())
 }
 
-fn decode(path: &Path) -> Result<DynamicImage, String> {
+pub(super) fn decode(path: &Path) -> Result<DynamicImage, String> {
     let message = |error: image::ImageError| error.to_string();
     let mut reader = ImageReader::open(path)
         .and_then(ImageReader::with_guessed_format)
