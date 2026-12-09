@@ -14,6 +14,7 @@ use std::{
 
 pub struct Download {
     pub job: Job,
+    pub directory: tempfile::TempDir,
     pub version: String,
     #[cfg(windows)]
     pub sha256: String,
@@ -26,7 +27,6 @@ const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
     name: String,
-    extension: &'static str,
     version: String,
     url: String,
     size: u64,
@@ -84,16 +84,13 @@ impl Package {
                 let universal_windows =
                     (os == "windows" && matches!(arch, "x64" | "arm64") && format == "exe")
                         .then(|| format!("{stem}-arm64-x64.exe"));
-                universal_windows
-                    .into_iter()
-                    .chain([
-                        name,
-                        format!("PDFSee-{version}-{os}-{arch}.{format}"),
-                        format!("PDFSee-Desktop-{version}-{os}-{arch}.{format}"),
-                    ])
-                    .map(move |name| (format, name))
+                universal_windows.into_iter().chain([
+                    name,
+                    format!("PDFSee-{version}-{os}-{arch}.{format}"),
+                    format!("PDFSee-Desktop-{version}-{os}-{arch}.{format}"),
+                ])
             })
-            .find_map(|(format, name)| {
+            .find_map(|name| {
                 let asset = assets.iter().find(|asset| {
                     asset.get("name").and_then(Value::as_str) == Some(name.as_str())
                         && asset.get("state").and_then(Value::as_str) == Some("uploaded")
@@ -109,7 +106,6 @@ impl Package {
                 Some(Self {
                     url: format!("https://github.com/{repository}/releases/download/{tag}/{name}"),
                     name,
-                    extension: format,
                     version: version.into(),
                     size,
                     sha256: digest.to_ascii_lowercase(),
@@ -117,29 +113,12 @@ impl Package {
             })
     }
 
-    pub fn choose_destination(self, context: &egui::Context) -> Result<Option<Download>, String> {
-        let Some(destination) = rfd::FileDialog::new().set_file_name(&self.name).save_file() else {
-            return Ok(None);
-        };
-        let extension = self.extension;
-        if !destination.file_name().is_some_and(|filename| {
-            filename
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .ends_with(&format!(".{}", extension.to_ascii_lowercase()))
-        }) {
-            return Err(format!(
-                "{} .{extension}",
-                tr("Choose a filename ending in", "请选择以下扩展名的文件")
-            ));
-        }
-        if destination.symlink_metadata().is_ok() {
-            return Err(tr(
-                "Choose a new file for the update package.",
-                "请选择尚未存在的更新包文件名。",
-            )
-            .into());
-        }
+    pub fn start(self, context: &egui::Context) -> Result<Download, String> {
+        let directory = tempfile::Builder::new()
+            .prefix("pdfsee-update-")
+            .tempdir()
+            .map_err(message)?;
+        let destination = directory.path().join(&self.name);
         #[cfg(target_os = "macos")]
         let (prepared, installer) = std::sync::mpsc::sync_channel(1);
         let version = self.version.clone();
@@ -151,45 +130,43 @@ impl Package {
             Some(self.size as usize),
             context.clone(),
             move |progress| {
-                self.download(&destination, progress, |path| {
-                    #[cfg(target_os = "macos")]
-                    if self.extension == "dmg" {
-                        if let Some(installer) =
-                            crate::macos_update::prepare(path, &self.version, progress)?
-                        {
-                            let _ = prepared.send(installer);
-                        }
+                self.download(&destination, progress)?;
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(installer) =
+                        crate::macos_update::prepare(&destination, &self.version, progress)?
+                    {
+                        let _ = prepared.send(installer);
                     }
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = path;
-                    Ok(())
-                })
+                }
+                progress.start_commit()
             },
         )?;
-        Ok(Some(Download {
+        Ok(Download {
             job,
+            directory,
             version,
             #[cfg(windows)]
             sha256,
             #[cfg(target_os = "macos")]
             installer,
-        }))
+        })
     }
 
-    fn download(
-        &self,
-        destination: &Path,
-        progress: &Progress,
-        prepare: impl FnOnce(&Path) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let staged = super::pdf::stage_output(destination)?;
-        let status = self.fetch_to(staged.reopen().map_err(message)?, progress, false)?;
+    fn download(&self, destination: &Path, progress: &Progress) -> Result<(), String> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(destination)
+            .map_err(message)?;
+        let status = self.fetch_to(file.try_clone().map_err(message)?, progress, false)?;
         let status = if cfg!(target_os = "linux")
             && status.code() == Some(28)
-            && staged.as_file().metadata().map_err(message)?.len() == 0
+            && file.metadata().map_err(message)?.len() == 0
         {
             // Retry on IPv4 when the first connection timed out before receiving data.
-            self.fetch_to(staged.reopen().map_err(message)?, progress, true)?
+            self.fetch_to(file, progress, true)?
         } else {
             status
         };
@@ -206,12 +183,7 @@ impl Package {
                 tr("Update download failed", "更新下载失败")
             ));
         }
-        self.verify(staged.reopen().map_err(message)?, progress)?;
-        prepare(staged.path())?;
-        staged.as_file().sync_all().map_err(message)?;
-        progress.start_commit()?;
-        staged.persist_noclobber(destination).map_err(message)?;
-        Ok(())
+        self.verify(File::open(destination).map_err(message)?, progress)
     }
 
     fn fetch_to(

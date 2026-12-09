@@ -415,7 +415,7 @@ pub(super) struct Reader<'engine> {
     association_prompt: association::Prompt,
     about: super::updates::About,
     update_download: Option<super::update_download::Download>,
-    prepared_update: Option<PendingUpdate>,
+    prepared_update: Option<(PendingUpdate, tempfile::TempDir)>,
     install_update_automatically: bool,
     office_install_prompt: Option<PathBuf>,
     office_source: Option<PathBuf>,
@@ -1290,9 +1290,17 @@ impl<'engine> Reader<'engine> {
         match request {
             CloseRequest::Tab(index) => self.close_tab(context, index),
             CloseRequest::InstallUpdate => {
-                if let Some(update) = self.prepared_update.take() {
+                if let Some((update, directory)) = self.prepared_update.take() {
+                    #[cfg(target_os = "macos")]
+                    let keep_package = matches!(&update, PendingUpdate::DiskImage(_));
+                    #[cfg(not(target_os = "macos"))]
+                    let keep_package = true;
                     match update.launch() {
                         Ok(()) => {
+                            if keep_package {
+                                // The external installer may open the package after PDFSee exits.
+                                let _ = directory.keep();
+                            }
                             self.allow_close = true;
                             context.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -2640,7 +2648,7 @@ impl<'engine> Reader<'engine> {
                     };
                     #[cfg(target_os = "linux")]
                     let update = PendingUpdate(path);
-                    self.prepared_update = Some(update);
+                    self.prepared_update = Some((update, download.directory));
                     self.install_update_automatically = true;
                 }
             }
@@ -4932,14 +4940,13 @@ impl eframe::App for Reader<'_> {
             && self.update_download.is_none()
         {
             if let Some(package) = self.about.show(context) {
-                match package.choose_destination(context) {
-                    Ok(Some(download)) => {
+                match package.start(context) {
+                    Ok(download) => {
                         self.about.visible = false;
                         self.prepared_update = None;
                         self.install_update_automatically = false;
                         self.update_download = Some(download);
                     }
-                    Ok(None) => {}
                     Err(error) => {
                         self.about.show_download_error(error);
                     }

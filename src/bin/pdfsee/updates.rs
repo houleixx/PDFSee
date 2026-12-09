@@ -7,7 +7,7 @@ use eframe::egui;
 use semver::Version;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-const REPOSITORY: Option<&str> = option_env!("PDFSEE_UPDATE_REPOSITORY");
+const DEFAULT_REPOSITORY: &str = "houleixx/PDFSee";
 const IGNORE_KEY: &str = "pdfsee.ignored_update_version";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
@@ -30,7 +30,6 @@ enum Check {
 
 pub struct About {
     pub visible: bool,
-    repository: Option<&'static str>,
     ignored: Option<Version>,
     check: Check,
     download_error: Option<String>,
@@ -40,7 +39,6 @@ impl About {
     pub fn new(context: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         let mut about = Self {
             visible: false,
-            repository: REPOSITORY.filter(|repository| repository_slug(repository)),
             ignored: storage
                 .and_then(|storage| storage.get_string(IGNORE_KEY))
                 .and_then(|saved| Version::parse(&saved).ok()),
@@ -71,9 +69,7 @@ impl About {
     }
 
     fn start(&mut self, context: &egui::Context) {
-        let Some(repository) = self.repository else {
-            return;
-        };
+        let repository = update_repository(option_env!("PDFSEE_UPDATE_REPOSITORY"));
         let (send, receive) = mpsc::sync_channel(1);
         let context = context.clone();
         match std::thread::Builder::new()
@@ -158,29 +154,7 @@ impl About {
             ui.add_space(14.0);
             ui.separator();
             ui.add_space(10.0);
-            if self.repository.is_none() {
-                workspace::form_hint(
-                    ui,
-                    tr("This build has no update source.", "此构建未配置更新来源。"),
-                );
-            } else {
-                match &self.check {
-                    Check::Idle => {}
-                    Check::Pending(_) => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(tr("Checking for updates…", "正在检查更新…"));
-                        });
-                    }
-                    Check::Done(Ok(Release::Current)) => {
-                        ui.label(tr("You have the latest version.", "当前已是最新版本。"));
-                    }
-                    Check::Done(Ok(Release::Available { .. })) => unreachable!(),
-                    Check::Done(Err(error)) => {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
-                }
-            }
+            show_check_status(ui, &self.check);
             ui.add_space(14.0);
             ui.separator();
             ui.add_space(8.0);
@@ -196,18 +170,16 @@ impl About {
                             border,
                         ))
                         .clicked();
-                    if self.repository.is_some() {
-                        check_again = ui
-                            .add_enabled(
-                                !matches!(self.check, Check::Pending(_)),
-                                workspace::button_surface(
-                                    update_button(tr("Check for updates", "检查更新"), 125.0),
-                                    palette.paper,
-                                    border,
-                                ),
-                            )
-                            .clicked();
-                    }
+                    check_again = ui
+                        .add_enabled(
+                            !matches!(self.check, Check::Pending(_)),
+                            workspace::button_surface(
+                                update_button(tr("Check for updates", "检查更新"), 125.0),
+                                palette.paper,
+                                border,
+                            ),
+                        )
+                        .clicked();
                     close
                 })
                 .inner
@@ -222,6 +194,32 @@ impl About {
         }
         None
     }
+}
+
+fn show_check_status(ui: &mut egui::Ui, check: &Check) {
+    ui.horizontal(|ui| {
+        let height = ui
+            .spacing()
+            .interact_size
+            .y
+            .max(ui.text_style_height(&egui::TextStyle::Body));
+        ui.set_min_height(height);
+        match check {
+            Check::Idle => {}
+            Check::Pending(_) => {
+                ui.spinner();
+                ui.label(tr("Checking for updates…", "正在检查更新…"));
+            }
+            Check::Done(Ok(Release::Current)) => {
+                ui.label(tr("You have the latest version.", "当前已是最新版本。"));
+            }
+            Check::Done(Ok(Release::Available { .. })) => unreachable!(),
+            Check::Done(Err(error)) => {
+                let text = egui::RichText::new(error).color(ui.visuals().error_fg_color);
+                ui.add(egui::Label::new(text).truncate());
+            }
+        }
+    });
 }
 
 enum UpdateAction {
@@ -272,8 +270,8 @@ fn update_prompt(
         ui.add_space(14.0);
         let description = if package.is_some() {
             tr(
-                "Installation starts after the download completes.",
-                "下载完成后将启动安装。",
+                "The update downloads in the background, then installation starts.",
+                "更新将在后台下载，下载完成后启动安装。",
             )
         } else {
             tr(
@@ -299,15 +297,7 @@ fn update_prompt(
             if package.is_some() {
                 ui.hyperlink_to(tr("Release notes", "查看发布说明"), url);
             }
-            if !ignored
-                && ui
-                    .add(workspace::button_surface(
-                        egui::Button::new(tr("Ignore this version", "忽略此版本")),
-                        egui::Color32::TRANSPARENT,
-                        egui::Stroke::NONE,
-                    ))
-                    .clicked()
-            {
+            if !ignored && ui.link(tr("Ignore this version", "忽略此版本")).clicked() {
                 action = UpdateAction::Ignore;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -359,6 +349,12 @@ fn update_button(label: impl Into<egui::RichText>, width: f32) -> egui::Button<'
     egui::Button::new(label.into().size(13.0).strong())
         .min_size(egui::vec2(width, 32.0))
         .corner_radius(6)
+}
+
+fn update_repository(configured: Option<&str>) -> &str {
+    configured
+        .filter(|repository| repository_slug(repository))
+        .unwrap_or(DEFAULT_REPOSITORY)
 }
 
 fn repository_slug(value: &str) -> bool {
@@ -444,6 +440,42 @@ fn parse_release(repository: &str, response: &[u8], current: &Version) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_status_keeps_the_about_dialog_height_stable() {
+        let context = egui::Context::default();
+        let _ = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let heights = [
+                    Check::Idle,
+                    Check::Pending(mpsc::channel().1),
+                    Check::Done(Ok(Release::Current)),
+                    Check::Done(Err("Network error ".repeat(100))),
+                ]
+                .map(|check| {
+                    let top = ui.next_widget_position().y;
+                    show_check_status(ui, &check);
+                    ui.next_widget_position().y - top
+                });
+                assert!(heights[0] > 0.0);
+                assert!(
+                    heights.iter().all(|height| *height == heights[0]),
+                    "{heights:?}"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn update_repository_defaults_to_official_releases_and_accepts_valid_overrides() {
+        assert_eq!(update_repository(None), "houleixx/PDFSee");
+        assert_eq!(update_repository(Some("")), "houleixx/PDFSee");
+        assert_eq!(
+            update_repository(Some("https://example.com")),
+            "houleixx/PDFSee"
+        );
+        assert_eq!(update_repository(Some("example/pdfsee")), "example/pdfsee");
+    }
 
     #[test]
     fn update_check_uses_only_new_stable_releases_from_the_configured_repository() {
