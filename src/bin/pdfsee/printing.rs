@@ -247,7 +247,7 @@ pub(super) fn preview(
         let mut preview = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect));
         preview.set_clip_rect(cell_rect.intersect(paper).intersect(ui.clip_rect()));
         orientation.paint(
-            &preview,
+            preview.painter(),
             egui::Rect::from_center_size(cell_rect.center(), size),
             texture.id(),
         );

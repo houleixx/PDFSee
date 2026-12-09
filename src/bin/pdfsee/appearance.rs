@@ -1,4 +1,4 @@
-use super::localization::tr;
+use super::{localization::tr, menu_style, workspace::toolbar_icon};
 use eframe::egui::{self, ThemePreference};
 
 const STORAGE_KEY: &str = "pdfsee.appearance";
@@ -41,19 +41,26 @@ pub fn apply(context: &egui::Context, appearance: ThemePreference) {
 }
 
 pub fn menu(ui: &mut egui::Ui, appearance: &mut ThemePreference) {
-    ui.menu_button(tr("Appearance", "外观"), |ui| {
-        for option in OPTIONS {
-            let label = match option {
-                ThemePreference::System => tr("Follow system", "跟随系统"),
-                ThemePreference::Light => tr("Light", "浅色"),
-                ThemePreference::Dark => tr("Dark", "深色"),
-            };
-            if ui.selectable_value(appearance, option, label).clicked() {
-                apply(ui.ctx(), option);
-                ui.close_menu();
+    menu_style::submenu(
+        ui,
+        tr("Appearance", "外观"),
+        toolbar_icon!("sun-moon"),
+        |ui| {
+            ui.set_min_width(150.0);
+            for option in OPTIONS {
+                let label = match option {
+                    ThemePreference::System => tr("Follow system", "跟随系统"),
+                    ThemePreference::Light => tr("Light", "浅色"),
+                    ThemePreference::Dark => tr("Dark", "深色"),
+                };
+                if menu_style::choice(ui, label, None, *appearance == option).clicked() {
+                    *appearance = option;
+                    apply(ui.ctx(), option);
+                    ui.close_menu();
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 #[cfg(test)]

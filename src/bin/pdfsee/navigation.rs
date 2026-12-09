@@ -2,6 +2,7 @@ use super::localization::tr;
 use super::page_order::PageMove;
 use super::page_view::Orientation;
 use super::pdf::{Bookmark, Document};
+use super::workspace::Palette;
 use eframe::egui;
 use std::{
     collections::BTreeMap,
@@ -19,6 +20,95 @@ pub enum Action {
 struct ThumbnailDrag {
     sidebar: egui::Id,
     page: u16,
+    texture: Option<egui::TextureHandle>,
+    size: egui::Vec2,
+    grab_offset: egui::Vec2,
+}
+
+fn paint_thumbnail(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    page: u16,
+    texture: Option<&egui::TextureHandle>,
+    orientation: Orientation,
+    (font, ink): (egui::FontId, egui::Color32),
+    page_shadow: bool,
+) {
+    let label = painter.layout_no_wrap((u32::from(page) + 1).to_string(), font, ink);
+    // Center the visible glyphs rather than the line box, which includes space below the digits.
+    let label_bounds = label.mesh_bounds;
+    let mut label_top = rect.center().y - label_bounds.center().y;
+    if let Some(texture) = texture {
+        let image = orientation.displayed_size(texture.size_vec2());
+        let limits = egui::vec2((rect.width() - 12.0).clamp(1.0, 84.0), 112.0);
+        let scale = (limits.x / image.x).min(limits.y / image.y).min(1.0);
+        let preview_size = image * scale;
+        let label_gap = 7.0;
+        let content_height = preview_size.y + label_gap + label_bounds.height();
+        let preview = egui::Rect::from_min_size(
+            egui::pos2(
+                rect.center().x - preview_size.x / 2.0,
+                rect.center().y - content_height / 2.0,
+            ),
+            preview_size,
+        );
+        if page_shadow {
+            painter.rect_filled(
+                preview.translate(egui::vec2(0.0, 1.0)).expand(1.0),
+                1.0,
+                egui::Color32::from_black_alpha(30),
+            );
+        }
+        label_top = preview.bottom() + label_gap - label_bounds.top();
+        orientation.paint(painter, preview, texture.id());
+    }
+    painter.galley(
+        egui::pos2(rect.center().x - label.size().x / 2.0, label_top),
+        label,
+        ink,
+    );
+}
+
+fn paint_drag_preview(
+    ui: &egui::Ui,
+    sidebar: egui::Id,
+    orientation: Orientation,
+    palette: &Palette,
+) {
+    let Some(drag) = egui::DragAndDrop::payload::<ThumbnailDrag>(ui.ctx())
+        .filter(|drag| ui.is_enabled() && drag.sidebar == sidebar)
+    else {
+        return;
+    };
+    let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
+        return;
+    };
+    if !ui.input(|input| input.pointer.any_down()) {
+        return;
+    }
+    // Paint only. A floating widget here would compete with the row beneath it for the drop.
+    let mut painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        sidebar.with("thumbnail-drag-preview"),
+    ));
+    painter.set_opacity(0.94);
+    let card = egui::Rect::from_center_size(pointer - drag.grab_offset, drag.size);
+    painter.rect(
+        card,
+        7.0,
+        palette.paper,
+        egui::Stroke::new(1.0, palette.selected_border),
+        egui::StrokeKind::Inside,
+    );
+    paint_thumbnail(
+        &painter,
+        card,
+        drag.page,
+        drag.texture.as_ref(),
+        orientation,
+        (egui::FontId::proportional(11.0), palette.accent),
+        false,
+    );
 }
 
 fn can_insert(path: &Path) -> bool {
@@ -178,10 +268,10 @@ impl Navigation {
         self.selected_thumbnail = Some(page);
         scroll.show_rows(ui, ROW_HEIGHT, usize::from(page_count), |ui, visible| {
             self.visible_thumbnails = visible.clone();
-            let dragging_here = ui.is_enabled()
-                && egui::DragAndDrop::payload::<ThumbnailDrag>(ui.ctx())
-                    .is_some_and(|drag| drag.sidebar == sidebar);
-            if dragging_here {
+            let mut dragged_page = egui::DragAndDrop::payload::<ThumbnailDrag>(ui.ctx())
+                .filter(|drag| ui.is_enabled() && drag.sidebar == sidebar)
+                .map(|drag| drag.page);
+            if dragged_page.is_some() {
                 let clip = ui.clip_rect();
                 if let Some(pointer) = ui
                     .input(|input| input.pointer.hover_pos())
@@ -205,9 +295,32 @@ impl Navigation {
                 let thumbnail = self.thumbnail(index);
                 let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
                 let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-                let selected = index == usize::from(page);
+                let index = index as u16;
+                if ui.is_enabled() && response.drag_started() {
+                    let card_size = egui::vec2(rect.width().min(104.0), ROW_HEIGHT - 8.0);
+                    let grab_offset = ui.input(|input| {
+                        let origin = input.pointer.press_origin().unwrap_or(rect.center());
+                        let limit =
+                            (card_size * 0.5 - egui::Vec2::splat(4.0)).max(egui::Vec2::ZERO);
+                        (origin - rect.center()).clamp(-limit, limit)
+                    });
+                    response.dnd_set_drag_payload(ThumbnailDrag {
+                        sidebar,
+                        page: index,
+                        texture: thumbnail.cloned(),
+                        size: card_size,
+                        grab_offset,
+                    });
+                    dragged_page = Some(index);
+                }
+
+                let selected = index == page;
+                let mut painter = ui.painter().clone();
+                if dragged_page == Some(index) {
+                    painter.multiply_opacity(0.40);
+                }
                 if selected {
-                    ui.painter().rect(
+                    painter.rect(
                         rect.shrink(1.0),
                         6.0,
                         palette.selected,
@@ -223,52 +336,21 @@ impl Navigation {
                 } else {
                     (egui::FontId::proportional(11.0), palette.secondary_label)
                 };
-                let label = ui
-                    .painter()
-                    .layout_no_wrap((index + 1).to_string(), font, ink);
-                // Center the visible glyphs rather than the line box, which includes
-                // extra space below the digits.
-                let label_bounds = label.mesh_bounds;
-                let mut label_top = rect.center().y - label_bounds.center().y;
-                if let Some(texture) = thumbnail {
-                    let image = orientation.displayed_size(texture.size_vec2());
-                    let max_width = (rect.width() - 12.0).max(1.0);
-                    let limits = egui::vec2(max_width.min(84.0), 112.0);
-                    let scale = (limits.x / image.x).min(limits.y / image.y).min(1.0);
-                    let preview_size = image * scale;
-                    let label_gap = 7.0;
-                    let content_height = preview_size.y + label_gap + label_bounds.height();
-                    let preview = egui::Rect::from_min_size(
-                        egui::pos2(
-                            rect.center().x - preview_size.x / 2.0,
-                            rect.center().y - content_height / 2.0,
-                        ),
-                        preview_size,
-                    );
-                    ui.painter().rect_filled(
-                        preview.translate(egui::vec2(0.0, 1.0)).expand(1.0),
-                        1.0,
-                        egui::Color32::from_black_alpha(30),
-                    );
-                    label_top = preview.bottom() + label_gap - label_bounds.top();
-                    orientation.paint(ui, preview, texture.id());
-                }
-                ui.painter().galley(
-                    egui::pos2(rect.center().x - label.size().x / 2.0, label_top),
-                    label,
-                    ink,
+                paint_thumbnail(
+                    &painter,
+                    rect,
+                    index,
+                    thumbnail,
+                    orientation,
+                    (font, ink),
+                    true,
                 );
-                let index = index as u16;
                 if response.clicked() {
                     destination = Some(Action::Jump(index));
                 }
                 if !ui.is_enabled() {
                     continue;
                 }
-                response.dnd_set_drag_payload(ThumbnailDrag {
-                    sidebar,
-                    page: index,
-                });
                 response.context_menu(|ui| {
                     ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -331,7 +413,11 @@ impl Navigation {
                     let y = if before { rect.top() } else { rect.bottom() };
                     ui.painter().line_segment(
                         [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                        ui.visuals().selection.stroke,
+                        if movement.is_some() {
+                            egui::Stroke::new(2.0, palette.accent)
+                        } else {
+                            ui.visuals().selection.stroke
+                        },
                     );
                 }
                 if let Some(movement) = movement {
@@ -358,6 +444,7 @@ impl Navigation {
                 }
             }
         });
+        paint_drag_preview(ui, sidebar, orientation, &palette);
         destination
     }
 }
@@ -401,5 +488,77 @@ mod tests {
         let idle = frame(outside);
         let hovered = frame(egui::pos2(70.0, 205.0));
         assert_eq!(idle, hovered);
+    }
+    #[test]
+    fn dragged_thumbnail_tracks_pointer_without_blocking_the_drop() {
+        let context = egui::Context::default();
+        super::super::localization::install_fonts(&context);
+        let mut navigation = Navigation::default();
+        let texture = context.load_texture(
+            "dragged-thumbnail",
+            egui::ColorImage::new([32, 48], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let texture_id = texture.id();
+        navigation.store_thumbnail(0, Some(texture));
+
+        let mut frame = |events| {
+            let mut action = None;
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360.0, 350.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |context| {
+                    egui::SidePanel::left("test-thumbnails")
+                        .exact_width(180.0)
+                        .show(context, |ui| {
+                            action = navigation.show_thumbnails(ui, 2, 0, Orientation::Original);
+                        });
+                },
+            );
+            let position = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id == texture_id => {
+                        Some(mesh.calc_bounds().center())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (position, action)
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = egui::pos2(90.0, 75.0);
+        frame(vec![egui::Event::PointerMoved(start)]);
+        let (idle, _) = frame(vec![button(start, true)]);
+        assert_eq!(idle.len(), 1);
+
+        let outside = egui::pos2(235.0, 185.0);
+        let (dragging, _) = frame(vec![egui::Event::PointerMoved(outside)]);
+        assert_eq!(dragging.len(), 2);
+        assert!(dragging[1].x > 180.0);
+
+        let target = egui::pos2(90.0, 270.0);
+        let (dragging_again, _) = frame(vec![egui::Event::PointerMoved(target)]);
+        assert_eq!(dragging_again.len(), 2);
+        assert!((dragging_again[1] - dragging[1] - (target - outside)).length() < 0.1);
+
+        let (released, action) = frame(vec![button(target, false)]);
+        assert_eq!(released.len(), 1);
+        assert!(matches!(
+            action,
+            Some(Action::Move(PageMove { from: 0, to: 1 }))
+        ));
     }
 }

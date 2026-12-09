@@ -1,3 +1,4 @@
+use super::{menu_style, workspace::toolbar_icon};
 use eframe::egui;
 use std::{
     path::PathBuf,
@@ -106,25 +107,29 @@ impl Preference {
 
     pub fn menu(&self, ui: &mut egui::Ui) -> Option<Language> {
         let mut picked = None;
-        ui.menu_button(tr("Language", "语言"), |ui| {
-            ui.set_min_width(128.0);
-            if self.env_override.is_some() {
-                ui.label(tr(
-                    "Language is set by PDFSEE_LANGUAGE for this session.",
-                    "本次启动的语言由 PDFSEE_LANGUAGE 指定。",
-                ));
-                return;
-            }
-            for language in Language::OPTIONS {
-                if ui
-                    .selectable_label(self.language == language, language.label())
-                    .clicked()
-                {
-                    picked = Some(language);
-                    ui.close_menu();
+        menu_style::submenu(
+            ui,
+            tr("Language", "语言"),
+            toolbar_icon!("languages"),
+            |ui| {
+                ui.set_min_width(158.0);
+                if self.env_override.is_some() {
+                    ui.label(tr(
+                        "Language is set by PDFSEE_LANGUAGE for this session.",
+                        "本次启动的语言由 PDFSEE_LANGUAGE 指定。",
+                    ));
+                    return;
                 }
-            }
-        });
+                for language in Language::OPTIONS {
+                    if menu_style::choice(ui, language.label(), None, self.language == language)
+                        .clicked()
+                    {
+                        picked = Some(language);
+                        ui.close_menu();
+                    }
+                }
+            },
+        );
         picked
     }
 

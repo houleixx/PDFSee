@@ -127,7 +127,7 @@ impl Orientation {
         }
     }
 
-    pub fn paint(self, ui: &egui::Ui, rect: Rect, texture: egui::TextureId) {
+    pub fn paint(self, painter: &egui::Painter, rect: Rect, texture: egui::TextureId) {
         let mut mesh = egui::Mesh::with_texture(texture);
         for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
             mesh.vertices.push(egui::epaint::Vertex {
@@ -137,7 +137,7 @@ impl Orientation {
             });
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3]);
-        ui.painter().add(egui::Shape::mesh(mesh));
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 

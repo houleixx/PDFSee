@@ -9,7 +9,7 @@ use super::macos_update::Install as PendingUpdate;
 #[cfg(windows)]
 use super::windows_update::Prepared as PendingUpdate;
 use super::{
-    appearance, association, batch_export, editing, highlight,
+    appearance, association, batch_export, editing, highlight, menu_style,
     navigation::Navigation,
     ocr,
     page_view::{Orientation, PageStack, PageView},
@@ -197,7 +197,7 @@ impl<'engine> OpenDocument<'engine> {
 
     fn paint_adjacent_page(&mut self, ui: &egui::Ui, page: u16, rect: egui::Rect) {
         if let Some((size, Some(texture))) = self.adjacent_pages.get(&page) {
-            self.orientation.paint(ui, rect, texture.id());
+            self.orientation.paint(ui.painter(), rect, texture.id());
             let view = PageView::new(rect, texture.size_vec2(), self.orientation);
             let compact = *size == RenderSize::Compact;
             self.paint_notes(ui, view, page, compact);
@@ -736,11 +736,20 @@ impl<'engine> Reader<'engine> {
     }
 
     fn editing_allowed(&self) -> bool {
+        self.pdf_tool.is_none() && self.batch_options.is_none() && self.modal_allowed()
+    }
+
+    fn about_allowed(&self) -> bool {
+        !self.allow_close
+            && self.modal_allowed()
+            && self.edit_dialog.is_none()
+            && self.update_download.is_none()
+    }
+
+    fn modal_allowed(&self) -> bool {
         self.password_prompt.is_none()
             && self.password_save.is_none()
             && self.error_notice.is_none()
-            && self.pdf_tool.is_none()
-            && self.batch_options.is_none()
             && self.association.is_none()
             && self.office_install_prompt.is_none()
             && self.job.is_none()
@@ -1319,43 +1328,88 @@ impl<'engine> Reader<'engine> {
     }
 
     fn edit_menu(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+        menu_style::rows(ui);
         let Some(index) = self.active else { return };
-        if ui.button(tr("Add Watermark…", "添加水印…")).clicked() {
+        if ui
+            .add(menu_style::button(
+                ui,
+                tr("Add Watermark…", "添加水印…"),
+                Tool::Watermark.icon(),
+            ))
+            .clicked()
+        {
             self.watermark_source_closed = false;
             self.choose_workspace(Tool::Watermark);
             ui.close_menu();
             return;
         }
-        ui.toggle_value(
-            &mut self.documents[index].selection.enabled,
+        if menu_style::choice(
+            ui,
             tr("Select text", "选择文字"),
-        );
-        if ui.button(tr("Rotate view", "旋转视图")).clicked() {
+            Some(Tool::Reader.icon()),
+            self.documents[index].selection.enabled,
+        )
+        .clicked()
+        {
+            self.documents[index].selection.enabled = !self.documents[index].selection.enabled;
+        }
+        if ui
+            .add(menu_style::button(
+                ui,
+                tr("Rotate view", "旋转视图"),
+                toolbar_icon!("rotate-cw"),
+            ))
+            .clicked()
+        {
             let open = &mut self.documents[index];
             open.orientation = open.orientation.clockwise();
             open.page_tool = None;
             ui.close_menu();
         }
-        if let Some(color) = highlight::Color::menu(
+        if let Some(color) = menu_style::submenu(
             ui,
             tr("Highlight color", "高亮颜色"),
-            Some(self.highlight_color),
-        ) {
+            toolbar_icon!("highlighter"),
+            |ui| highlight::Color::options(ui, Some(self.highlight_color)),
+        )
+        .flatten()
+        {
             self.highlight_color = color;
         }
         let open = &self.documents[index];
-        if ui.button(tr("Add note", "添加便签")).clicked() {
+        if ui
+            .add(menu_style::button(
+                ui,
+                tr("Add note", "添加便签"),
+                toolbar_icon!("sticky-note"),
+            ))
+            .clicked()
+        {
             self.error = None;
             self.documents[index].page_tool = Some(editing::PageTool::AddNote);
             ui.close_menu();
-        } else if ui.button(tr("Highlight area", "高亮区域")).clicked() {
+        } else if ui
+            .add(menu_style::button(
+                ui,
+                tr("Highlight area", "高亮区域"),
+                toolbar_icon!("highlighter"),
+            ))
+            .clicked()
+        {
             self.error = None;
             self.documents[index].page_tool = Some(editing::PageTool::HighlightArea {
                 anchor: None,
                 color: self.highlight_color,
             });
             ui.close_menu();
-        } else if ui.button(tr("Page annotations…", "页面批注…")).clicked() {
+        } else if ui
+            .add(menu_style::button(
+                ui,
+                tr("Page annotations…", "页面批注…"),
+                toolbar_icon!("message-square-text"),
+            ))
+            .clicked()
+        {
             self.error = None;
             self.edit_dialog = Some(editing::Dialog::Annotations {
                 selected: None,
@@ -1365,7 +1419,11 @@ impl<'engine> Reader<'engine> {
         } else if ui
             .add_enabled(
                 !open.selection.rectangles().is_empty(),
-                egui::Button::new(tr("Highlight selection", "高亮所选文字")),
+                menu_style::button(
+                    ui,
+                    tr("Highlight selection", "高亮所选文字"),
+                    toolbar_icon!("highlighter"),
+                ),
             )
             .clicked()
         {
@@ -1383,14 +1441,22 @@ impl<'engine> Reader<'engine> {
         } else if ui
             .add_enabled(
                 open.document.page_count() > 1,
-                egui::Button::new(tr("Delete current page…", "删除当前页…")),
+                menu_style::button(
+                    ui,
+                    tr("Delete current page…", "删除当前页…"),
+                    toolbar_icon!("close"),
+                ),
             )
             .clicked()
         {
             self.request_page_deletion(open.page);
             ui.close_menu();
         } else if ui
-            .button(tr("Rotate current page clockwise", "顺时针旋转当前页"))
+            .add(menu_style::button(
+                ui,
+                tr("Rotate current page clockwise", "顺时针旋转当前页"),
+                toolbar_icon!("rotate-cw"),
+            ))
             .clicked()
         {
             self.error = self.apply_edit(context, pdf::Edit::RotatePage).err();
@@ -1398,7 +1464,11 @@ impl<'engine> Reader<'engine> {
         } else if ui
             .add_enabled(
                 open.document.page_count() > 1,
-                egui::Button::new(tr("Move current page…", "移动当前页…")),
+                menu_style::button(
+                    ui,
+                    tr("Move current page…", "移动当前页…"),
+                    toolbar_icon!("arrow-right"),
+                ),
             )
             .clicked()
         {
@@ -1406,13 +1476,21 @@ impl<'engine> Reader<'engine> {
             self.page_number_dialog = Some(PageNumberDialog::new(PageNumberAction::Move));
             ui.close_menu();
         } else if ui
-            .button(tr("Insert before current page…", "在当前页前插入…"))
+            .add(menu_style::button(
+                ui,
+                tr("Insert before current page…", "在当前页前插入…"),
+                toolbar_icon!("chevron-up"),
+            ))
             .clicked()
         {
             ui.close_menu();
             self.choose_pages_to_insert(context, open.page);
         } else if ui
-            .button(tr("Insert after current page…", "在当前页后插入…"))
+            .add(menu_style::button(
+                ui,
+                tr("Insert after current page…", "在当前页后插入…"),
+                toolbar_icon!("chevron-down"),
+            ))
             .clicked()
         {
             ui.close_menu();
@@ -1420,14 +1498,21 @@ impl<'engine> Reader<'engine> {
         } else if ui
             .add_enabled(
                 !open.undo.is_empty(),
-                egui::Button::new(tr("Undo last edit", "撤销上次编辑")),
+                menu_style::button(
+                    ui,
+                    tr("Undo last edit", "撤销上次编辑"),
+                    toolbar_icon!("undo-2"),
+                ),
             )
             .clicked()
         {
             self.undo_edit(context);
             ui.close_menu();
         } else if ui
-            .add_enabled(open.dirty(), egui::Button::new(tr("Save", "保存")))
+            .add_enabled(
+                open.dirty(),
+                menu_style::button(ui, tr("Save", "保存"), toolbar_icon!("save")),
+            )
             .clicked()
         {
             self.error = self.save_tab(index).err();
@@ -1435,7 +1520,11 @@ impl<'engine> Reader<'engine> {
         } else if ui
             .add_enabled(
                 open.dirty(),
-                egui::Button::new(tr("Save edited copy…", "另存编辑后的副本…")),
+                menu_style::button(
+                    ui,
+                    tr("Save edited copy…", "另存编辑后的副本…"),
+                    toolbar_icon!("save-all"),
+                ),
             )
             .clicked()
         {
@@ -3586,6 +3675,16 @@ impl<'engine> Reader<'engine> {
             }
             MenuCommand::Language(language) => self.select_language(context, language),
             MenuCommand::Reader(Action::CloseWindow) => self.request_app_close(context),
+            MenuCommand::About => {
+                if self.about_allowed() {
+                    self.about.visible = true;
+                }
+            }
+            MenuCommand::CheckForUpdates => {
+                if self.about_allowed() {
+                    self.about.check_now(context);
+                }
+            }
             _ if !self.editing_allowed() || self.edit_dialog.is_some() => {}
             MenuCommand::Reader(Action::Open) if self.engine.is_err() => {}
             MenuCommand::Reader(action) => self.run_reader_action(context, action),
@@ -3595,11 +3694,6 @@ impl<'engine> Reader<'engine> {
                     self.choose_workspace(Tool::Watermark);
                 }
             }
-            MenuCommand::About => self.about.visible = true,
-            MenuCommand::CheckForUpdates if self.update_download.is_none() => {
-                self.about.check_now(context);
-            }
-            MenuCommand::CheckForUpdates => {}
             MenuCommand::SavePrintLayout if self.active.is_some() => {
                 self.error = None;
                 self.print_options = Some(PrintOptions::default());
@@ -3702,124 +3796,203 @@ impl<'engine> Reader<'engine> {
         let mut action = None;
         let mut language = None;
         egui::TopBottomPanel::top("desktop-menu-bar")
-            .exact_height(26.0)
-            .frame(palette.frame(palette.paper, 5, 0))
+            .exact_height(30.0)
+            .frame(palette.frame(palette.paper, 6, 3))
             .show(context, |ui| {
-                ui.spacing_mut().interact_size.y = 26.0;
-                ui.add_enabled_ui(enabled, |ui| {
+                ui.spacing_mut().interact_size.y = 24.0;
+                menu_style::popup(context, || {
                     egui::menu::bar(ui, |ui| {
-                        ui.menu_button(tr("File", "文件"), |ui| {
-                            for (label, command, available) in [
-                                (
-                                    tr("Open PDF…", "打开 PDF…"),
-                                    Action::Open,
-                                    self.engine.is_ok(),
-                                ),
-                                (
-                                    tr("Close document", "关闭文档"),
-                                    Action::CloseTab,
-                                    has_document,
-                                ),
-                                (tr("Save", "保存"), Action::Save, has_document),
-                                (tr("Save As…", "另存为…"), Action::SaveCopy, has_document),
-                                (
-                                    self.password_action_title(),
-                                    Action::SetPassword,
-                                    has_document,
-                                ),
-                                (
-                                    tr("Remove Opening Password…", "移除打开密码…"),
-                                    Action::RemovePassword,
-                                    self.has_opening_password(),
-                                ),
-                                (tr("Print…", "打印…"), Action::Print, has_document),
-                            ] {
-                                if ui
-                                    .add_enabled(available, egui::Button::new(label))
-                                    .clicked()
-                                {
-                                    action = Some(command);
-                                    ui.close_menu();
+                        menu_style::bar(ui, palette);
+                        ui.add_enabled_ui(enabled, |ui| {
+                            menu_style::bar_item(ui, palette, tr("File", "文件"), |ui| {
+                                menu_style::rows(ui);
+                                let entries: [(_, _, _, &[u8]); 7] = [
+                                    (
+                                        tr("Open PDF…", "打开 PDF…"),
+                                        Action::Open,
+                                        self.engine.is_ok(),
+                                        toolbar_icon!("folder-open"),
+                                    ),
+                                    (
+                                        tr("Close document", "关闭文档"),
+                                        Action::CloseTab,
+                                        has_document,
+                                        toolbar_icon!("close"),
+                                    ),
+                                    (
+                                        tr("Save", "保存"),
+                                        Action::Save,
+                                        has_document,
+                                        toolbar_icon!("save"),
+                                    ),
+                                    (
+                                        tr("Save As…", "另存为…"),
+                                        Action::SaveCopy,
+                                        has_document,
+                                        toolbar_icon!("save-all"),
+                                    ),
+                                    (
+                                        self.password_action_title(),
+                                        Action::SetPassword,
+                                        has_document,
+                                        toolbar_icon!("lock"),
+                                    ),
+                                    (
+                                        tr("Remove Opening Password…", "移除打开密码…"),
+                                        Action::RemovePassword,
+                                        self.has_opening_password(),
+                                        toolbar_icon!("lock"),
+                                    ),
+                                    (
+                                        tr("Print…", "打印…"),
+                                        Action::Print,
+                                        has_document,
+                                        toolbar_icon!("printer"),
+                                    ),
+                                ];
+                                for (label, command, available, icon) in entries {
+                                    if ui
+                                        .add_enabled(available, menu_style::button(ui, label, icon))
+                                        .clicked()
+                                    {
+                                        action = Some(command);
+                                        ui.close_menu();
+                                    }
                                 }
-                            }
-                        });
-                        ui.add_enabled_ui(has_document, |ui| {
-                            ui.menu_button(tr("Edit", "编辑"), |ui| self.edit_menu(ui, context));
-                        });
-                        ui.menu_button(tr("View", "视图"), |ui| {
-                            ui.set_min_width(148.0);
-                            appearance::menu(ui, &mut self.appearance);
-                            language = self.language.menu(ui);
-                            ui.separator();
-                            if ui
-                                .checkbox(
-                                    &mut self.rail_visible,
+                            });
+                            ui.add_enabled_ui(has_document, |ui| {
+                                menu_style::bar_item(ui, palette, tr("Edit", "编辑"), |ui| {
+                                    self.edit_menu(ui, context)
+                                });
+                            });
+                            menu_style::bar_item(ui, palette, tr("View", "视图"), |ui| {
+                                menu_style::rows(ui);
+                                ui.set_min_width(148.0);
+                                appearance::menu(ui, &mut self.appearance);
+                                language = self.language.menu(ui);
+                                ui.separator();
+                                if menu_style::choice(
+                                    ui,
                                     tr("Navigation sidebar", "导航栏"),
-                                )
-                                .changed()
-                            {
-                                ui.close_menu();
-                            }
-                            if ui
-                                .add_enabled(
-                                    has_document,
-                                    egui::Button::new(tr("Find in PDF…", "在 PDF 中查找…")),
+                                    Some(toolbar_icon!("panel-left")),
+                                    self.rail_visible,
                                 )
                                 .clicked()
-                            {
-                                action = Some(Action::Find);
-                                ui.close_menu();
-                            }
-                            if ui
-                                .add_enabled(
-                                    has_document,
-                                    egui::Button::new(tr("Go to page…", "跳转到页面…")),
-                                )
-                                .clicked()
-                            {
-                                action = Some(Action::JumpPage);
-                                ui.close_menu();
-                            }
-                        });
-                        ui.menu_button(tr("Window", "窗口"), |ui| {
-                            for (label, command) in [
-                                (tr("Previous tab", "上一个标签页"), Action::PreviousTab),
-                                (tr("Next tab", "下一个标签页"), Action::NextTab),
-                            ] {
-                                if ui
-                                    .add_enabled(multiple_tabs, egui::Button::new(label))
-                                    .clicked()
                                 {
-                                    action = Some(command);
+                                    self.rail_visible = !self.rail_visible;
                                     ui.close_menu();
                                 }
-                            }
-                            ui.separator();
-                            if ui.button(tr("Minimize", "最小化")).clicked() {
-                                context.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                                ui.close_menu();
-                            }
-                            if ui.button(tr("Close window", "关闭窗口")).clicked() {
-                                action = Some(Action::CloseWindow);
-                                ui.close_menu();
-                            }
+                                if ui
+                                    .add_enabled(
+                                        has_document,
+                                        menu_style::button(
+                                            ui,
+                                            tr("Find in PDF…", "在 PDF 中查找…"),
+                                            toolbar_icon!("search"),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(Action::Find);
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        has_document,
+                                        menu_style::button(
+                                            ui,
+                                            tr("Go to page…", "跳转到页面…"),
+                                            toolbar_icon!("arrow-right"),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(Action::JumpPage);
+                                    ui.close_menu();
+                                }
+                            });
+                            menu_style::bar_item(ui, palette, tr("Window", "窗口"), |ui| {
+                                menu_style::rows(ui);
+                                let entries: [(_, _, &[u8]); 2] = [
+                                    (
+                                        tr("Previous tab", "上一个标签页"),
+                                        Action::PreviousTab,
+                                        toolbar_icon!("chevron-up"),
+                                    ),
+                                    (
+                                        tr("Next tab", "下一个标签页"),
+                                        Action::NextTab,
+                                        toolbar_icon!("chevron-down"),
+                                    ),
+                                ];
+                                for (label, command, icon) in entries {
+                                    if ui
+                                        .add_enabled(
+                                            multiple_tabs,
+                                            menu_style::button(ui, label, icon),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(command);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                                if ui
+                                    .add(menu_style::button(
+                                        ui,
+                                        tr("Minimize", "最小化"),
+                                        toolbar_icon!("minus"),
+                                    ))
+                                    .clicked()
+                                {
+                                    context
+                                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .add(menu_style::button(
+                                        ui,
+                                        tr("Close window", "关闭窗口"),
+                                        toolbar_icon!("close"),
+                                    ))
+                                    .clicked()
+                                {
+                                    action = Some(Action::CloseWindow);
+                                    ui.close_menu();
+                                }
+                            });
                         });
-                        ui.menu_button(tr("Help", "帮助"), |ui| {
-                            ui.set_min_width(148.0);
-                            if ui.button(tr("About PDFSee", "关于 PDFSee")).clicked() {
-                                self.about.visible = true;
-                                ui.close_menu();
-                            }
-                            if ui
-                                .add_enabled(
-                                    self.update_download.is_none(),
-                                    egui::Button::new(tr("Check for Updates…", "检查更新…")),
-                                )
-                                .clicked()
-                            {
-                                self.about.check_now(context);
-                                ui.close_menu();
-                            }
+                        ui.add_enabled_ui(self.about_allowed(), |ui| {
+                            menu_style::bar_item(ui, palette, tr("Help", "帮助"), |ui| {
+                                menu_style::rows(ui);
+                                ui.set_min_width(148.0);
+                                if ui
+                                    .add(menu_style::button(
+                                        ui,
+                                        tr("About PDFSee", "关于 PDFSee"),
+                                        toolbar_icon!("info"),
+                                    ))
+                                    .clicked()
+                                {
+                                    self.about.visible = true;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.update_download.is_none(),
+                                        menu_style::button(
+                                            ui,
+                                            tr("Check for Updates…", "检查更新…"),
+                                            toolbar_icon!("download"),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    self.about.check_now(context);
+                                    ui.close_menu();
+                                }
+                            });
                         });
                     });
                 });
@@ -3984,20 +4157,35 @@ impl eframe::App for Reader<'_> {
                         workspace::rail(ui, &palette, self.workspace)
                     })
                     .inner;
-                brand.context_menu(|ui| {
-                    appearance::menu(ui, &mut self.appearance);
-                    language = self.language.menu(ui);
-                    if ui
-                        .button(tr("Default PDF reader…", "默认 PDF 阅读器…"))
-                        .clicked()
-                    {
-                        self.association = Some(association::Dialog::default());
-                        ui.close_menu();
-                    }
-                    if ui.button(tr("About…", "关于…")).clicked() {
-                        self.about.visible = true;
-                        ui.close_menu();
-                    }
+                menu_style::popup(context, || {
+                    brand.context_menu(|ui| {
+                        menu_style::rows(ui);
+                        ui.set_min_width(195.0);
+                        appearance::menu(ui, &mut self.appearance);
+                        language = self.language.menu(ui);
+                        if ui
+                            .add(menu_style::button(
+                                ui,
+                                tr("Default PDF reader…", "默认 PDF 阅读器…"),
+                                toolbar_icon!("folder-open"),
+                            ))
+                            .clicked()
+                        {
+                            self.association = Some(association::Dialog::default());
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add(menu_style::button(
+                                ui,
+                                tr("About…", "关于…"),
+                                toolbar_icon!("info"),
+                            ))
+                            .clicked()
+                        {
+                            self.about.visible = true;
+                            ui.close_menu();
+                        }
+                    })
                 });
                 if let Some(tool) = chosen {
                     self.choose_workspace(tool);
@@ -4737,7 +4925,7 @@ impl eframe::App for Reader<'_> {
                                 let Some(texture) = &open.texture else { return };
                                 let view =
                                     PageView::new(rect, texture.size_vec2(), open.orientation);
-                                open.orientation.paint(ui, rect, texture.id());
+                                open.orientation.paint(ui.painter(), rect, texture.id());
                                 open.paint_notes(ui, view, open.page, false);
                                 let page_tool = open.page_tool.as_mut().filter(|_| can_interact);
                                 open.search.paint(ui, view, open.page);
@@ -4826,7 +5014,9 @@ impl eframe::App for Reader<'_> {
             });
 
         if let Some(response) = page_response {
-            response.context_menu(|ui| self.edit_menu(ui, context));
+            menu_style::popup(context, || {
+                response.context_menu(|ui| self.edit_menu(ui, context))
+            });
         }
         if let Some(target) = activated_link {
             self.activate_link(context, target);
@@ -4935,11 +5125,7 @@ impl eframe::App for Reader<'_> {
                 }
             }
         }
-        if !self.allow_close
-            && self.editing_allowed()
-            && self.edit_dialog.is_none()
-            && self.update_download.is_none()
-        {
+        if self.about_allowed() {
             if let Some(package) = self.about.show(context) {
                 match package.start(context) {
                     Ok(download) => {
@@ -5376,6 +5562,25 @@ pub(super) fn verify_open_queue(
         reader.success_notice.map(|(label, _)| label),
         Some(tr("Saved", "已保存"))
     );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn native_about_menu_reopens_while_a_merge_form_is_open() {
+    use super::macos_open::MenuCommand;
+
+    let context = egui::Context::default();
+    let mut reader = Reader::new(Err("test"), VecDeque::new(), None, &context);
+    reader.error_notice = None;
+    reader.choose_workspace(Tool::Merge);
+    reader.handle_native_menu_command(&context, MenuCommand::About);
+    assert!(reader.about.visible);
+    reader.about.visible = false;
+    reader.handle_native_menu_command(&context, MenuCommand::About);
+    assert!(reader.about.visible);
+    assert!(matches!(reader.pdf_tool, Some(PdfTool::Merge { .. })));
+    assert!(reader.about_allowed());
+    assert!(!reader.editing_allowed());
 }
 
 #[cfg(all(test, target_os = "macos"))]

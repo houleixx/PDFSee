@@ -20,6 +20,7 @@ mod macos_open;
 #[cfg(target_os = "macos")]
 #[path = "platform/macos_update.rs"]
 mod macos_update;
+mod menu_style;
 mod merge_pdf;
 mod navigation;
 mod ocr;

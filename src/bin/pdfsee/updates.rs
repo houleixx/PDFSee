@@ -79,7 +79,7 @@ impl About {
                 context.request_repaint();
             }) {
             Ok(_) => self.check = Check::Pending(receive),
-            Err(error) => self.check = Check::Done(Err(error.to_string())),
+            Err(_) => self.check = Check::Done(Err(update_check_error(None).into())),
         }
     }
 
@@ -93,11 +93,7 @@ impl About {
                     self.check = Check::Done(result);
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.check = Check::Done(Err(tr(
-                        "Update check ended unexpectedly.",
-                        "更新检查意外结束。",
-                    )
-                    .into()));
+                    self.check = Check::Done(Err(update_check_error(None).into()));
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -158,32 +154,36 @@ impl About {
             ui.add_space(14.0);
             ui.separator();
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.hyperlink_to(tr("Feedback", "反馈"), "https://pdfsee.pages.dev/feedback");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let border = egui::Stroke::new(1.0, palette.rule);
-                    let close = ui
-                        .add(workspace::button_surface(
-                            update_button(tr("Close", "关闭"), 72.0),
-                            palette.paper,
-                            border,
-                        ))
-                        .clicked();
-                    check_again = ui
-                        .add_enabled(
-                            !matches!(self.check, Check::Pending(_)),
-                            workspace::button_surface(
-                                update_button(tr("Check for updates", "检查更新"), 125.0),
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), UPDATE_BUTTON_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.hyperlink_to(tr("Feedback", "反馈"), "https://pdfsee.pages.dev/feedback");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let border = egui::Stroke::new(1.0, palette.rule);
+                        let close = ui
+                            .add(workspace::button_surface(
+                                update_button(tr("Close", "关闭"), 72.0),
                                 palette.paper,
                                 border,
-                            ),
-                        )
-                        .clicked();
-                    close
-                })
-                .inner
-            })
+                            ))
+                            .clicked();
+                        check_again = ui
+                            .add_enabled(
+                                !matches!(self.check, Check::Pending(_)),
+                                workspace::button_surface(
+                                    update_button(tr("Check for updates", "检查更新"), 125.0),
+                                    palette.paper,
+                                    border,
+                                ),
+                            )
+                            .clicked();
+                        close
+                    })
+                    .inner
+                },
+            )
             .inner
         });
         if card.inner || card.should_close() {
@@ -197,6 +197,7 @@ impl About {
 }
 
 fn show_check_status(ui: &mut egui::Ui, check: &Check) {
+    let accent = workspace::Palette::new(ui.ctx()).accent;
     ui.horizontal(|ui| {
         let height = ui
             .spacing()
@@ -207,15 +208,15 @@ fn show_check_status(ui: &mut egui::Ui, check: &Check) {
         match check {
             Check::Idle => {}
             Check::Pending(_) => {
-                ui.spinner();
-                ui.label(tr("Checking for updates…", "正在检查更新…"));
+                ui.add(egui::Spinner::new().color(accent));
+                ui.colored_label(accent, tr("Checking for updates…", "正在检查更新…"));
             }
             Check::Done(Ok(Release::Current)) => {
                 ui.label(tr("You have the latest version.", "当前已是最新版本。"));
             }
             Check::Done(Ok(Release::Available { .. })) => unreachable!(),
             Check::Done(Err(error)) => {
-                let text = egui::RichText::new(error).color(ui.visuals().error_fg_color);
+                let text = egui::RichText::new(error).color(accent);
                 ui.add(egui::Label::new(text).truncate());
             }
         }
@@ -345,9 +346,11 @@ fn update_prompt(
     }
 }
 
+const UPDATE_BUTTON_HEIGHT: f32 = 32.0;
+
 fn update_button(label: impl Into<egui::RichText>, width: f32) -> egui::Button<'static> {
     egui::Button::new(label.into().size(13.0).strong())
-        .min_size(egui::vec2(width, 32.0))
+        .min_size(egui::vec2(width, UPDATE_BUTTON_HEIGHT))
         .corner_radius(6)
 }
 
@@ -391,26 +394,37 @@ fn fetch(repository: &str) -> Result<Release, String> {
             "https://api.github.com/repos/{repository}/releases/latest"
         ))
         .output()
-        .map_err(|error| format!("{}: {error}", tr("Could not run curl", "无法运行 curl")))?;
+        .map_err(|_| update_check_error(None).to_owned())?;
     if !output.status.success() {
-        return Err(format!(
-            "{}: {}",
-            tr("Could not check for updates", "无法检查更新"),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        return Err(update_check_error(output.status.code()).into());
     }
     parse_release(
         repository,
         &output.stdout,
         &Version::parse(VERSION).expect("Cargo package version"),
     )
-    .ok_or_else(|| {
-        tr(
-            "The release server returned an invalid response.",
-            "发布服务返回的数据无效。",
-        )
-        .into()
-    })
+    .ok_or_else(|| update_check_error(None).into())
+}
+
+fn update_check_error(exit_code: Option<i32>) -> &'static str {
+    match exit_code {
+        Some(5 | 6 | 7) => tr(
+            "Can't connect. Check your network and retry.",
+            "无法连接更新服务，请检查网络后重试。",
+        ),
+        Some(28) => tr(
+            "The update check timed out. Please try again.",
+            "检查更新超时，请重试。",
+        ),
+        Some(22) => tr(
+            "Update service unavailable. Please try again later.",
+            "暂时无法访问更新服务，请稍后重试。",
+        ),
+        _ => tr(
+            "Couldn't check for updates. Please try again later.",
+            "暂时无法检查更新，请稍后重试。",
+        ),
+    }
 }
 
 fn parse_release(repository: &str, response: &[u8], current: &Version) -> Option<Release> {
