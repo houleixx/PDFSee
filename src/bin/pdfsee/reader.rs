@@ -3748,6 +3748,7 @@ impl<'engine> Reader<'engine> {
                         });
                         ui.menu_button(tr("View", "视图"), |ui| {
                             ui.set_min_width(148.0);
+                            appearance::menu(ui, &mut self.appearance);
                             language = self.language.menu(ui);
                             ui.separator();
                             if ui
