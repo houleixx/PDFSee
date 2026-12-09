@@ -6,7 +6,7 @@
 
 网站目录 `website/` 直接作为 Cloudflare Pages 的构建输出目录。无需构建步骤。
 
-中英文首页的 macOS 和 Windows 按钮直接下载安装包。Linux 按钮在新标签页打开 GitHub Release 的附件列表，可选择带 `-x86_64` 或 `-arm64` 后缀的 AppImage，也可选择 DEB 或 RPM。页面查询 GitHub 最新正式版本，查询失败时使用 HTML 中的链接。发布流程将新地址写入默认分支，由 Cloudflare Pages 更新网站。
+中英文首页的 macOS 和 Windows 按钮直接下载安装包。Linux 按钮在新标签页打开 GitHub Release 的附件列表，可选择带 `-x86_64` 或 `-arm64` 后缀的 AppImage，也可选择 DEB 或 RPM。每次正式发布并核对附件后，同步更新中英文首页三个下载按钮的链接，再将改动推送到默认分支，由 Cloudflare Pages 更新网站。
 
 ## 问题反馈
 
