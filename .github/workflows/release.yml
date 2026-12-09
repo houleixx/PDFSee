@@ -325,3 +325,34 @@ jobs:
           name: linux-uos-${{ matrix.arch }}
           path: dist/PDFSee-linux-*
           if-no-files-found: error
+
+  publish:
+    name: Publish verified installers to GitHub Releases
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows_installer_smoke, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: macos-universal-notarized
+          path: release-artifacts/macos-universal-notarized
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-installer
+          path: release-artifacts/windows-installer
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: linux-uos-*
+          path: release-artifacts
+      - name: Verify checksums and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/publish-desktop-release.py \
+            --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --artifacts release-artifacts
