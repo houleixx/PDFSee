@@ -181,6 +181,7 @@ def mac_bundle(root: Path, executable: Path, version: str) -> tuple[Path, Path]:
         plistlib.dump({
             "CFBundleExecutable": BIN,
             "CFBundleDocumentTypes": [{
+                "CFBundleTypeIconFile": "PDFSee.icns",
                 "CFBundleTypeName": "PDF document",
                 "CFBundleTypeRole": "Viewer",
                 "LSHandlerRank": "Alternate",
@@ -350,8 +351,9 @@ def windows_setup(version: str, destination: Path, payloads: dict[str, Path]) ->
         defines.update(AppArch=arch, PayloadDir=payload)
     else:
         defines.update(Arm64PayloadDir=payloads["arm64"], X64PayloadDir=payloads["x64"])
-    prefix = "/D" if os.name == "nt" else "-D"
-    run(compiler, *(f"{prefix}{key}={value}" for key, value in defines.items()),
+    prefix = "/" if os.name == "nt" else "-"
+    run(compiler, f"{prefix}INPUTCHARSET", "UTF8",
+        *(f"{prefix}D{key}={value}" for key, value in defines.items()),
         ROOT / "scripts" / "windows-installer.nsi")
 
 
