@@ -356,3 +356,43 @@ jobs:
         run: |
           python3 scripts/publish-desktop-release.py \
             --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --artifacts release-artifacts
+
+  update_website:
+    name: Sync website download links
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: website-source
+      - name: Update both homepages after the release is public
+        working-directory: website-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBSITE_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            git fetch origin "refs/heads/$WEBSITE_BRANCH"
+            git checkout --detach FETCH_HEAD
+            gh api -H 'Cache-Control: no-cache' "repos/$GITHUB_REPOSITORY/releases/latest" |
+              node "$GITHUB_WORKSPACE/scripts/update-website-downloads.cjs" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+            if git diff --quiet -- website/index.html website/en/index.html; then
+              exit 0
+            fi
+            git add -- website/index.html website/en/index.html
+            git commit -m "同步官网 PDFSee ${GITHUB_REF_NAME#v} 下载链接"
+            if git push origin "HEAD:refs/heads/$WEBSITE_BRANCH"; then
+              exit 0
+            fi
+          done
+          exit 1
