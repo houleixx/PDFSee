@@ -216,6 +216,10 @@ impl Navigation {
         page: u16,
     ) -> Option<u16> {
         let bookmarks = self.bookmarks.get_or_insert_with(|| document.bookmarks());
+        Self::show_bookmark_list(ui, bookmarks, page)
+    }
+
+    fn show_bookmark_list(ui: &mut egui::Ui, bookmarks: &[Bookmark], page: u16) -> Option<u16> {
         if bookmarks.is_empty() {
             ui.label(tr("No bookmarks", "没有书签"));
             return None;
@@ -229,6 +233,7 @@ impl Navigation {
                         ui.add_space(bookmark.depth.min(8) as f32 * 9.0);
                         if ui
                             .add_enabled_ui(bookmark.page.is_some(), |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                                 ui.selectable_label(bookmark.page == Some(page), &bookmark.title)
                             })
                             .inner
@@ -452,6 +457,41 @@ impl Navigation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_bookmark_keeps_the_reader_next_to_the_sidebar() {
+        let context = egui::Context::default();
+        let bookmarks = [Bookmark {
+            title: "Long nested bookmark title ".repeat(20),
+            page: Some(194),
+            depth: 8,
+        }];
+        let mut sidebar_edge = 0.0;
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |context| {
+                let palette = Palette::new(context);
+                super::super::workspace::SidebarWidth::load(
+                    None,
+                    "test-bookmarks",
+                    160.0,
+                    120.0,
+                    320.0,
+                )
+                .show(context, palette.frame(palette.panel, 8, 6), |ui| {
+                    Navigation::show_bookmark_list(ui, &bookmarks, 194);
+                });
+                sidebar_edge = context.available_rect().left();
+            },
+        );
+        assert_eq!(sidebar_edge, 160.0);
+    }
 
     #[test]
     fn moving_over_thumbnail_leaves_its_paint_unchanged() {

@@ -181,6 +181,7 @@ def mac_bundle(root: Path, executable: Path, version: str) -> tuple[Path, Path]:
         plistlib.dump({
             "CFBundleExecutable": BIN,
             "CFBundleDocumentTypes": [{
+                "CFBundleTypeIconFile": "PDFSee.icns",
                 "CFBundleTypeName": "PDF document",
                 "CFBundleTypeRole": "Viewer",
                 "LSHandlerRank": "Alternate",
