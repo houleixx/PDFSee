@@ -295,11 +295,37 @@ fn update_prompt(
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+            let font = ui.style().text_styles[&egui::TextStyle::Body].clone();
             if package.is_some() {
-                ui.hyperlink_to(tr("Release notes", "查看发布说明"), url);
+                let label = tr("Release notes", "查看发布说明");
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(label.to_owned(), font.clone(), palette.label)
+                    .size()
+                    .x
+                    + 4.0;
+                ui.add_sized(
+                    egui::vec2(width, UPDATE_BUTTON_HEIGHT),
+                    egui::Hyperlink::from_label_and_url(label, url),
+                );
             }
-            if !ignored && ui.link(tr("Ignore this version", "忽略此版本")).clicked() {
-                action = UpdateAction::Ignore;
+            if !ignored {
+                let label = tr("Ignore this version", "忽略此版本");
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(label.to_owned(), font, palette.label)
+                    .size()
+                    .x
+                    + 4.0;
+                if ui
+                    .add_sized(
+                        egui::vec2(width, UPDATE_BUTTON_HEIGHT),
+                        egui::Link::new(label),
+                    )
+                    .clicked()
+                {
+                    action = UpdateAction::Ignore;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if package.is_none() {
