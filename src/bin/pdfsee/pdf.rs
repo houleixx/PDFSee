@@ -377,6 +377,17 @@ impl<'engine> Document<'engine> {
         Ok(text)
     }
 
+    pub fn page_has_unicode_map_error(&self, index: u16) -> Result<bool, PdfiumError> {
+        let page = self.0.pages().get(index.into())?;
+        let text = page.text()?;
+        Ok(text.chars().iter().any(|character| {
+            // pdfium-render 0.9.7 reverses the documented meaning of this API's 0/1 result.
+            character
+                .has_unicode_map_error()
+                .is_ok_and(|has_error| !has_error)
+        }))
+    }
+
     pub(super) fn reader_snapshot(&self) -> Result<Vec<u8>, PdfiumError> {
         self.0.save_to_bytes()
     }

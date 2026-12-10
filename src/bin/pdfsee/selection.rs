@@ -76,15 +76,18 @@ impl Selection {
                     match select([anchor, endpoint]) {
                         Ok(Some(selected)) => {
                             self.selected = Some(selected);
+                            changed = true;
                         }
+                        // Keep the last valid text range while the pointer crosses
+                        // whitespace between glyphs or lines.
                         Ok(None) => {}
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.error = Some(error);
+                            changed = true;
+                        }
                     }
                 }
             }
-        }
-        if response.drag_stopped_by(egui::PointerButton::Primary) {
-            changed = true;
         }
         if let Some(selected) = &self.selected {
             if response.has_focus() && ui.input(|input| input.events.contains(&egui::Event::Copy)) {

@@ -132,18 +132,59 @@ pub fn selection_image(
     source: &egui::ColorImage,
     rectangles: &[super::pdf::SearchRect],
 ) -> egui::ColorImage {
-    let mut image = source.clone();
-    let width = image.size[0];
-    let height = image.size[1];
+    selection_patch(source, [0, 0, source.size[0], source.size[1]], rectangles)
+}
+
+pub fn selection_bounds(
+    size: [usize; 2],
+    rectangles: &[super::pdf::SearchRect],
+) -> Option<[usize; 4]> {
+    let [width, height] = size;
+    rectangles
+        .iter()
+        .fold(None, |bounds, &[(x1, y1), (x2, y2)]| {
+            let left = x1.min(x2).clamp(0, width as i32) as usize;
+            let right = x1.max(x2).clamp(0, width as i32) as usize;
+            let top = y1.min(y2).clamp(0, height as i32) as usize;
+            let bottom = y1.max(y2).clamp(0, height as i32) as usize;
+            if left >= right || top >= bottom {
+                return bounds;
+            }
+            Some(
+                bounds.map_or([left, top, right, bottom], |[x0, y0, x1, y1]| {
+                    [x0.min(left), y0.min(top), x1.max(right), y1.max(bottom)]
+                }),
+            )
+        })
+}
+
+pub fn selection_patch(
+    source: &egui::ColorImage,
+    bounds: [usize; 4],
+    rectangles: &[super::pdf::SearchRect],
+) -> egui::ColorImage {
+    let [left, top, right, bottom] = bounds;
+    let width = source.size[0];
+    let patch_width = right.saturating_sub(left);
+    let patch_height = bottom.saturating_sub(top);
+    let mut image = egui::ColorImage {
+        size: [patch_width, patch_height],
+        pixels: Vec::with_capacity(patch_width * patch_height),
+    };
+    for y in top..bottom {
+        image
+            .pixels
+            .extend_from_slice(&source.pixels[y * width + left..y * width + right]);
+    }
     let selection = [178_u16, 215, 255];
     for &[(x1, y1), (x2, y2)] in rectangles {
-        let left = x1.min(x2).clamp(0, width as i32) as usize;
-        let right = x1.max(x2).clamp(0, width as i32) as usize;
-        let top = y1.min(y2).clamp(0, height as i32) as usize;
-        let bottom = y1.max(y2).clamp(0, height as i32) as usize;
-        for y in top..bottom {
-            for x in left..right {
-                let pixel = &mut image.pixels[y * width + x];
+        let rect_left = x1.min(x2).clamp(left as i32, right as i32) as usize;
+        let rect_right = x1.max(x2).clamp(left as i32, right as i32) as usize;
+        let rect_top = y1.min(y2).clamp(top as i32, bottom as i32) as usize;
+        let rect_bottom = y1.max(y2).clamp(top as i32, bottom as i32) as usize;
+        for y in rect_top..rect_bottom {
+            for x in rect_left..rect_right {
+                let pixel = &mut image.pixels[(y - top) * patch_width + (x - left)];
                 let [red, green, blue, alpha] = pixel.to_array();
                 let lightness = red.min(green).min(blue);
                 if lightness <= 220 {

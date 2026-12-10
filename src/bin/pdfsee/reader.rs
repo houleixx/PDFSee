@@ -36,6 +36,7 @@ struct OpenDocument<'engine> {
     page: u16,
     texture: Option<egui::TextureHandle>,
     page_image: Option<egui::ColorImage>,
+    selection_bounds: Option<[usize; 4]>,
     page_sizes: Vec<egui::Vec2>,
     adjacent_pages: HashMap<u16, (RenderSize, Option<egui::TextureHandle>)>,
     nearby_pages: std::ops::Range<usize>,
@@ -115,8 +116,28 @@ impl<'engine> OpenDocument<'engine> {
         let Some(source) = &self.page_image else {
             return;
         };
-        let image = reader_render::selection_image(source, self.selection.rectangles());
-        self.texture = Some(texture_from_image(context, image));
+        let rectangles = self.selection.rectangles();
+        let next = reader_render::selection_bounds(source.size, rectangles);
+        let dirty = match (self.selection_bounds, next) {
+            (Some([x0, y0, x1, y1]), Some([a0, b0, a1, b1])) => {
+                Some([x0.min(a0), y0.min(b0), x1.max(a1), y1.max(b1)])
+            }
+            (Some(bounds), None) | (None, Some(bounds)) => Some(bounds),
+            (None, None) => None,
+        };
+        if let Some([left, top, right, bottom]) = dirty {
+            let patch =
+                reader_render::selection_patch(source, [left, top, right, bottom], rectangles);
+            if let Some(texture) = &mut self.texture {
+                texture.set_partial([left, top], patch, egui::TextureOptions::LINEAR);
+            } else {
+                self.texture = Some(texture_from_image(
+                    context,
+                    reader_render::selection_image(source, rectangles),
+                ));
+            }
+        }
+        self.selection_bounds = next;
     }
 
     fn clear_page_caches(&mut self, pages_changed: bool) {
@@ -133,6 +154,7 @@ impl<'engine> OpenDocument<'engine> {
         self.renderer = None;
         self.full_render_failed = false;
         self.page_image = None;
+        self.selection_bounds = None;
         self.selection.clear();
         self.ocr = ocr::Cache::default();
         self.search = Search::default();
@@ -164,6 +186,7 @@ impl<'engine> OpenDocument<'engine> {
         self.page = page;
         self.texture = Some(texture);
         self.page_image = None;
+        self.selection_bounds = None;
         self.clear_page_caches(pages_changed);
     }
 
@@ -190,6 +213,7 @@ impl<'engine> OpenDocument<'engine> {
         self.full_render_failed = false;
         self.page = index;
         self.page_image = None;
+        self.selection_bounds = None;
         self.selection.clear();
         let page_tool = match self.page_tool {
             Some(editing::PageTool::HighlightText { color, .. }) => {
@@ -254,6 +278,7 @@ impl<'engine> OpenDocument<'engine> {
             RenderSize::Full if request.page == self.page => match result {
                 Ok(image) => {
                     self.page_image = Some(image.clone());
+                    self.selection_bounds = None;
                     self.texture = Some(texture(image));
                 }
                 Err(error) => {
@@ -618,6 +643,7 @@ impl<'engine> Reader<'engine> {
                     page: 0,
                     texture: Some(texture),
                     page_image: Some(page_image),
+                    selection_bounds: None,
                     page_sizes,
                     adjacent_pages: HashMap::new(),
                     nearby_pages: 0..0,
@@ -824,6 +850,7 @@ impl<'engine> Reader<'engine> {
                 }
                 open.document = document;
                 open.page_image = None;
+                open.selection_bounds = None;
                 open.scroll_to_page |= open.page != entry.page;
                 open.page = entry.page;
                 open.revision = entry.revision;
@@ -2477,8 +2504,18 @@ impl<'engine> Reader<'engine> {
         }
         match open.document.page_text(open.page) {
             Ok(text) if !text.trim().is_empty() => {
-                open.ocr.insert(open.page, ocr::Page::Native);
-                return;
+                match open.document.page_has_unicode_map_error(open.page) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        open.ocr.insert(open.page, ocr::Page::Native);
+                        return;
+                    }
+                    Err(error) => {
+                        open.ocr
+                            .insert(open.page, ocr::Page::Error(error.to_string()));
+                        return;
+                    }
+                }
             }
             Err(error) => {
                 open.ocr
@@ -2501,6 +2538,7 @@ impl<'engine> Reader<'engine> {
             );
             return;
         };
+        open.ocr.insert(open.page, ocr::Page::Recognizing);
         let result = open
             .document
             .render_image(open.page)
@@ -4999,10 +5037,14 @@ impl eframe::App for Reader<'_> {
                                     page_gesture = clicked_highlight;
                                 } else if let Some(tool) = page_tool {
                                     page_gesture = tool.gesture(ui, response, view, |rect| {
-                                        if let Some(text) = open.ocr.text(open.page) {
-                                            Ok(text.select(rect))
-                                        } else {
-                                            open.document.select_text(open.page, rect)
+                                        match open.ocr.get(open.page) {
+                                            Some(ocr::Page::Text(text)) => Ok(text.select(rect)),
+                                            Some(ocr::Page::Native) | None => {
+                                                open.document.select_text(open.page, rect)
+                                            }
+                                            Some(ocr::Page::Recognizing | ocr::Page::Error(_)) => {
+                                                Ok(None)
+                                            }
                                         }
                                     });
                                     if page_gesture.is_some()
@@ -5015,10 +5057,16 @@ impl eframe::App for Reader<'_> {
                                     page_gesture = open.note_drag.interact(ui, view, notes);
                                     let selection_changed =
                                         open.selection.interact(ui, &response, view, |rect| {
-                                            if let Some(text) = open.ocr.text(open.page) {
-                                                Ok(text.select(rect))
-                                            } else {
-                                                open.document.select_text(open.page, rect)
+                                            match open.ocr.get(open.page) {
+                                                Some(ocr::Page::Text(text)) => {
+                                                    Ok(text.select(rect))
+                                                }
+                                                Some(ocr::Page::Native) | None => {
+                                                    open.document.select_text(open.page, rect)
+                                                }
+                                                Some(
+                                                    ocr::Page::Recognizing | ocr::Page::Error(_),
+                                                ) => Ok(None),
                                             }
                                         });
                                     if selection_changed {

@@ -31,6 +31,8 @@ enum Backend {
     Tesseract(Tesseract),
     #[cfg(target_os = "macos")]
     Vision,
+    #[cfg(target_os = "macos")]
+    VisionWithTesseractFallback(Tesseract),
 }
 
 impl Engine {
@@ -40,7 +42,10 @@ impl Engine {
             && std::env::var_os("PDFSEE_OCR_LANGS").is_none()
             && vision::available()
         {
-            return Some(Arc::new(Self(Backend::Vision)));
+            let backend = Tesseract::find()
+                .map(Backend::VisionWithTesseractFallback)
+                .unwrap_or(Backend::Vision);
+            return Some(Arc::new(Self(backend)));
         }
 
         Tesseract::find().map(|engine| Arc::new(Self(Backend::Tesseract(engine))))
@@ -51,6 +56,11 @@ impl Engine {
             Backend::Tesseract(engine) => engine.recognize(image, canceled),
             #[cfg(target_os = "macos")]
             Backend::Vision => vision::recognize(image, canceled),
+            #[cfg(target_os = "macos")]
+            Backend::VisionWithTesseractFallback(engine) => {
+                vision::recognize(image.clone(), canceled)
+                    .or_else(|_| engine.recognize(image, canceled))
+            }
         }
     }
 }
@@ -158,6 +168,8 @@ impl Tesseract {
             .arg(&output)
             .arg("-l")
             .arg(languages)
+            .arg("--psm")
+            .arg("6")
             .arg("tsv")
             .stdout(Stdio::null());
         run(&mut command, canceled)?;
@@ -277,6 +289,7 @@ impl Drop for Worker {
 
 pub enum Page {
     Native,
+    Recognizing,
     Text(TextPage),
     Error(String),
 }
@@ -527,7 +540,10 @@ pub fn verify_scan(engine: &pdfium_render::prelude::Pdfium, directory: &Path) {
     if std::env::var_os("PDFSEE_TESSERACT").is_none()
         && std::env::var_os("PDFSEE_OCR_LANGS").is_none()
     {
-        assert!(matches!(&ocr.0, Backend::Vision));
+        assert!(matches!(
+            &ocr.0,
+            Backend::Vision | Backend::VisionWithTesseractFallback(_)
+        ));
     }
 
     let mut worker = Worker::start(
@@ -571,7 +587,7 @@ pub fn verify_scan(engine: &pdfium_render::prelude::Pdfium, directory: &Path) {
         match &ocr.0 {
             Backend::Tesseract(engine) => engine.languages.set("chi_sim+eng".into()).unwrap(),
             #[cfg(target_os = "macos")]
-            Backend::Vision => {}
+            Backend::Vision | Backend::VisionWithTesseractFallback(_) => {}
         }
         let chinese = ocr
             .recognize(toc.render_image(0).unwrap(), &AtomicBool::new(false))
