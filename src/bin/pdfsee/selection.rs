@@ -1,9 +1,7 @@
-use super::localization::tr;
 use super::page_view::PageView;
 use super::pdf::{SearchRect, TextSelection};
 use eframe::egui;
 
-#[derive(Default)]
 pub struct Selection {
     pub enabled: bool,
     anchor: Option<(i32, i32)>,
@@ -12,11 +10,29 @@ pub struct Selection {
     error: Option<String>,
 }
 
+impl Default for Selection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            anchor: None,
+            endpoint: None,
+            selected: None,
+            error: None,
+        }
+    }
+}
+
 impl Selection {
     pub fn rectangles(&self) -> &[SearchRect] {
         self.selected
             .as_ref()
             .map_or(&[], |selection| &selection.rectangles)
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        self.selected
+            .as_ref()
+            .map(|selection| selection.text.as_str())
     }
 
     pub fn clear(&mut self) {
@@ -32,17 +48,20 @@ impl Selection {
         response: &egui::Response,
         view: PageView,
         select: impl FnOnce(SearchRect) -> Result<Option<TextSelection>, String>,
-    ) {
+    ) -> bool {
         if !self.enabled {
-            return;
+            return false;
         }
+        let mut changed = false;
         if response.clicked() {
             response.request_focus();
             self.clear();
+            changed = true;
         }
         if response.drag_started_by(egui::PointerButton::Primary) {
             response.request_focus();
             self.clear();
+            changed = true;
             self.anchor = ui
                 .input(|input| input.pointer.press_origin())
                 .map(|point| view.pixel_at(point));
@@ -55,40 +74,24 @@ impl Selection {
                 if self.endpoint != Some(endpoint) {
                     self.endpoint = Some(endpoint);
                     match select([anchor, endpoint]) {
-                        Ok(Some(selected)) => self.selected = Some(selected),
+                        Ok(Some(selected)) => {
+                            self.selected = Some(selected);
+                        }
                         Ok(None) => {}
                         Err(error) => self.error = Some(error),
                     }
                 }
             }
         }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            changed = true;
+        }
         if let Some(selected) = &self.selected {
-            paint_rectangles(
-                ui,
-                view,
-                &selected.rectangles,
-                egui::Color32::from_rgba_unmultiplied(38, 132, 255, 102),
-            );
             if response.has_focus() && ui.input(|input| input.events.contains(&egui::Event::Copy)) {
                 ui.ctx().copy_text(selected.text.clone());
             }
         }
-    }
-
-    pub fn show_status(&self, ui: &mut egui::Ui) {
-        if !self.enabled {
-            return;
-        }
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        } else if let Some(selected) = &self.selected {
-            if ui
-                .button(tr("Copy selected text", "复制所选文字"))
-                .clicked()
-            {
-                ui.ctx().copy_text(selected.text.clone());
-            }
-        }
+        changed
     }
 }
 

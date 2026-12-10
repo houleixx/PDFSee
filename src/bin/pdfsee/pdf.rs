@@ -481,6 +481,23 @@ impl<'engine> Document<'engine> {
         }))
     }
 
+    pub fn has_text_at(&self, index: u16, point: (i32, i32)) -> Result<bool, String> {
+        self.check_extraction()?;
+        let page = self
+            .0
+            .pages()
+            .get(index.into())
+            .map_err(|error| error.to_string())?;
+        let (x, y) = page
+            .pixels_to_points(point.0, point.1, &reader_render_config())
+            .map_err(|error| error.to_string())?;
+        let text = page.text().map_err(|error| error.to_string())?;
+        Ok(text
+            .chars()
+            .get_char_near_point(x, PdfPoints::new(4.0), y, PdfPoints::new(4.0))
+            .is_some())
+    }
+
     pub fn export_png(&self, index: u16, path: &Path) -> Result<(), String> {
         self.check_extraction()?;
         let image = self

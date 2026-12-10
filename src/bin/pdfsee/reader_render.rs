@@ -127,3 +127,62 @@ pub fn texture_image(page: RenderedPage) -> egui::ColorImage {
         Err((_, bytes)) => egui::ColorImage::from_rgba_premultiplied(page.size, &bytes),
     }
 }
+
+pub fn selection_image(
+    source: &egui::ColorImage,
+    rectangles: &[super::pdf::SearchRect],
+) -> egui::ColorImage {
+    let mut image = source.clone();
+    let width = image.size[0];
+    let height = image.size[1];
+    let selection = [178_u16, 215, 255];
+    for &[(x1, y1), (x2, y2)] in rectangles {
+        let left = x1.min(x2).clamp(0, width as i32) as usize;
+        let right = x1.max(x2).clamp(0, width as i32) as usize;
+        let top = y1.min(y2).clamp(0, height as i32) as usize;
+        let bottom = y1.max(y2).clamp(0, height as i32) as usize;
+        for y in top..bottom {
+            for x in left..right {
+                let pixel = &mut image.pixels[y * width + x];
+                let [red, green, blue, alpha] = pixel.to_array();
+                let lightness = red.min(green).min(blue);
+                if lightness <= 220 {
+                    continue;
+                }
+                let coverage = u16::from(lightness.saturating_sub(220)) * 255 / 35;
+                let channel = |original: u8, target: u16| {
+                    ((u16::from(original) * (255 - coverage) + target * coverage) / 255) as u8
+                };
+                *pixel = egui::Color32::from_rgba_unmultiplied(
+                    channel(red, selection[0]),
+                    channel(green, selection[1]),
+                    channel(blue, selection[2]),
+                    alpha,
+                );
+            }
+        }
+    }
+    image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_tints_page_background_without_recoloring_dark_text() {
+        let source = egui::ColorImage {
+            size: [3, 1],
+            pixels: vec![
+                egui::Color32::WHITE,
+                egui::Color32::BLACK,
+                egui::Color32::from_rgb(230, 230, 230),
+            ],
+        };
+        let selected = selection_image(&source, &[[(0, 0), (3, 1)]]);
+
+        assert_eq!(selected.pixels[0], egui::Color32::from_rgb(178, 215, 255));
+        assert_eq!(selected.pixels[1], egui::Color32::BLACK);
+        assert_ne!(selected.pixels[2], source.pixels[2]);
+    }
+}

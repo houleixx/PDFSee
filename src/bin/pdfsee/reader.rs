@@ -35,6 +35,7 @@ struct OpenDocument<'engine> {
     path: PathBuf,
     page: u16,
     texture: Option<egui::TextureHandle>,
+    page_image: Option<egui::ColorImage>,
     page_sizes: Vec<egui::Vec2>,
     adjacent_pages: HashMap<u16, (RenderSize, Option<egui::TextureHandle>)>,
     nearby_pages: std::ops::Range<usize>,
@@ -110,6 +111,14 @@ impl<'engine> OpenDocument<'engine> {
         self.revision != self.saved_revision
     }
 
+    fn update_selection_texture(&mut self, context: &egui::Context) {
+        let Some(source) = &self.page_image else {
+            return;
+        };
+        let image = reader_render::selection_image(source, self.selection.rectangles());
+        self.texture = Some(texture_from_image(context, image));
+    }
+
     fn clear_page_caches(&mut self, pages_changed: bool) {
         if pages_changed {
             self.page_sizes = self.document.reader_page_sizes();
@@ -123,6 +132,7 @@ impl<'engine> OpenDocument<'engine> {
         }
         self.renderer = None;
         self.full_render_failed = false;
+        self.page_image = None;
         self.selection.clear();
         self.ocr = ocr::Cache::default();
         self.search = Search::default();
@@ -153,6 +163,7 @@ impl<'engine> OpenDocument<'engine> {
         self.scroll_to_page |= self.page != page;
         self.page = page;
         self.texture = Some(texture);
+        self.page_image = None;
         self.clear_page_caches(pages_changed);
     }
 
@@ -160,6 +171,11 @@ impl<'engine> OpenDocument<'engine> {
         if index == self.page {
             return;
         }
+        self.texture = self
+            .page_image
+            .as_ref()
+            .cloned()
+            .map(|image| texture_from_image(context, image));
         if let Some(previous) = self.texture.take() {
             self.adjacent_pages
                 .insert(self.page, (RenderSize::Full, Some(previous)));
@@ -173,6 +189,7 @@ impl<'engine> OpenDocument<'engine> {
         };
         self.full_render_failed = false;
         self.page = index;
+        self.page_image = None;
         self.selection.clear();
         let page_tool = match self.page_tool {
             Some(editing::PageTool::HighlightText { color, .. }) => {
@@ -235,7 +252,10 @@ impl<'engine> OpenDocument<'engine> {
                 .navigation
                 .store_thumbnail(request.page, result.ok().map(texture)),
             RenderSize::Full if request.page == self.page => match result {
-                Ok(image) => self.texture = Some(texture(image)),
+                Ok(image) => {
+                    self.page_image = Some(image.clone());
+                    self.texture = Some(texture(image));
+                }
                 Err(error) => {
                     self.full_render_failed = true;
                     return Some(error);
@@ -589,14 +609,15 @@ impl<'engine> Reader<'engine> {
             }
         };
 
-        match load_texture(context, &document, 0) {
-            Ok(texture) => {
+        match load_texture_and_image(context, &document, 0) {
+            Ok((texture, page_image)) => {
                 let page_sizes = document.reader_page_sizes();
                 self.documents.push(OpenDocument {
                     document,
                     path,
                     page: 0,
                     texture: Some(texture),
+                    page_image: Some(page_image),
                     page_sizes,
                     adjacent_pages: HashMap::new(),
                     nearby_pages: 0..0,
@@ -802,6 +823,7 @@ impl<'engine> Reader<'engine> {
                     }
                 }
                 open.document = document;
+                open.page_image = None;
                 open.scroll_to_page |= open.page != entry.page;
                 open.page = entry.page;
                 open.revision = entry.revision;
@@ -1330,6 +1352,23 @@ impl<'engine> Reader<'engine> {
     fn edit_menu(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
         menu_style::rows(ui);
         let Some(index) = self.active else { return };
+        let selected_text = self.documents[index]
+            .selection
+            .selected_text()
+            .map(str::to_owned);
+        if ui
+            .add_enabled(
+                selected_text.is_some(),
+                menu_style::button(ui, tr("Copy", "复制"), toolbar_icon!("copy")),
+            )
+            .clicked()
+        {
+            if let Some(text) = selected_text {
+                context.copy_text(text);
+            }
+            ui.close_menu();
+            return;
+        }
         if ui
             .add(menu_style::button(
                 ui,
@@ -1342,16 +1381,6 @@ impl<'engine> Reader<'engine> {
             self.choose_workspace(Tool::Watermark);
             ui.close_menu();
             return;
-        }
-        if menu_style::choice(
-            ui,
-            tr("Select text", "选择文字"),
-            Some(Tool::Reader.icon()),
-            self.documents[index].selection.enabled,
-        )
-        .clicked()
-        {
-            self.documents[index].selection.enabled = !self.documents[index].selection.enabled;
         }
         if ui
             .add(menu_style::button(
@@ -4441,6 +4470,7 @@ impl eframe::App for Reader<'_> {
                                 {
                                     let open = &mut self.documents[index];
                                     open.selection.clear();
+                                    open.update_selection_texture(context);
                                     open.page_tool = match open.page_tool {
                                         Some(editing::PageTool::HighlightText { .. }) => None,
                                         _ => Some(editing::PageTool::HighlightText {
@@ -4726,7 +4756,6 @@ impl eframe::App for Reader<'_> {
                     let enabled = self.editing_allowed();
                     let can_interact = enabled && self.edit_dialog.is_none();
                     let open = &mut self.documents[index];
-                    ui.add_enabled_ui(enabled, |ui| open.selection.show_status(ui));
                     if open.selection.enabled || open.search.visible {
                         if let Some(ocr::Page::Error(error)) = open.ocr.get(open.page) {
                             let retry = ui
@@ -4925,6 +4954,20 @@ impl eframe::App for Reader<'_> {
                                 let Some(texture) = &open.texture else { return };
                                 let view =
                                     PageView::new(rect, texture.size_vec2(), open.orientation);
+                                if let Some(position) = response
+                                    .hover_pos()
+                                    .filter(|position| view.rect.contains(*position))
+                                {
+                                    let pixel = view.pixel_at(position);
+                                    let has_text = if let Some(text) = open.ocr.text(open.page) {
+                                        text.select([pixel, pixel]).is_some()
+                                    } else {
+                                        open.document.has_text_at(open.page, pixel).unwrap_or(false)
+                                    };
+                                    if has_text {
+                                        response.clone().on_hover_cursor(egui::CursorIcon::Text);
+                                    }
+                                }
                                 open.orientation.paint(ui.painter(), rect, texture.id());
                                 open.paint_notes(ui, view, open.page, false);
                                 let page_tool = open.page_tool.as_mut().filter(|_| can_interact);
@@ -4970,13 +5013,24 @@ impl eframe::App for Reader<'_> {
                                 } else if can_interact {
                                     let notes = &open.note_hits[&(open.page, false)];
                                     page_gesture = open.note_drag.interact(ui, view, notes);
-                                    open.selection.interact(ui, &response, view, |rect| {
-                                        if let Some(text) = open.ocr.text(open.page) {
-                                            Ok(text.select(rect))
-                                        } else {
-                                            open.document.select_text(open.page, rect)
+                                    let selection_changed =
+                                        open.selection.interact(ui, &response, view, |rect| {
+                                            if let Some(text) = open.ocr.text(open.page) {
+                                                Ok(text.select(rect))
+                                            } else {
+                                                open.document.select_text(open.page, rect)
+                                            }
+                                        });
+                                    if selection_changed {
+                                        if open.page_image.is_none() {
+                                            open.page_image = open
+                                                .document
+                                                .render_reader(open.page)
+                                                .ok()
+                                                .map(reader_render::texture_image);
                                         }
-                                    });
+                                        open.update_selection_texture(context);
+                                    }
                                     if !open.selection.enabled {
                                         let clicked =
                                             response.clicked_by(egui::PointerButton::Primary);
@@ -5225,6 +5279,20 @@ fn load_texture(
     index: u16,
 ) -> Result<egui::TextureHandle, PdfiumError> {
     Ok(page_texture(context, document.render_reader(index)?))
+}
+
+fn load_texture_and_image(
+    context: &egui::Context,
+    document: &pdf::Document<'_>,
+    index: u16,
+) -> Result<(egui::TextureHandle, egui::ColorImage), PdfiumError> {
+    let image = reader_render::texture_image(document.render_reader(index)?);
+    let texture = texture_from_image(context, image.clone());
+    Ok((texture, image))
+}
+
+fn texture_from_image(context: &egui::Context, image: egui::ColorImage) -> egui::TextureHandle {
+    context.load_texture("pdf-page", image, egui::TextureOptions::LINEAR)
 }
 
 fn page_texture(context: &egui::Context, page: pdf::RenderedPage) -> egui::TextureHandle {
