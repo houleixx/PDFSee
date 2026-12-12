@@ -463,7 +463,7 @@ fn shade_button(fill: Color32, strength: f32) -> Color32 {
     Color32::from_rgb(shade(fill.r()), shade(fill.g()), shade(fill.b()))
 }
 
-fn button_feedback(fill: Color32, hover: Color32, primary: bool) -> (Color32, Color32) {
+pub(super) fn button_feedback(fill: Color32, hover: Color32, primary: bool) -> (Color32, Color32) {
     if fill == Color32::TRANSPARENT {
         (hover, shade_button(hover, 0.9))
     } else if primary {
@@ -479,7 +479,7 @@ pub fn button_surface(
     border: Stroke,
 ) -> impl egui::Widget + '_ {
     move |ui: &mut Ui| {
-        let palette = Palette::new(ui.ctx());
+        let palette = Palette::for_dark_mode(ui.visuals().dark_mode);
         let (hover, press) = button_feedback(fill, palette.rail_hover, fill == palette.primary);
         ui.scope(|ui| {
             let widgets = &mut ui.visuals_mut().widgets;

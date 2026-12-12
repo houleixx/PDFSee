@@ -223,6 +223,13 @@ fn show_check_status(ui: &mut egui::Ui, check: &Check) {
     });
 }
 
+pub(super) fn website_download_link(ui: &mut egui::Ui) {
+    ui.hyperlink_to(
+        tr("Download from website", "官网下载"),
+        "https://pdfsee.pages.dev/#downloads",
+    );
+}
+
 enum UpdateAction {
     None,
     Dismiss,
@@ -289,6 +296,7 @@ fn update_prompt(
         if let Some(error) = error {
             ui.add_space(6.0);
             ui.colored_label(ui.visuals().error_fg_color, error);
+            website_download_link(ui);
         }
         ui.add_space(12.0);
         ui.separator();
@@ -480,6 +488,68 @@ fn parse_release(repository: &str, response: &[u8], current: &Version) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_update_offers_website_without_starting_a_retry() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        let frame = |error, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(680., 470.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let action = update_prompt(
+                        ctx,
+                        &Version::new(2, 0, 0),
+                        "https://github.com/houleixx/PDFSee/releases",
+                        None,
+                        false,
+                        error,
+                    );
+                    assert!(matches!(action, UpdateAction::None));
+                },
+            )
+        };
+        let link = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.text() == tr("Download from website", "官网下载") =>
+                {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+        };
+        frame(None, vec![]);
+        assert!(link(&frame(None, vec![])).is_none());
+        let error = Some("Update download failed");
+        frame(error, vec![]);
+        let pos = link(&frame(error, vec![])).unwrap();
+        let click = |pressed| {
+            frame(
+                error,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        };
+        click(true);
+        let output = click(false);
+        assert!(output.platform_output.commands.iter().any(|command|
+            matches!(command,egui::OutputCommand::OpenUrl(target) if target.url=="https://pdfsee.pages.dev/#downloads")));
+    }
 
     #[test]
     fn update_status_keeps_the_about_dialog_height_stable() {

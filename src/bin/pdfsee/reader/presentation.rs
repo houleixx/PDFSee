@@ -1,6 +1,8 @@
+mod transition;
 use super::{egui, tr, workspace, OpenDocument, Reader, RenderRequest, RenderSize, Tool};
 use egui::{vec2, Color32, Key};
 use std::time::Duration;
+use transition::{Direction, Slides};
 
 const INTERVAL: &str = "pdfsee.presentation.seconds";
 const LOOP: &str = "pdfsee.presentation.loop";
@@ -41,7 +43,7 @@ struct Session {
     deadline: Option<f64>,
     hide_at: f64,
     settings: bool,
-    displayed: Option<egui::TextureHandle>,
+    slides: Slides,
 }
 
 impl Session {
@@ -54,12 +56,20 @@ impl Session {
             deadline: None,
             hide_at: now + 3.0,
             settings: false,
-            displayed: None,
+            slides: Slides::default(),
         }
     }
 
-    fn go(&mut self, page: u16, looping: bool) {
-        self.page = page.min(self.last);
+    fn turn(&mut self, direction: Direction, looping: bool) {
+        let page = match direction {
+            Direction::Forward => self.next(looping),
+            Direction::Backward => self.page.saturating_sub(1),
+        };
+        if page == self.page {
+            return;
+        }
+        self.slides.turn(direction);
+        self.page = page;
         self.deadline = None;
         if self.page == self.last && !looping {
             self.playing = false;
@@ -76,17 +86,15 @@ impl Session {
 
     // Start the countdown only once the full page is on screen.
     fn tick(&mut self, now: f64, seconds: u32, looping: bool) {
-        if self.playing && self.deadline.is_some_and(|end| now >= end) {
-            self.go(self.next(looping), looping);
-            return;
-        }
-        if self.playing && !looping && self.page == self.last {
+        if !looping && self.page == self.last {
             self.playing = false;
         }
-        if self.playing {
-            self.deadline.get_or_insert(now + f64::from(seconds));
-        } else {
+        if !self.playing {
             self.deadline = None;
+        } else if self.deadline.is_some_and(|end| now >= end) {
+            self.turn(Direction::Forward, looping);
+        } else {
+            self.deadline.get_or_insert(now + f64::from(seconds));
         }
     }
 
@@ -144,7 +152,7 @@ impl Session {
                             bar_divider(ui, &palette);
                             if control(ui, &palette, Icon::Previous, self.page > 0, false).clicked()
                             {
-                                self.go(self.page.saturating_sub(1), *looping);
+                                self.turn(Direction::Backward, *looping);
                             }
                             let icon = if self.playing {
                                 Icon::Pause
@@ -154,7 +162,7 @@ impl Session {
                             if control(ui, &palette, icon, self.last > 0, false).clicked() {
                                 self.playing = !self.playing;
                                 if self.playing && self.page == self.last && !*looping {
-                                    self.go(0, false);
+                                    self.turn(Direction::Forward, true);
                                 }
                                 self.deadline = None;
                                 self.settings = false;
@@ -168,22 +176,22 @@ impl Session {
                             )
                             .clicked()
                             {
-                                self.go(self.next(*looping), *looping);
+                                self.turn(Direction::Forward, *looping);
                             }
                             bar_divider(ui, &palette);
                             let interval = format!("{seconds} {}    ", tr("s", "秒"));
                             let button = egui::Button::new(
                                 egui::RichText::new(interval).size(14.).color(palette.label),
                             )
-                            .min_size(vec2(68., 36.))
-                            .corner_radius(12)
-                            .fill(if self.settings {
+                            .min_size(vec2(68., workspace::READER_CONTROL_WIDTH));
+                            let fill = if self.settings {
                                 palette.selected
                             } else {
                                 Color32::TRANSPARENT
-                            })
-                            .stroke(egui::Stroke::NONE);
-                            let response = ui.add(button).on_hover_text(tr("Interval", "播放间隔"));
+                            };
+                            let response = ui
+                                .add(workspace::button_surface(button, fill, egui::Stroke::NONE))
+                                .on_hover_text(tr("Interval", "播放间隔"));
                             interval_center = response.rect.center().x;
                             workspace::paint_combo_arrow(
                                 ui,
@@ -282,6 +290,21 @@ impl Session {
                 .corner_radius(8)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 0.;
+                    // DragValue uses a button until editing starts. Keep all three
+                    // segments inside the single outline drawn by the frame.
+                    let (hover, press) =
+                        workspace::button_feedback(Color32::TRANSPARENT, palette.rail_hover, false);
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    for (state, fill) in [
+                        (&mut widgets.inactive, Color32::TRANSPARENT),
+                        (&mut widgets.hovered, hover),
+                        (&mut widgets.active, press),
+                    ] {
+                        state.weak_bg_fill = fill;
+                        state.bg_stroke = egui::Stroke::NONE;
+                        state.expansion = 0.;
+                        state.corner_radius = workspace::BUTTON_CORNER_RADIUS.into();
+                    }
                     let step = |ui: &mut egui::Ui, plus: bool, enabled: bool| {
                         let (symbol, label) = if plus {
                             ("+", tr("Add one second", "增加一秒"))
@@ -291,8 +314,7 @@ impl Session {
                         ui.add_enabled(
                             enabled,
                             egui::Button::new(egui::RichText::new(symbol).size(17.))
-                                .min_size(vec2(32., 30.))
-                                .frame(false),
+                                .min_size(vec2(32., 30.)),
                         )
                         .on_hover_text(label)
                         .clicked()
@@ -303,8 +325,6 @@ impl Session {
                     ui.scope(|ui| {
                         ui.spacing_mut().interact_size = vec2(76., 30.);
                         ui.spacing_mut().button_padding = vec2(0., 0.);
-                        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::WHITE;
-                        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
                         ui.visuals_mut().selection.bg_fill = palette.selected;
                         ui.visuals_mut().selection.stroke.color = palette.accent;
                         let input = ui.add(
@@ -393,17 +413,21 @@ fn control(
     } else {
         Color32::TRANSPARENT
     };
-    painter.circle_filled(c, 18., fill);
-    if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
-        painter.circle_filled(
-            c,
-            18.,
-            Color32::from_black_alpha(if response.is_pointer_button_down_on() {
-                44
-            } else {
-                20
-            }),
-        );
+    let (hover, press) = workspace::button_feedback(fill, palette.rail_hover, primary);
+    let background = if response.is_pointer_button_down_on() {
+        press
+    } else if response.hovered() || response.has_focus() {
+        hover
+    } else {
+        fill
+    };
+    if primary {
+        painter.circle_filled(c, 18., background);
+    } else {
+        // Match the reader controls without shrinking the 36-point click target.
+        let rect =
+            egui::Rect::from_center_size(c, egui::Vec2::splat(workspace::READER_CONTROL_WIDTH));
+        painter.rect_filled(rect, workspace::BUTTON_CORNER_RADIUS, background);
     }
     let ink = if primary {
         Color32::WHITE
@@ -552,29 +576,27 @@ impl Reader<'_> {
                         )
                     });
                     if back {
-                        show.go(show.page.saturating_sub(1), *looping);
+                        show.turn(Direction::Backward, *looping);
                     } else if click || forward {
-                        show.go(show.next(*looping), *looping);
+                        show.turn(Direction::Forward, *looping);
                     }
                 }
                 let page = show.page;
                 // Only prefetch pages inside the contiguous reader cache.
                 let next = show.next(false);
                 let engine = self.engine.map_err(str::to_owned)?;
-                if let Some(texture) = open.slide_texture(ctx, engine, page, next)? {
-                    show.displayed = Some(texture);
+                let texture = open.slide_texture(ctx, engine, page, next)?;
+                let ready = texture.is_some();
+                if let Some(texture) = texture {
+                    show.slides.display(page, texture, now);
+                }
+                if show.slides.paint(ui, bounds, open.orientation, now) && ready {
                     show.tick(now, *seconds, *looping);
                     if show.page != page {
                         ctx.request_repaint();
                     } else if let Some(end) = show.deadline {
                         ctx.request_repaint_after(Duration::from_secs_f64(end - now));
                     }
-                }
-                if let Some(texture) = &show.displayed {
-                    let size = open.orientation.displayed_size(texture.size_vec2());
-                    let scale = (bounds.width() / size.x).min(bounds.height() / size.y);
-                    let rect = egui::Rect::from_center_size(bounds.center(), size * scale);
-                    open.orientation.paint(ui.painter(), rect, texture.id());
                 }
                 Ok::<_, String>(())
             })
@@ -690,11 +712,22 @@ mod tests {
         assert_eq!(show.deadline, None);
         show.playing = true;
         show.tick(11.0, 5, false);
-        show.go(1, false);
+        show.turn(Direction::Forward, false);
         show.tick(14.0, 5, false);
         show.tick(16.0, 5, false);
         assert_eq!(show.page, 1);
         show.tick(19.0, 5, false);
+        assert_eq!(show.page, 2);
+        assert!(!show.playing);
+        assert_eq!(show.deadline, None);
+    }
+
+    #[test]
+    fn disabling_loop_at_the_deadline_stops_on_the_last_page() {
+        let mut show = Session::new(2, 2, false, 0.);
+        show.playing = true;
+        show.tick(0., 5, true);
+        show.tick(5.1, 5, false);
         assert_eq!(show.page, 2);
         assert!(!show.playing);
         assert_eq!(show.deadline, None);
@@ -782,9 +815,7 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    egui::Shape::Circle(circle) if circle.fill == palette.primary => {
-                        Some(circle.center)
-                    }
+                    egui::Shape::Circle(circle) if circle.radius == 18. => Some(circle.center),
                     _ => None,
                 })
                 .unwrap();
@@ -822,8 +853,61 @@ mod tests {
     }
 
     #[test]
+    fn interval_and_navigation_hover_match_reader_tools() {
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::Theme::Dark);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut show = Session::new(1, 2, false, 0.);
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(960., 540.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    show.controls(ctx, 0., &mut 7, &mut false);
+                },
+            )
+        };
+        frame(vec![]);
+        let output = frame(vec![]);
+        let seconds = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("7 ") => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let play = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.radius == 18. => Some(c.center),
+                _ => None,
+            })
+            .unwrap();
+        for pos in [seconds, play + vec2(40., 0.)] {
+            let hover = frame(vec![egui::Event::PointerMoved(pos)]);
+            assert!(hover.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.rect.contains(pos)
+                    && r.fill==workspace::Palette::for_dark_mode(false).rail_hover
+                    && r.rect.height()==workspace::READER_CONTROL_WIDTH
+                    && r.corner_radius==egui::CornerRadius::same(workspace::BUTTON_CORNER_RADIUS)
+                    && r.stroke==egui::Stroke::NONE)));
+        }
+    }
+
+    #[test]
     fn interval_buttons_and_text_entry_reset_the_timer() {
         let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
         let mut show = Session::new(1, 2, false, 0.);
         show.settings = true;
         show.playing = true;
@@ -858,6 +942,16 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
+            let hover = frame(show, seconds, vec![egui::Event::PointerMoved(pos)]);
+            let palette = workspace::Palette::for_dark_mode(false);
+            assert!(
+                hover.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(r) if r.rect.contains(pos)
+                    && r.rect.height() == 30. && r.fill == palette.rail_hover
+                    && r.stroke == egui::Stroke::NONE)
+                }),
+                "Unexpected hover style for {label}"
+            );
             for pressed in [true, false] {
                 frame(
                     show,

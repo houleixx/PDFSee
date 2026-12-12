@@ -2851,7 +2851,8 @@ impl<'engine> Reader<'engine> {
     }
 
     fn show_update_status(&mut self, ui: &mut egui::Ui, palette: &Palette) -> bool {
-        if let Some(download) = &self.update_download {
+        if let Some(download) = &mut self.update_download {
+            let slow = download.is_slow();
             let job = &download.job;
             let total = job.total.unwrap_or(1);
             let received = job.completed().min(total);
@@ -2880,6 +2881,9 @@ impl<'engine> Reader<'engine> {
                     download.version,
                     received as u64 * 100 / total as u64
                 ));
+                if slow && received < total && job.can_cancel() {
+                    super::updates::website_download_link(ui);
+                }
             });
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
