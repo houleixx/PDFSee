@@ -223,11 +223,14 @@ fn show_check_status(ui: &mut egui::Ui, check: &Check) {
     });
 }
 
-pub(super) fn website_download_link(ui: &mut egui::Ui) {
-    ui.hyperlink_to(
-        tr("Download from website", "官网下载"),
-        "https://pdfsee.pages.dev/#downloads",
-    );
+pub(super) fn website_download_link(ui: &mut egui::Ui, palette: &workspace::Palette) {
+    ui.scope(|ui| {
+        ui.visuals_mut().hyperlink_color = palette.accent;
+        ui.hyperlink_to(
+            tr("Download from website", "官网下载"),
+            "https://pdfsee.pages.dev/#downloads",
+        );
+    });
 }
 
 enum UpdateAction {
@@ -296,7 +299,7 @@ fn update_prompt(
         if let Some(error) = error {
             ui.add_space(6.0);
             ui.colored_label(ui.visuals().error_fg_color, error);
-            website_download_link(ui);
+            website_download_link(ui, &palette);
         }
         ui.add_space(12.0);
         ui.separator();
