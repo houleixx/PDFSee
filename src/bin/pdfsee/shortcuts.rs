@@ -2,6 +2,7 @@ use eframe::egui::{self, Event, Key, Modifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Present { current: bool },
     Open,
     Print,
     Save,
@@ -35,6 +36,13 @@ fn action(event: &Event, editing_text: bool, macos: bool) -> Option<Action> {
     else {
         return None;
     };
+    if key == Key::F5 && !repeat {
+        if modifiers.matches_exact(Modifiers::NONE) || modifiers.matches_exact(Modifiers::SHIFT) {
+            return Some(Action::Present {
+                current: modifiers.shift,
+            });
+        }
+    }
     if key == Key::F3 && !macos {
         if modifiers.matches_exact(Modifiers::NONE) {
             return Some(Action::NextMatch);

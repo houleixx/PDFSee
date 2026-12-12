@@ -9,6 +9,7 @@ pub struct Palette {
     pub panel: Color32,
     pub reader: Color32,
     pub rule: Color32,
+    pub toolbar_stroke: Stroke,
     pub selected: Color32,
     pub accent: Color32,
     pub primary: Color32,
@@ -24,7 +25,10 @@ pub struct Palette {
 
 impl Palette {
     pub fn new(context: &egui::Context) -> Self {
-        let dark = context.style().visuals.dark_mode;
+        Self::for_dark_mode(context.style().visuals.dark_mode)
+    }
+
+    pub(super) fn for_dark_mode(dark: bool) -> Self {
         let [paper, rail, panel, reader, rule, selected, accent, primary, rail_hover, selected_border, action_background, action_ink, action_border, icon_accent] =
             if dark {
                 [
@@ -45,6 +49,7 @@ impl Palette {
             panel,
             reader,
             rule,
+            toolbar_stroke: Stroke::new(1.0, if dark { rule } else { Color32::from_gray(0xEA) }),
             selected,
             accent,
             primary,

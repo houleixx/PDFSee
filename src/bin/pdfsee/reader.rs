@@ -1,3 +1,4 @@
+mod presentation;
 #[cfg(any(windows, target_os = "linux"))]
 mod print_dialog;
 
@@ -349,6 +350,15 @@ impl<'engine> OpenDocument<'engine> {
                     size: RenderSize::Thumbnail,
                 }),
         );
+        self.submit_render(context, engine, requests)
+    }
+
+    fn submit_render(
+        &mut self,
+        context: &egui::Context,
+        engine: &Arc<Pdfium>,
+        requests: Vec<RenderRequest>,
+    ) -> Result<(), String> {
         if self.renderer.is_none() && !requests.is_empty() {
             let snapshot = self
                 .document
@@ -453,6 +463,7 @@ pub(super) struct Reader<'engine> {
     ocr_engine: Option<Arc<ocr::Engine>>,
     ocr_worker: Option<ocr::Worker>,
     pending_inputs: VecDeque<PathBuf>,
+    presentation: presentation::Presentation,
     language: Preference,
     #[cfg(target_os = "macos")]
     native_menu: Option<super::macos_open::Registration>,
@@ -508,6 +519,7 @@ impl<'engine> Reader<'engine> {
             #[cfg(windows)]
             startup_window: None,
             pending_inputs,
+            presentation: presentation::Presentation::load(storage),
             language: Preference::load(storage),
             #[cfg(target_os = "macos")]
             native_menu: None,
@@ -3827,6 +3839,7 @@ impl<'engine> Reader<'engine> {
             return;
         }
         let Some(action) = super::shortcuts::take(context, |action| match action {
+            Action::Present { .. } => self.can_present(),
             Action::Open => self.engine.is_ok(),
             Action::CloseWindow => true,
             Action::PreviousMatch | Action::NextMatch => self
@@ -3859,6 +3872,7 @@ impl<'engine> Reader<'engine> {
                 let page = self.documents[index].page;
                 let last = self.documents[index].document.page_count() - 1;
                 match action {
+                    Action::Present { current } => self.start_presentation(context, current),
                     Action::Print => self.open_print(context),
                     Action::Save => self.error = self.save_tab(index).err(),
                     Action::SaveCopy => self.begin_password_save(true),
@@ -4217,6 +4231,7 @@ impl<'engine> Reader<'engine> {
 
 impl eframe::App for Reader<'_> {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.presentation.save(storage);
         self.language.save(storage);
         appearance::save(self.appearance, storage);
         self.highlight_color.save(storage);
@@ -4242,6 +4257,9 @@ impl eframe::App for Reader<'_> {
             if let Some(error) = open.poll_render(context) {
                 self.error = Some(format!("Could not render page {}: {error}", open.page + 1));
             }
+        }
+        if self.show_presentation(context) {
+            return;
         }
         self.poll_update_download();
         self.association_prompt.poll(context);
@@ -4465,10 +4483,12 @@ impl eframe::App for Reader<'_> {
         if self.workspace == Tool::Reader && self.active.is_some() {
             const TOOLBAR_ROW_HEIGHT: f32 = 32.0;
             const TOOLBAR_PADDING_Y: i8 = 3;
-            egui::TopBottomPanel::top("reader-controls")
+            let toolbar = egui::TopBottomPanel::top("reader-controls")
+                .show_separator_line(false)
                 .min_height(TOOLBAR_ROW_HEIGHT + 2.0 * f32::from(TOOLBAR_PADDING_Y))
                 .frame(palette.frame(palette.paper, 10, TOOLBAR_PADDING_Y))
                 .show(context, |ui| {
+                    ui.visuals_mut().widgets.noninteractive.bg_stroke = palette.toolbar_stroke;
                     ui.add_enabled_ui(self.editing_allowed(), |ui| {
                         let row = egui::vec2(ui.available_width(), TOOLBAR_ROW_HEIGHT);
                         let layout =
@@ -4681,6 +4701,15 @@ impl eframe::App for Reader<'_> {
                                                 self.documents[index].search.open();
                                             }
                                         }
+                                        if ui
+                                            .add_enabled_ui(self.can_present(), |ui| {
+                                                presentation::toolbar_button(ui)
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            self.start_presentation(context, true);
+                                        }
                                         if workspace::control(
                                             ui,
                                             toolbar_icon!("rotate-cw"),
@@ -4700,6 +4729,12 @@ impl eframe::App for Reader<'_> {
                         });
                     });
                 });
+            let bounds = toolbar.response.rect;
+            context.layer_painter(toolbar.response.layer_id).hline(
+                bounds.x_range(),
+                bounds.bottom() - palette.toolbar_stroke.width / 2.0,
+                palette.toolbar_stroke,
+            );
         }
         egui::TopBottomPanel::bottom("workspace-status")
             .exact_height(29.0)
