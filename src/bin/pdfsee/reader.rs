@@ -4342,14 +4342,28 @@ impl eframe::App for Reader<'_> {
                         .truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let feedback = workspace::action(
-                            ui,
-                            toolbar_icon!("message-square-text"),
-                            tr("Feedback", "反馈"),
-                            egui::vec2(90.0, workspace::HEADER_BUTTON_HEIGHT),
-                            false,
-                            false,
-                        );
+                        let feedback = if self.workspace == Tool::Watermark {
+                            let icon =
+                                workspace::texture(context, toolbar_icon!("message-square-text"));
+                            ui.add(
+                                egui::Button::image_and_text(
+                                    egui::Image::new((icon.id(), egui::Vec2::splat(14.0)))
+                                        .tint(palette.action_ink),
+                                    tr("Feedback", "反馈"),
+                                )
+                                .frame(false)
+                                .min_size(egui::vec2(76.0, workspace::HEADER_BUTTON_HEIGHT)),
+                            )
+                        } else {
+                            workspace::action(
+                                ui,
+                                toolbar_icon!("message-square-text"),
+                                tr("Feedback", "反馈"),
+                                egui::vec2(90.0, workspace::HEADER_BUTTON_HEIGHT),
+                                false,
+                                false,
+                            )
+                        };
                         if feedback.clicked() {
                             context.open_url(egui::OpenUrl::new_tab(
                                 "https://pdfsee.pages.dev/feedback",

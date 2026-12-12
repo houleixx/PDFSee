@@ -37,7 +37,7 @@ pub(super) fn document_bar(ui: &mut Ui, name: &str) -> (bool, bool) {
                     egui::vec2(name_width + 58.0, height),
                     egui::Sense::hover(),
                 );
-                ui.painter().rect_filled(tab, 6, palette.selected);
+                ui.painter().rect_filled(tab, 6, palette.panel);
                 let badge = Rect::from_center_size(
                     egui::pos2(tab.left() + 16.0, tab.center().y),
                     egui::vec2(21.0, 15.0),
@@ -628,12 +628,12 @@ impl Form {
         let palette = workspace::Palette::new(ui.ctx());
         let wide = ui.available_width() >= 600.0;
         let footer_height = if ui.available_width() < 550.0 {
-            90.0
+            82.0
         } else {
-            68.0
+            60.0
         };
         let body_height = (ui.available_height() - footer_height).max(0.0);
-        let preview_height = (body_height - 74.0).clamp(104.0, 411.0);
+        let preview_height = (body_height - 88.0).max(104.0);
         let text_rows = if body_height < 340.0 { 3 } else { 5 };
         let divider_y = ui.cursor().top();
         ui.painter().hline(
@@ -654,16 +654,16 @@ impl Form {
                 if wide {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.horizontal_top(|ui| {
-                        let left = (available - 260.0).min(380.0);
+                        let left = (available * 0.37).clamp(290.0, 320.0);
                         let settings = ui.allocate_ui_with_layout(
                             egui::vec2(left, 0.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(left);
                                 egui::Frame::new()
-                                    .inner_margin(22)
+                                    .inner_margin(18)
                                     .show(ui, |ui| {
-                                        ui.set_width(left - 44.0);
+                                        ui.set_width(left - 36.0);
                                         self.settings(ui, current, count, text_rows)
                                     })
                                     .inner
@@ -731,26 +731,27 @@ impl Form {
         let status = match (&pages, stamp_error) {
             (_, Some(error)) => error.to_owned(),
             (Err(error), _) => error.clone(),
-            (Ok(pages), _) => {
+            (Ok(pages), _) if self.scope == Scope::Custom => {
                 if chinese_ui() {
                     format!("应用于 {} 页", pages.len())
                 } else {
                     format!("Apply to {} pages", pages.len())
                 }
             }
+            _ => String::new(),
         };
         let mut action = None;
         egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(20, 12))
+            .inner_margin(egui::Margin::symmetric(18, 10))
             .show(ui, |ui| {
-                let divider_y = ui.cursor().top() - 12.0;
+                let divider_y = ui.cursor().top() - 10.0;
                 ui.painter().hline(
-                    ui.max_rect().x_range().expand(20.0),
+                    ui.max_rect().x_range().expand(18.0),
                     divider_y,
                     egui::Stroke::new(1.0, palette.rule),
                 );
                 let compact = ui.available_width() < 510.0;
-                if compact {
+                if compact && !status.is_empty() {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(&status)
@@ -762,10 +763,10 @@ impl Form {
                     ui.add_space(5.0);
                 }
                 ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 38.0),
+                    egui::vec2(ui.available_width(), 34.0),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
-                        ui.spacing_mut().button_padding = egui::vec2(13.0, 8.0);
+                        ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if ui
                             .add_enabled(
@@ -774,11 +775,11 @@ impl Form {
                                     egui::Button::new(
                                         egui::RichText::new(tr(
                                             "Save to Current Document",
-                                            "保存到当前文档",
+                                            "保存到原文档",
                                         ))
                                         .color(Color32::WHITE),
                                     )
-                                    .min_size(egui::vec2(0.0, 38.0)),
+                                    .min_size(egui::vec2(0.0, 34.0)),
                                     palette.primary,
                                     egui::Stroke::NONE,
                                 ),
@@ -793,7 +794,7 @@ impl Form {
                                 outline_button(
                                     tr("Save As…", "另存为…"),
                                     &palette,
-                                    egui::vec2(0.0, 38.0),
+                                    egui::vec2(0.0, 34.0),
                                 ),
                             )
                             .clicked()
@@ -801,11 +802,11 @@ impl Form {
                             action = Some(Action::SaveCopy);
                         }
                         if ui
-                            .add(outline_button(
-                                tr("Reset", "重置"),
-                                &palette,
-                                egui::vec2(0.0, 38.0),
-                            ))
+                            .add(
+                                egui::Button::new(tr("Reset", "重置"))
+                                    .frame(false)
+                                    .min_size(egui::vec2(54.0, 34.0)),
+                            )
                             .clicked()
                         {
                             self.style = Style::default();
@@ -822,7 +823,7 @@ impl Form {
                             self.range.clear();
                             self.page = current;
                         }
-                        if !compact {
+                        if !compact && !status.is_empty() {
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
@@ -842,7 +843,7 @@ impl Form {
             });
         if self.confirming {
             let dialog = workspace::dialog_card(ui.ctx(), "save-watermark").show(ui.ctx(), |ui| {
-                workspace::dialog_heading(ui, tr("Save to Current Document", "保存到当前文档"));
+                workspace::dialog_heading(ui, tr("Save to Current Document", "保存到原文档"));
                 ui.label(tr(
                     "Write the watermark to the current PDF?",
                     "将水印写入当前 PDF？",
@@ -878,16 +879,20 @@ impl Form {
         let previous_kind = self.kind;
         let palette = workspace::Palette::new(ui.ctx());
         let tab_width = ui.available_width();
-        let tabs = ui.horizontal(|ui| {
+        ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            [
+            let track = Rect::from_min_size(ui.cursor().min, egui::vec2(tab_width, 28.0));
+            ui.painter().rect_filled(track, 7, palette.rail);
+            for (kind, label) in [
                 (WatermarkKind::Text, tr("Text", "文字")),
                 (WatermarkKind::Image, tr("Image", "图片")),
-            ]
-            .map(|(kind, label)| {
-                let selected = self.kind == kind;
+            ] {
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(68.0, 32.0), egui::Sense::click());
+                    ui.allocate_exact_size(egui::vec2(tab_width * 0.5, 28.0), egui::Sense::click());
+                if response.clicked() {
+                    self.kind = kind;
+                }
+                let selected = self.kind == kind;
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::SelectableLabel,
@@ -896,41 +901,41 @@ impl Form {
                         label,
                     )
                 });
-                let ink = if selected || response.hovered() || response.has_focus() {
-                    palette.accent
-                } else {
-                    palette.label
-                };
+                let segment = rect.shrink(1.5);
+                if selected {
+                    let fill = if ui.visuals().dark_mode {
+                        palette.rule
+                    } else {
+                        Color32::WHITE
+                    };
+                    ui.painter().rect(
+                        segment,
+                        6,
+                        fill,
+                        egui::Stroke::new(0.5, palette.rule),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if response.hovered() {
+                    ui.painter().rect_filled(segment, 6, palette.rail_hover);
+                }
+                if response.has_focus() {
+                    ui.painter().rect_stroke(
+                        segment,
+                        6,
+                        ui.visuals().selection.stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     label,
                     egui::TextStyle::Button.resolve(ui.style()),
-                    ink,
+                    palette.label,
                 );
-                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                if response.clicked() {
-                    self.kind = kind;
-                }
-                (kind, response.rect)
-            })
-        });
-        let bottom = tabs.response.rect.bottom();
-        let left = tabs.response.rect.left();
-        ui.painter().hline(
-            left..=left + tab_width,
-            bottom,
-            egui::Stroke::new(1.0, palette.rule),
-        );
-        for (kind, rect) in tabs.inner {
-            if kind == self.kind {
-                ui.painter().hline(
-                    rect.left()..=rect.right(),
-                    bottom - 0.5,
-                    egui::Stroke::new(2.0, palette.primary),
-                );
+                response.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
-        }
+        });
         ui.add_space(10.0);
         if previous_kind != self.kind {
             if let Some(preview) = &mut self.preview {
@@ -997,28 +1002,28 @@ impl Form {
             })
             .fold(0.0, f32::max);
         let angle = &mut self.angle;
-        let slider_width = (ui.available_width() - tag_width - 60.0).clamp(32.0, 230.0);
+        let slider_width = (ui.available_width() - tag_width - 54.0).clamp(32.0, 230.0);
         egui::Grid::new("watermark-style")
             .min_col_width(0.0)
-            .spacing(egui::vec2(9.0, 7.0))
+            .spacing(egui::vec2(8.0, 8.0))
             .show(ui, |ui| {
                 ui.spacing_mut().slider_width = slider_width;
                 style_label(ui, labels[0], tag_width);
                 if text_mode {
                     style_slider(ui, &mut self.style.size, 12..=42, &palette);
-                    ui.label(self.style.size.to_string());
+                    style_label(ui, &self.style.size.to_string(), 36.0);
                 } else {
                     style_slider(ui, &mut self.picture_size, 5..=90, &palette);
-                    ui.label(format!("{}%", self.picture_size));
+                    style_label(ui, &format!("{}%", self.picture_size), 36.0);
                 }
                 ui.end_row();
                 style_label(ui, labels[1], tag_width);
                 style_slider(ui, &mut self.style.opacity, 5..=100, &palette);
-                ui.label(format!("{}%", self.style.opacity));
+                style_label(ui, &format!("{}%", self.style.opacity), 36.0);
                 ui.end_row();
                 style_label(ui, labels[2], tag_width);
                 style_slider(ui, angle, -90..=90, &palette);
-                ui.label(format!("{angle}°"));
+                style_label(ui, &format!("{angle}°"), 36.0);
                 ui.end_row();
                 if text_mode {
                     style_label(ui, labels[3], tag_width);
@@ -1256,7 +1261,11 @@ impl Form {
     ) {
         let palette = workspace::Palette::new(ui.ctx());
         egui::Frame::new()
-            .fill(palette.reader)
+            .fill(if ui.visuals().dark_mode {
+                palette.reader
+            } else {
+                Color32::from_rgb(235, 237, 240)
+            })
             .inner_margin(18)
             .show(ui, |ui| {
                 ui.set_min_height((stage_height - 36.0).max(0.0));
@@ -1286,10 +1295,10 @@ impl Form {
                         WatermarkKind::Image => self.picture.as_ref().map(|picture| &picture.stamp),
                     };
                     if let Some(preview) = &mut self.preview {
-                        let factor = (ui.available_width().min(DESIGN_PAGE_WIDTH) / preview.size.x)
+                        let factor = (ui.available_width() / preview.size.x)
                             .min(max_height / preview.size.y);
                         let size = preview.size * factor;
-                        ui.add_space(((stage_height - 80.0 - size.y) * 0.5).max(0.0));
+                        ui.add_space(((stage_height - 88.0 - size.y) * 0.5).max(0.0));
                         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                         let shadow = egui::Shadow {
                             offset: [0, 4],
@@ -1433,7 +1442,7 @@ fn style_label(ui: &mut Ui, label: &str, width: f32) {
 }
 
 fn style_color(ui: &mut Ui, color: &mut [u8; 3], palette: &workspace::Palette) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(50.0, 27.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(42.0, 24.0), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::new(egui::WidgetType::ColorButton));
     let popup_id = response.id.with("watermark-color");
     if response.clicked() {
@@ -1796,21 +1805,26 @@ fn style_slider<T: egui::emath::Numeric>(
         response.request_focus();
     }
     let rect = response.rect;
-    let radius = rect.height() / 2.5;
+    let radius = rect.height() / 2.8;
     let x = egui::lerp(
         rect.x_range().shrink(radius),
         egui::remap_clamp(value.to_f64() as f32, domain, 0.0..=1.0),
     );
-    let track = Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
+    let track = Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 4.0));
+    let accent = if ui.visuals().dark_mode {
+        palette.accent
+    } else {
+        palette.primary
+    };
     let painter = ui.painter();
     painter.rect_filled(track, 3, palette.rule);
     painter.rect_filled(
         Rect::from_min_max(track.min, egui::pos2(x, track.max.y)),
         3,
-        palette.accent,
+        accent,
     );
     let center = egui::pos2(x, rect.center().y);
-    painter.circle_filled(center, radius, palette.accent);
+    painter.circle_filled(center, radius, accent);
     if response.has_focus() {
         painter.circle_stroke(
             center,
@@ -1991,7 +2005,7 @@ mod tests {
                 if let Some(text) = output.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text)
                         if text.galley.job.text
-                            == tr("Save to Current Document", "保存到当前文档") =>
+                            == tr("Save to Current Document", "保存到原文档") =>
                     {
                         Some(text)
                     }
