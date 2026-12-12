@@ -86,7 +86,7 @@ impl SourceVersion {
         Self::from_reader(File::open(path)?)
     }
 
-    fn from_reader(mut reader: impl Read) -> io::Result<Self> {
+    pub(super) fn from_reader(mut reader: impl Read) -> io::Result<Self> {
         let mut hasher = Sha256::new();
         let mut buffer = [0; 64 * 1024];
         loop {
@@ -561,6 +561,21 @@ impl<'engine> Document<'engine> {
             return Err("The export did not contain all requested pages.".into());
         }
         Ok(result)
+    }
+
+    pub(super) fn check_compression(&self) -> Result<(), String> {
+        if !matches!(
+            self.0.permissions().security_handler_revision(),
+            Ok(PdfSecurityHandlerRevision::Unprotected)
+        ) || !self.0.signatures().is_empty()
+        {
+            return Err(super::localization::tr(
+                "Encrypted or signed PDFs cannot be compressed.",
+                "暂不支持压缩加密或已签名的 PDF。",
+            )
+            .into());
+        }
+        self.check_extraction()
     }
 
     pub(super) fn check_extraction(&self) -> Result<(), String> {
@@ -1245,7 +1260,7 @@ fn reader_render_config() -> PdfRenderConfig {
         .set_maximum_height(2400)
 }
 
-fn write_output(
+pub(super) fn write_output(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
 ) -> Result<(), String> {

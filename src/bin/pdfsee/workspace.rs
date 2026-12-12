@@ -99,6 +99,7 @@ pub enum Tool {
     Reader,
     Merge,
     Split,
+    Compress,
     Extract,
     Organize,
     Watermark,
@@ -133,6 +134,7 @@ impl Tool {
             &[
                 Self::Merge,
                 Self::Split,
+                Self::Compress,
                 Self::Extract,
                 Self::Organize,
                 Self::Watermark,
@@ -155,6 +157,7 @@ impl Tool {
         match self {
             Self::Reader => tr("Read PDF", "阅读 PDF"),
             Self::Merge => tr("Merge PDFs", "合并 PDF"),
+            Self::Compress => tr("Compress PDF", "压缩 PDF"),
             Self::Split => tr("Split PDF", "拆分 PDF"),
             Self::Extract => tr("Extract Pages", "提取页面"),
             Self::Organize => tr("Organize Pages", "整理页面"),
@@ -175,6 +178,10 @@ impl Tool {
             Self::Merge => tr(
                 "Combine multiple PDFs into one file.",
                 "按列表顺序把多份 PDF 合成一份。",
+            ),
+            Self::Compress => tr(
+                "Save a smaller copy and keep text searchable.",
+                "另存较小的副本，保留已有的可搜索文字。",
             ),
             Self::Split => tr(
                 "Split a PDF into files with a fixed number of pages.",
@@ -224,6 +231,7 @@ impl Tool {
         match self {
             Self::Reader | Self::Watermark => unreachable!("this workspace has its own actions"),
             Self::Merge => (tr("Merge and Save", "合并并保存"), 128.0),
+            Self::Compress => (tr("Compress and Save", "压缩并另存为"), 168.0),
             Self::Split => (tr("Choose Folder and Split", "选择目录并拆分"), 192.0),
             Self::Extract => (tr("Extract and Save", "提取并保存"), 150.0),
             Self::Organize => (tr("Save Organized PDF", "保存整理后的 PDF"), 176.0),
@@ -240,6 +248,7 @@ impl Tool {
         match self {
             Self::Reader => rail_icon!("book-open"),
             Self::Merge => rail_icon!("layers"),
+            Self::Compress => rail_icon!("compress"),
             Self::Split => rail_icon!("scissors"),
             Self::Extract => rail_icon!("files"),
             Self::Organize => rail_icon!("layout-grid"),

@@ -390,6 +390,7 @@ struct PasswordPrompt {
 }
 
 enum PdfTool {
+    Compress(super::compress_pdf::Level),
     ExportPages {
         range: String,
         rotation: PdfPageRenderRotation,
@@ -488,7 +489,7 @@ pub(super) struct Reader<'engine> {
     allow_close: bool,
     error: Option<String>,
     error_notice: Option<String>,
-    success_notice: Option<(&'static str, std::time::Instant)>,
+    success_notice: Option<(String, std::time::Instant)>,
 }
 
 impl<'engine> Reader<'engine> {
@@ -745,6 +746,9 @@ impl<'engine> Reader<'engine> {
                 });
             }
             Tool::Images => self.open_images_tool(Vec::new()),
+            Tool::Compress => {
+                self.pdf_tool = Some(PdfTool::Compress(super::compress_pdf::Level::Balanced))
+            }
             Tool::Split => {
                 self.pdf_tool = Some(PdfTool::Split {
                     range: String::new(),
@@ -2257,12 +2261,12 @@ impl<'engine> Reader<'engine> {
         Ok(true)
     }
 
-    fn notify_success(&mut self, label: &'static str) {
-        self.success_notice = Some((label, std::time::Instant::now()));
+    fn notify_success(&mut self, label: impl Into<String>) {
+        self.success_notice = Some((label.into(), std::time::Instant::now()));
     }
 
     fn show_success_notice(&mut self, context: &egui::Context) {
-        let Some((label, started)) = self.success_notice else {
+        let Some((label, started)) = &self.success_notice else {
             return;
         };
         let duration = std::time::Duration::from_millis(1600);
@@ -2284,9 +2288,11 @@ impl<'engine> Reader<'engine> {
                     .show(ui, |ui| {
                         let font =
                             egui::FontId::new(14.0, egui::FontFamily::Name("ui-bold".into()));
-                        let text =
-                            ui.painter()
-                                .layout_no_wrap(label.into(), font, egui::Color32::WHITE);
+                        let text = ui.painter().layout_no_wrap(
+                            label.to_owned(),
+                            font,
+                            egui::Color32::WHITE,
+                        );
                         ui.set_width(text.size().x.max(72.0));
                         ui.vertical_centered(|ui| {
                             let (rect, _) = ui
@@ -2890,6 +2896,7 @@ impl<'engine> Reader<'engine> {
         if let Some(job) = &mut self.job {
             if let Some(result) = job.poll() {
                 let destination = job.destination.clone();
+                let success = job.success_message();
                 self.job = None;
                 #[cfg(target_os = "macos")]
                 if let Some(prepared) = self.native_print.take() {
@@ -2911,16 +2918,21 @@ impl<'engine> Reader<'engine> {
                     Ok(()) if destination.is_none() => {
                         self.notify_success(tr("Print job submitted", "已提交打印任务"));
                     }
-                    Ok(()) => self.notify_success(tr("Export complete", "导出成功")),
-                    Err(error) if error == super::background::CANCELED_MESSAGE => {
+                    Ok(()) => self.notify_success(
+                        success.unwrap_or_else(|| tr("Export complete", "导出成功").into()),
+                    ),
+                    Err(error) => {
+                        if error != super::background::CANCELED_MESSAGE {
+                            self.error = Some(error);
+                        }
                         if let Some(tool) = previous_tool {
+                            self.workspace = if matches!(tool, PdfTool::Compress(_)) {
+                                Tool::Compress
+                            } else {
+                                Tool::Merge
+                            };
                             self.pdf_tool = Some(tool);
                         }
-                    }
-                    Err(error) => {
-                        self.error = Some(error);
-                        self.workspace = Tool::Merge;
-                        self.pdf_tool = previous_tool;
                     }
                 }
                 context.request_repaint();
@@ -3374,7 +3386,10 @@ impl<'engine> Reader<'engine> {
         let mut save = false;
         ui.scope(|ui| {
             workspace::tool_intro(ui, self.workspace);
-            let source = if matches!(tool, PdfTool::ExportPages { .. } | PdfTool::Split { .. }) {
+            let source = if matches!(
+                tool,
+                PdfTool::Compress(_) | PdfTool::ExportPages { .. } | PdfTool::Split { .. }
+            ) {
                 self.tool_source(ui, context)
             } else {
                 false
@@ -3399,6 +3414,17 @@ impl<'engine> Reader<'engine> {
                             }
                         });
                     }
+                    save = workspace::form_submit(ui, self.workspace, source);
+                }
+                PdfTool::Compress(level) => {
+                    workspace::form_label(ui, tr("Compression", "压缩方式"));
+                    workspace::form_combo(ui, "compression", level.label(), |ui| {
+                        for mode in super::compress_pdf::Level::ALL {
+                            workspace::field_option(ui, level, mode, mode.label());
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.weak(level.description());
                     save = workspace::form_submit(ui, self.workspace, source);
                 }
                 PdfTool::Split { range, size } => {
@@ -3544,7 +3570,9 @@ impl<'engine> Reader<'engine> {
             match self.choose_pdf_tool_output(context, &tool) {
                 Ok(true) => {
                     self.workspace = Tool::Reader;
-                    if matches!(tool, PdfTool::Merge { .. }) && self.job.is_some() {
+                    if matches!(tool, PdfTool::Merge { .. } | PdfTool::Compress(_))
+                        && self.job.is_some()
+                    {
                         self.retry_tool = Some(tool);
                     }
                     return;
@@ -3603,9 +3631,13 @@ impl<'engine> Reader<'engine> {
             let Some(output) = rfd::FileDialog::new()
                 .add_filter("PDF", &["pdf"])
                 .set_file_name(match tool {
-                    PdfTool::ExportPages { .. } => "selected-pages.pdf",
-                    PdfTool::Merge { .. } => "merged.pdf",
-                    PdfTool::Images { .. } => "images.pdf",
+                    PdfTool::ExportPages { .. } => String::from("selected-pages.pdf"),
+                    PdfTool::Merge { .. } => String::from("merged.pdf"),
+                    PdfTool::Compress(_) => {
+                        let open = self.active_document().ok_or("Open a PDF first.")?;
+                        super::compress_pdf::output_name(&open.path)
+                    }
+                    PdfTool::Images { .. } => String::from("images.pdf"),
                     PdfTool::Split { .. } => unreachable!(),
                 })
                 .save_file()
@@ -3644,6 +3676,24 @@ impl<'engine> Reader<'engine> {
         }
         let engine = self.engine.map_err(str::to_owned)?;
         match tool {
+            PdfTool::Compress(level) => {
+                let open = self.active_document().ok_or("Open a PDF first.")?;
+                if open.dirty() {
+                    return Err(
+                        tr("Save changes before compressing.", "请先保存改动再压缩。").into(),
+                    );
+                }
+                open.document.check_compression()?;
+                self.job = Some(super::compress_pdf::start(
+                    Arc::clone(engine),
+                    open.path.clone(),
+                    open.source_version,
+                    *level,
+                    output.to_owned(),
+                    context.clone(),
+                )?);
+                Ok(())
+            }
             PdfTool::Split { .. } => unreachable!(),
             PdfTool::ExportPages { range, rotation } => {
                 let open = self.active_document().ok_or("Open a PDF first.")?;
@@ -5675,7 +5725,10 @@ pub(super) fn verify_open_queue(
     assert_ne!(std::fs::read(&save_path).unwrap(), before);
     assert!(!reader.active_document().unwrap().dirty());
     assert_eq!(
-        reader.success_notice.map(|(label, _)| label),
+        reader
+            .success_notice
+            .as_ref()
+            .map(|(label, _)| label.as_str()),
         Some(tr("Saved", "已保存"))
     );
 }

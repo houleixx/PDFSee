@@ -17,6 +17,7 @@ pub const CANCELED_MESSAGE: &str = "Operation canceled.";
 pub struct Progress {
     state: AtomicU8,
     done: AtomicUsize,
+    pub success_message: std::sync::OnceLock<String>,
 }
 
 impl Progress {
@@ -97,6 +98,10 @@ impl Job {
     #[cfg(test)]
     pub fn wait(&mut self) -> Result<(), String> {
         self.thread.take().unwrap().join().unwrap()
+    }
+
+    pub fn success_message(&self) -> Option<String> {
+        self.progress.success_message.get().cloned()
     }
 
     pub fn completed(&self) -> usize {

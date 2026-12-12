@@ -7,6 +7,7 @@ mod appearance;
 mod association;
 mod background;
 mod batch_export;
+mod compress_pdf;
 mod editing;
 mod highlight;
 mod image_convert;
