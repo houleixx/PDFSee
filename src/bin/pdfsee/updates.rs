@@ -228,7 +228,7 @@ pub(super) fn website_download_link(ui: &mut egui::Ui, palette: &workspace::Pale
         ui.visuals_mut().hyperlink_color = palette.accent;
         ui.hyperlink_to(
             tr("Download from website", "官网下载"),
-            "https://pdfsee.pages.dev/#downloads",
+            "https://pdfsee.pages.dev/",
         );
     });
 }
@@ -551,7 +551,7 @@ mod tests {
         click(true);
         let output = click(false);
         assert!(output.platform_output.commands.iter().any(|command|
-            matches!(command,egui::OutputCommand::OpenUrl(target) if target.url=="https://pdfsee.pages.dev/#downloads")));
+            matches!(command,egui::OutputCommand::OpenUrl(target) if target.url=="https://pdfsee.pages.dev/")));
     }
 
     #[test]
