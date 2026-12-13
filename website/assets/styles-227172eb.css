@@ -315,7 +315,7 @@ a {
 .nav-download,
 .btn-primary,
 .btn-secondary {
-  transition: background-color 180ms ease, border-color 180ms ease;
+  transition: background-color 180ms ease, border-color 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .nav-download:hover,
@@ -620,6 +620,28 @@ a {
   }
 }
 
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+}
+
+@media screen and (prefers-reduced-motion: no-preference) {
+  .hero-image {
+    animation: fade-up 420ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+
+  .story.is-revealed .story-text,
+  .story.is-revealed .story-image {
+    animation: fade-up 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+
+  .story.is-revealed .story-image {
+    animation-delay: 80ms;
+  }
+}
+
 @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   .hero-image img,
   .story-image img {
@@ -628,8 +650,18 @@ a {
 
   .hero:hover .hero-image img,
   .story:hover .story-image img {
-    transform: translateY(-5px);
+    transform: translateY(-5px) scale(1.02);
     box-shadow: 0 14px 32px rgba(23, 23, 22, 0.14);
+  }
+
+  .nav-download:hover,
+  .btn-primary:hover {
+    transform: translateY(-2px);
+  }
+
+  .nav-download:active,
+  .btn-primary:active {
+    transform: scale(0.97);
   }
 
   .nav-brand img {

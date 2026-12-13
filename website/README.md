@@ -21,11 +21,12 @@ website/
     index.html                  # 英文首页
   404.html                      # 404 页面（双语）
   assets/
-    styles-9656228b.css         # 样式表
+    styles-227172eb.css         # 样式表
     language-d8e2f1a3.js        # 语言检测脚本
     brand-mark-e2934915.png     # 品牌图标（导航和页脚）
     favicon-4236d9f1.png        # 96x96 图标
     download-343726d3.js        # 下载按钮排序
+    motion-cc4a19d8.js          # 功能区首次进入视口时渐显
     social-preview-*.jpg        # 中英文社交分享图（1200×630）
     hero-app-preview-*.webp     # 中英文首页阅读器截图（1296×996）
     feature-*.webp              # 阅读、批注、合并、拆分、提取、转换截图
