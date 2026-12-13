@@ -6,7 +6,7 @@ mod macos;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use cups::QueuePicker;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 use super::{
     background::{Job, Progress},
     pdf::{self, Document},
@@ -28,15 +28,21 @@ pub use pdfsee::print_layout::{Mode, Options};
 pub enum Paper {
     A4,
     Letter,
+    A3,
+    A5,
+    B5,
 }
 
 impl Paper {
-    pub const ALL: [Self; 2] = [Self::A4, Self::Letter];
+    pub const ALL: [Self; 5] = [Self::A4, Self::Letter, Self::A3, Self::A5, Self::B5];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::A4 => "A4",
             Self::Letter => "US Letter",
+            Self::A3 => "A3",
+            Self::A5 => "A5",
+            Self::B5 => "B5 (JIS)",
         }
     }
 
@@ -45,6 +51,9 @@ impl Paper {
         match self {
             Self::A4 => "a4",
             Self::Letter => "letter",
+            Self::A3 => "a3",
+            Self::A5 => "a5",
+            Self::B5 => "jis_b5_182x257mm",
         }
     }
 
@@ -52,6 +61,9 @@ impl Paper {
         let (width, height) = match self {
             Self::A4 => (595.28, 841.89),
             Self::Letter => (612.0, 792.0),
+            Self::A3 => (841.89, 1190.55),
+            Self::A5 => (419.53, 595.28),
+            Self::B5 => (515.91, 728.50),
         };
         let (width, height) = if landscape {
             (height, width)
@@ -63,6 +75,7 @@ impl Paper {
 }
 
 pub struct Request {
+    pub output: print_layout::Output,
     pub pages: Vec<usize>,
     pub paper: Paper,
     pub landscape: bool,
@@ -73,6 +86,8 @@ pub enum Destination {
     File(PathBuf),
     Printer {
         title: String,
+        #[cfg(windows)]
+        device: Option<windows::Device>,
         #[cfg(all(unix, not(target_os = "macos")))]
         queue: String,
         #[cfg(target_os = "macos")]
@@ -114,7 +129,7 @@ pub fn start(
     Job::start(
         label,
         result_path,
-        Some(request.pages.len()),
+        Some(request.output.sequence(request.pages.len()).count()),
         context,
         move |progress| {
             #[cfg(target_os = "macos")]
@@ -160,8 +175,8 @@ pub fn start(
                 #[cfg(target_os = "macos")]
                 Destination::Printer { .. } => unreachable!(),
                 #[cfg(windows)]
-                Destination::Printer { title } => {
-                    windows::submit(&document, dpi, &request, &title, progress)
+                Destination::Printer { title, device } => {
+                    windows::submit(&document, dpi, &request, &title, device, progress)
                 }
             }
         },
@@ -204,8 +219,9 @@ pub(super) fn preview(
     paper: Paper,
     landscape: bool,
     options: Options,
-    texture: &egui::TextureHandle,
-    page: Size,
+    pages: &[(&egui::TextureHandle, Size)],
+    per_side: usize,
+    printable: Option<Rect>,
     preview_size: egui::Vec2,
 ) {
     use super::page_view::Orientation;
@@ -218,7 +234,7 @@ pub(super) fn preview(
             size: sheet,
         }
     } else {
-        export_printable_area(sheet)
+        printable.unwrap_or_else(|| export_printable_area(sheet))
     };
     let paper_size = egui::vec2(sheet.width as f32, sheet.height as f32);
     let (slot, _) = ui.allocate_exact_size(preview_size, egui::Sense::hover());
@@ -230,27 +246,29 @@ pub(super) fn preview(
         egui::Color32::from_black_alpha(35),
     );
     ui.painter().rect_filled(paper, 0.0, egui::Color32::WHITE);
-    let layout = print_layout::layout(page, area.size, options);
-    let orientation = if layout.rotate {
-        Orientation::Left
-    } else {
-        Orientation::Original
-    };
-    let size = orientation.displayed_size(egui::vec2(page.width as f32, page.height as f32))
-        * (layout.scale as f32 * ratio);
-    for cell in layout.cells {
-        let top = sheet.height - area.y - cell.y - cell.size.height;
-        let cell_rect = egui::Rect::from_min_size(
-            paper.min + egui::vec2((area.x + cell.x) as f32, top as f32) * ratio,
-            egui::vec2(cell.size.width as f32, cell.size.height as f32) * ratio,
-        );
-        let mut preview = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect));
-        preview.set_clip_rect(cell_rect.intersect(paper).intersect(ui.clip_rect()));
-        orientation.paint(
-            preview.painter(),
-            egui::Rect::from_center_size(cell_rect.center(), size),
-            texture.id(),
-        );
+    for (&(texture, page), area) in pages.iter().zip(print_layout::slots(area, per_side)) {
+        let layout = print_layout::layout(page, area.size, options);
+        let orientation = if layout.rotate {
+            Orientation::Left
+        } else {
+            Orientation::Original
+        };
+        let size = orientation.displayed_size(egui::vec2(page.width as f32, page.height as f32))
+            * (layout.scale as f32 * ratio);
+        for cell in layout.cells {
+            let top = sheet.height - area.y - cell.y - cell.size.height;
+            let cell_rect = egui::Rect::from_min_size(
+                paper.min + egui::vec2((area.x + cell.x) as f32, top as f32) * ratio,
+                egui::vec2(cell.size.width as f32, cell.size.height as f32) * ratio,
+            );
+            let mut preview = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect));
+            preview.set_clip_rect(cell_rect.intersect(paper).intersect(ui.clip_rect()));
+            orientation.paint(
+                preview.painter(),
+                egui::Rect::from_center_size(cell_rect.center(), size),
+                texture.id(),
+            );
+        }
     }
 }
 
@@ -266,9 +284,17 @@ fn layout_pdf<'engine>(
     let mut result = engine.create_new_pdf().map_err(message)?;
     let width = PdfPoints::new(sheet.width as f32);
     let height = PdfPoints::new(sheet.height as f32);
-    for &index in &request.pages {
+    for face in request.output.sequence(request.pages.len()) {
         progress.check()?;
-        let raster = compose(source, index, sheet, area, dpi, request.options)?;
+        let raster = compose(
+            source,
+            request.output.face(&request.pages, face),
+            sheet,
+            area,
+            dpi,
+            request.options,
+            request.output,
+        )?;
         let mut page = result
             .pages_mut()
             .create_page_at_end(PdfPagePaperSize::from_points(width, height))
@@ -289,17 +315,13 @@ fn layout_pdf<'engine>(
 
 fn compose(
     source: &Document<'_>,
-    index: usize,
+    indices: &[usize],
     sheet: Size,
     area: Rect,
     dpi: u16,
     options: Options,
+    output: print_layout::Output,
 ) -> Result<RgbaImage, String> {
-    let index = u16::try_from(index).map_err(message)?;
-    let (width, height) = source.page_size(index).map_err(message)?;
-    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-        return Err("The PDF contains an invalid page size.".into());
-    }
     let pixels_per_point = (f64::from(dpi) / 72.0)
         .min(5000.0 / sheet.width.max(sheet.height))
         .min((16_000_000.0 / (sheet.width * sheet.height)).sqrt());
@@ -315,45 +337,65 @@ fn compose(
     } else {
         area
     };
-    let layout = print_layout::layout(Size { width, height }, area.size, options);
-    let (width, height) = if layout.rotate {
-        (height, width)
-    } else {
-        (width, height)
-    };
-    let mut source = source
-        .print_raster(index, f64::from(dpi) * layout.scale.min(1.0))
-        .map_err(message)?
-        .into_rgba8();
-    if layout.rotate {
-        source = imageops::rotate270(&source);
-    }
     let mut canvas = RgbaImage::from_pixel(
         (sheet.width * pixels_per_point).floor().max(1.0) as u32,
         (sheet.height * pixels_per_point).floor().max(1.0) as u32,
         Rgba([255; 4]),
     );
     let canvas_height = canvas.height() as f64;
-    for cell in layout.cells {
-        let cell_x = (cell.x + area.x) * pixels_per_point;
-        let cell_top = canvas_height - (cell.y + area.y + cell.size.height) * pixels_per_point;
-        let cell_width = cell.size.width * pixels_per_point;
-        let cell_height = cell.size.height * pixels_per_point;
-        let draw_width = width * layout.scale * pixels_per_point;
-        let draw_height = height * layout.scale * pixels_per_point;
-        blit(
-            &mut canvas,
-            &source,
-            [
-                cell_x + (cell_width - draw_width) / 2.0,
-                cell_top + (cell_height - draw_height) / 2.0,
-                draw_width,
-                draw_height,
-            ],
-            [cell_x, cell_top, cell_width, cell_height],
-        );
+    for (&index, area) in indices
+        .iter()
+        .zip(print_layout::slots(area, output.per_side))
+    {
+        let index = u16::try_from(index).map_err(message)?;
+        let (width, height) = source.page_size(index).map_err(message)?;
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return Err("The PDF contains an invalid page size.".into());
+        }
+        let layout = print_layout::layout(Size { width, height }, area.size, options);
+        let (width, height) = if layout.rotate {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let mut bitmap = source
+            .print_raster(index, f64::from(dpi) * layout.scale.min(1.0))
+            .map_err(message)?
+            .into_rgba8();
+        if layout.rotate {
+            bitmap = imageops::rotate270(&bitmap);
+        }
+        for cell in layout.cells {
+            let cell_x = (cell.x + area.x) * pixels_per_point;
+            let cell_top = canvas_height - (cell.y + area.y + cell.size.height) * pixels_per_point;
+            let cell_width = cell.size.width * pixels_per_point;
+            let cell_height = cell.size.height * pixels_per_point;
+            let draw_width = width * layout.scale * pixels_per_point;
+            let draw_height = height * layout.scale * pixels_per_point;
+            blit(
+                &mut canvas,
+                &bitmap,
+                [
+                    cell_x + (cell_width - draw_width) / 2.0,
+                    cell_top + (cell_height - draw_height) / 2.0,
+                    draw_width,
+                    draw_height,
+                ],
+                [cell_x, cell_top, cell_width, cell_height],
+            );
+        }
+    }
+    if output.gray {
+        grayscale(canvas.as_mut());
     }
     Ok(canvas)
+}
+
+pub(super) fn grayscale(bytes: &mut [u8]) {
+    for p in bytes.chunks_exact_mut(4) {
+        let gray = ((77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8) as u8;
+        p[..3].fill(gray);
+    }
 }
 
 fn blit(canvas: &mut RgbaImage, image: &RgbaImage, draw: [f64; 4], clip: [f64; 4]) {
@@ -396,6 +438,7 @@ pub fn verify_layout(engine: &Arc<Pdfium>, source: &Document<'_>, input: &Path, 
     let target = folder.join("print-ready.pdf");
     let request = Request {
         pages: vec![1, 0],
+        output: Default::default(),
         paper: Paper::Letter,
         landscape: true,
         options: Options {
@@ -432,6 +475,24 @@ pub fn verify_layout(engine: &Arc<Pdfium>, source: &Document<'_>, input: &Path, 
         }));
     }
 
+    // Multiple pages on a side must not reuse the first raster, and the
+    // remaining slots of a partial sheet must stay white.
+    let sheet = Size {
+        width: 600.,
+        height: 800.,
+    };
+    let area = export_printable_area(sheet);
+    let output = print_layout::Output {
+        per_side: 2,
+        gray: true,
+        ..Default::default()
+    };
+    let bitmap = compose(source, &[0], sheet, area, 72, Options::default(), output).unwrap();
+    assert!(bitmap.rows().take(400).flatten().any(|p| p[0] < 100));
+    assert!(bitmap.rows().skip(400).flatten().all(|p| p.0 == [255; 4]));
+    assert!(bitmap.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+    let blank = compose(source, &[], sheet, area, 72, Options::default(), output).unwrap();
+    assert!(blank.pixels().all(|p| p.0 == [255; 4]));
     use lopdf::{
         encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter},
         EncryptionState, EncryptionVersion, Permissions,
@@ -488,7 +549,7 @@ pub fn verify_layout(engine: &Arc<Pdfium>, source: &Document<'_>, input: &Path, 
         if let Some(dpi) = expected_dpi {
             let raster = compose(
                 &opened,
-                0,
+                &[0],
                 Size {
                     width: 612.0,
                     height: 792.0,
@@ -503,6 +564,7 @@ pub fn verify_layout(engine: &Arc<Pdfium>, source: &Document<'_>, input: &Path, 
                 },
                 dpi,
                 Options::default(),
+                Default::default(),
             )
             .unwrap();
             assert_eq!(raster.dimensions(), (1275, 1650));

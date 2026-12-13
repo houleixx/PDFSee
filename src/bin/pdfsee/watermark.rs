@@ -521,6 +521,7 @@ struct Picture {
 pub(super) struct Form {
     style: Style,
     kind: WatermarkKind,
+    choose_picture: bool,
     picture: Option<Picture>,
     picture_size: u8,
     picture_error: Option<String>,
@@ -542,6 +543,7 @@ impl Default for Form {
         Self {
             style: Style::default(),
             kind: WatermarkKind::Text,
+            choose_picture: false,
             picture: None,
             picture_size: 30,
             picture_error: None,
@@ -562,6 +564,7 @@ impl Default for Form {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
+    ChoosePicture,
     SaveCurrent,
     SaveCopy,
 }
@@ -865,6 +868,9 @@ impl Form {
                 action = Some(Action::SaveCurrent);
             }
         }
+        if std::mem::take(&mut self.choose_picture) {
+            return Some(Action::ChoosePicture);
+        }
         action
     }
 
@@ -878,64 +884,15 @@ impl Form {
         ui.spacing_mut().item_spacing.y = 4.0;
         let previous_kind = self.kind;
         let palette = workspace::Palette::new(ui.ctx());
-        let tab_width = ui.available_width();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let track = Rect::from_min_size(ui.cursor().min, egui::vec2(tab_width, 28.0));
-            ui.painter().rect_filled(track, 7, palette.rail);
-            for (kind, label) in [
+        workspace::segments(
+            ui,
+            &mut self.kind,
+            &[
                 (WatermarkKind::Text, tr("Text", "文字")),
                 (WatermarkKind::Image, tr("Image", "图片")),
-            ] {
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(tab_width * 0.5, 28.0), egui::Sense::click());
-                if response.clicked() {
-                    self.kind = kind;
-                }
-                let selected = self.kind == kind;
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
-                        ui.is_enabled(),
-                        selected,
-                        label,
-                    )
-                });
-                let segment = rect.shrink(1.5);
-                if selected {
-                    let fill = if ui.visuals().dark_mode {
-                        palette.rule
-                    } else {
-                        Color32::WHITE
-                    };
-                    ui.painter().rect(
-                        segment,
-                        6,
-                        fill,
-                        egui::Stroke::new(0.5, palette.rule),
-                        egui::StrokeKind::Inside,
-                    );
-                } else if response.hovered() {
-                    ui.painter().rect_filled(segment, 6, palette.rail_hover);
-                }
-                if response.has_focus() {
-                    ui.painter().rect_stroke(
-                        segment,
-                        6,
-                        ui.visuals().selection.stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    label,
-                    egui::TextStyle::Button.resolve(ui.style()),
-                    palette.label,
-                );
-                response.on_hover_cursor(egui::CursorIcon::PointingHand);
-            }
-        });
+            ],
+            egui::vec2(ui.available_width(), 28.),
+        );
         ui.add_space(10.0);
         if previous_kind != self.kind {
             if let Some(preview) = &mut self.preview {
@@ -1199,16 +1156,7 @@ impl Form {
                 "PNG · JPG",
             )
         };
-        if !choose {
-            return;
-        }
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(tr("PNG or JPEG", "PNG 或 JPEG"), &["png", "jpg", "jpeg"])
-            .pick_file()
-        else {
-            return;
-        };
-        self.load_picture(&path);
+        self.choose_picture = choose;
     }
 
     pub(super) fn accept_dropped_picture(&mut self, paths: &[PathBuf]) {
@@ -1225,7 +1173,7 @@ impl Form {
         }
     }
 
-    fn load_picture(&mut self, path: &Path) {
+    pub(super) fn load_picture(&mut self, path: &Path) {
         match super::image_convert::decode(path) {
             Ok(image) => {
                 self.picture = Some(Picture {
@@ -1596,35 +1544,13 @@ impl ColorPicker {
         );
 
         ui.horizontal(|ui| {
-            for (format, label) in [(ColorFormat::Hex, "HEX"), (ColorFormat::Rgb, "RGB")] {
-                let selected = self.format == format;
-                let fill = if selected {
-                    palette.selected
-                } else {
-                    palette.action_background
-                };
-                let border = if selected {
-                    palette.selected_border
-                } else {
-                    palette.action_border
-                };
-                let ink = if selected {
-                    palette.accent
-                } else {
-                    palette.label
-                };
-                if ui
-                    .add(workspace::button_surface(
-                        egui::Button::new(egui::RichText::new(label).size(12.0).color(ink))
-                            .min_size(egui::vec2(40.0, 24.0)),
-                        fill,
-                        egui::Stroke::new(1.0, border),
-                    ))
-                    .clicked()
-                {
-                    self.format = format;
-                    self.refresh_values();
-                }
+            if workspace::segments(
+                ui,
+                &mut self.format,
+                &[(ColorFormat::Hex, "HEX"), (ColorFormat::Rgb, "RGB")],
+                egui::vec2(94., 24.),
+            ) {
+                self.refresh_values();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (rect, _) =

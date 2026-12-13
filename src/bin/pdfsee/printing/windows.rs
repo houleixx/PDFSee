@@ -20,10 +20,14 @@ pub(super) fn submit(
     dpi: u16,
     request: &Request,
     title: &str,
+    device: Option<Device>,
     progress: &Progress,
 ) -> Result<(), String> {
     progress.check()?;
-    let dc = Printer::choose()?;
+    let dc = match device {
+        Some(d) => d.create(request.paper, request.landscape, request.output)?,
+        None => Printer::choose()?,
+    };
     let geometry = dc.geometry()?;
     let title = title
         .encode_utf16()
@@ -45,15 +49,16 @@ pub(super) fn submit(
         printer: &dc,
         open: true,
     };
-    for &index in &request.pages {
+    for face in request.output.sequence(request.pages.len()) {
         progress.check()?;
         let raster = compose(
             source,
-            index,
+            request.output.face(&request.pages, face),
             geometry.sheet,
             geometry.area,
             dpi,
             request.options,
+            request.output,
         )?;
         progress.check()?;
         spool.page(&geometry, raster)?;
@@ -213,5 +218,317 @@ impl Drop for Spool<'_> {
         if self.open {
             unsafe { AbortDoc(self.printer.0) };
         }
+    }
+}
+
+use super::Paper;
+use crate::localization::tr;
+use pdfsee::print_layout::{Output, Sides};
+use windows_sys::Win32::{
+    Foundation::HANDLE,
+    Graphics::{
+        Gdi::*,
+        Printing::{
+            ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
+            PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_INFO_4W,
+        },
+    },
+    Storage::Xps::{DeviceCapabilitiesW, DC_COLORDEVICE, DC_DUPLEX, DC_PAPERS},
+};
+
+struct Queue(HANDLE);
+impl Drop for Queue {
+    fn drop(&mut self) {
+        unsafe {
+            ClosePrinter(self.0);
+        }
+    }
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn error() -> String {
+    std::io::Error::last_os_error().to_string()
+}
+
+pub fn printers() -> Result<Vec<String>, String> {
+    let mut bytes = 0;
+    let mut count = 0;
+    let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+    unsafe {
+        EnumPrintersW(
+            flags,
+            ptr::null(),
+            4,
+            ptr::null_mut(),
+            0,
+            &mut bytes,
+            &mut count,
+        );
+        if bytes == 0 {
+            return Ok(vec![]);
+        }
+        let mut buf = vec![0usize; (bytes as usize).div_ceil(mem::size_of::<usize>())];
+        if EnumPrintersW(
+            flags,
+            ptr::null(),
+            4,
+            buf.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+            &mut count,
+        ) == 0
+        {
+            return Err(error());
+        }
+        let mut names = Vec::new();
+        for p in std::slice::from_raw_parts(buf.as_ptr().cast::<PRINTER_INFO_4W>(), count as usize)
+        {
+            if p.pPrinterName.is_null() {
+                continue;
+            }
+            let mut len = 0;
+            while *p.pPrinterName.add(len) != 0 {
+                len += 1;
+            }
+            names.push(String::from_utf16_lossy(std::slice::from_raw_parts(
+                p.pPrinterName,
+                len,
+            )));
+        }
+        let mut n = 0;
+        GetDefaultPrinterW(ptr::null_mut(), &mut n);
+        let mut default = vec![0u16; n as usize];
+        if n > 0 && GetDefaultPrinterW(default.as_mut_ptr(), &mut n) != 0 {
+            let name = String::from_utf16_lossy(&default[..n as usize - 1]);
+            names.sort_by_key(|s| s != &name);
+        }
+        Ok(names)
+    }
+}
+
+impl Paper {
+    fn code(self) -> i16 {
+        (match self {
+            Self::A4 => DMPAPER_A4,
+            Self::Letter => DMPAPER_LETTER,
+            Self::A3 => DMPAPER_A3,
+            Self::A5 => DMPAPER_A5,
+            Self::B5 => DMPAPER_B5,
+        }) as i16
+    }
+}
+
+// Keep the driver's variable length private data after the public DEVMODEW.
+#[derive(Clone)]
+pub struct Device {
+    pub name: String,
+    pub duplex: bool,
+    pub color: bool,
+    pub papers: Vec<Paper>,
+    mode: Vec<u64>,
+}
+impl Device {
+    fn queue(name: &[u16]) -> Result<Queue, String> {
+        let mut h = ptr::null_mut();
+        if unsafe { OpenPrinterW(name.as_ptr(), &mut h, ptr::null()) } == 0 {
+            return Err(error());
+        }
+        Ok(Queue(h))
+    }
+    pub fn load(name: String) -> Result<Self, String> {
+        let w = wide(&name);
+        let h = Self::queue(&w)?;
+        let mut mode = Self::buffer(&w, &h)?;
+        unsafe {
+            if DocumentPropertiesW(
+                ptr::null_mut(),
+                h.0,
+                w.as_ptr(),
+                mode.as_mut_ptr().cast(),
+                ptr::null(),
+                DM_OUT_BUFFER,
+            ) != 1
+            {
+                return Err(error());
+            }
+            let cap = |id| {
+                DeviceCapabilitiesW(
+                    w.as_ptr(),
+                    ptr::null(),
+                    id,
+                    ptr::null_mut(),
+                    mode.as_ptr().cast(),
+                )
+            };
+            let n = cap(DC_PAPERS);
+            let mut papers = vec![];
+            if n > 0 {
+                let mut ids = vec![0u16; n as usize];
+                if DeviceCapabilitiesW(
+                    w.as_ptr(),
+                    ptr::null(),
+                    DC_PAPERS,
+                    ids.as_mut_ptr(),
+                    mode.as_ptr().cast(),
+                ) == n
+                {
+                    papers = Paper::ALL
+                        .into_iter()
+                        .filter(|p| ids.contains(&(p.code() as u16)))
+                        .collect();
+                }
+            } else {
+                papers = Paper::ALL.to_vec()
+            }
+            Ok(Self {
+                name,
+                duplex: cap(DC_DUPLEX) == 1,
+                color: cap(DC_COLORDEVICE) != 0,
+                papers,
+                mode,
+            })
+        }
+    }
+    fn buffer(name: &[u16], h: &Queue) -> Result<Vec<u64>, String> {
+        let bytes = unsafe {
+            DocumentPropertiesW(
+                ptr::null_mut(),
+                h.0,
+                name.as_ptr(),
+                ptr::null_mut(),
+                ptr::null(),
+                0,
+            )
+        };
+        if bytes < mem::size_of::<DEVMODEW>() as i32 {
+            return Err(tr("Invalid printer settings", "无法读取打印机设置").into());
+        }
+        Ok(vec![0; (bytes as usize).div_ceil(8)])
+    }
+    fn configure(
+        &self,
+        paper: Paper,
+        landscape: bool,
+        out: Output,
+        prompt: bool,
+    ) -> Result<Option<Vec<u64>>, String> {
+        let name = wide(&self.name);
+        let h = Self::queue(&name)?;
+        let mut result = Self::buffer(&name, &h)?;
+        if result.len() != self.mode.len() {
+            return Err(tr("Refresh printer list", "驱动已变化，请刷新打印机列表").into());
+        }
+        let mut input = self.mode.clone();
+        unsafe {
+            let d = &mut *input.as_mut_ptr().cast::<DEVMODEW>();
+            d.dmFields &= !(DM_PAPERWIDTH | DM_PAPERLENGTH | DM_FORMNAME);
+            d.dmFields |= DM_PAPERSIZE | DM_ORIENTATION | DM_COPIES;
+            let spec = &mut d.Anonymous1.Anonymous1;
+            spec.dmPaperSize = paper.code();
+            spec.dmOrientation = if landscape { 2 } else { 1 };
+            spec.dmCopies = 1;
+            if self.duplex {
+                d.dmFields |= DM_DUPLEX;
+                d.dmDuplex = match out.sides {
+                    Sides::Long => DMDUP_VERTICAL,
+                    Sides::Short => DMDUP_HORIZONTAL,
+                    _ => DMDUP_SIMPLEX,
+                };
+            }
+            if self.color {
+                d.dmFields |= DM_COLOR;
+                d.dmColor = if out.gray {
+                    DMCOLOR_MONOCHROME
+                } else {
+                    DMCOLOR_COLOR
+                };
+            }
+            let flags = DM_IN_BUFFER | DM_OUT_BUFFER | if prompt { DM_IN_PROMPT } else { 0 };
+            match DocumentPropertiesW(
+                ptr::null_mut(),
+                h.0,
+                name.as_ptr(),
+                result.as_mut_ptr().cast(),
+                d,
+                flags,
+            ) {
+                1 => {
+                    let accepted = &*result.as_ptr().cast::<DEVMODEW>();
+                    if !prompt && self.duplex && accepted.dmDuplex != d.dmDuplex {
+                        return Err(tr(
+                            "Duplex setting rejected by driver",
+                            "驱动未接受所选双面方式，请检查打印机属性",
+                        )
+                        .into());
+                    }
+                    Ok(Some(result))
+                }
+                2 if prompt => Ok(None),
+                _ => Err(error()),
+            }
+        }
+    }
+    pub fn properties(
+        &mut self,
+        paper: &mut Paper,
+        landscape: &mut bool,
+        out: &mut Output,
+    ) -> Result<(), String> {
+        if let Some(mode) = self.configure(*paper, *landscape, *out, true)? {
+            unsafe {
+                let d = &*mode.as_ptr().cast::<DEVMODEW>();
+                if let Some(p) = self
+                    .papers
+                    .iter()
+                    .find(|p| p.code() == d.Anonymous1.Anonymous1.dmPaperSize)
+                {
+                    *paper = *p;
+                }
+                *landscape = d.Anonymous1.Anonymous1.dmOrientation == 2;
+                out.gray = !self.color || d.dmColor == DMCOLOR_MONOCHROME;
+                if self.duplex {
+                    out.sides = match d.dmDuplex {
+                        DMDUP_VERTICAL => Sides::Long,
+                        DMDUP_HORIZONTAL => Sides::Short,
+                        _ => Sides::Single,
+                    };
+                }
+            }
+            self.mode = mode;
+        }
+        Ok(())
+    }
+    fn create(&self, paper: Paper, landscape: bool, out: Output) -> Result<Printer, String> {
+        let mode = self
+            .configure(paper, landscape, out, false)?
+            .ok_or_else(error)?;
+        let dc = unsafe {
+            CreateDCW(
+                wide("WINSPOOL").as_ptr(),
+                wide(&self.name).as_ptr(),
+                ptr::null(),
+                mode.as_ptr().cast(),
+            )
+        };
+        if dc.is_null() {
+            return Err(error());
+        }
+        let printer = Printer(dc);
+        let actual = printer.geometry()?.sheet;
+        let expected = paper.size(landscape);
+        if (actual.width - expected.width).abs() > 5.
+            || (actual.height - expected.height).abs() > 5.
+        {
+            return Err(tr(
+                "Paper size or orientation rejected by driver",
+                "打印机不支持当前纸张或方向，请更改设置或使用系统打印",
+            )
+            .into());
+        }
+        Ok(printer)
+    }
+    pub fn printable(&self, paper: Paper, landscape: bool, out: Output) -> Result<Rect, String> {
+        Ok(self.create(paper, landscape, out)?.geometry()?.area)
     }
 }

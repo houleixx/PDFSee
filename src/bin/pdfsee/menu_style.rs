@@ -1,6 +1,56 @@
 use super::workspace::{self, Palette};
 use eframe::egui::{self, Color32, Stroke, Ui, WidgetText};
 
+#[derive(Clone, Copy)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub struct MenuLayout {
+    bar: f32,
+    title_separator: bool,
+    row: f32,
+}
+
+impl MenuLayout {
+    const STANDARD: Self = Self {
+        bar: 30.,
+        row: 30.,
+        title_separator: false,
+    };
+    #[cfg(any(target_os = "linux", test))]
+    const DDE: Self = Self {
+        bar: 36.,
+        row: 32.,
+        title_separator: true,
+    };
+
+    #[cfg(any(windows, target_os = "linux", test))]
+    pub fn show_bar(self, ctx: &egui::Context, palette: &Palette, contents: impl FnOnce(&mut Ui)) {
+        let frame = palette.frame(palette.paper, 6, 3);
+        egui::TopBottomPanel::top("desktop-menu-bar")
+            .exact_height(self.bar)
+            .frame(frame)
+            .show(ctx, |ui| {
+                if self.title_separator {
+                    let bounds = ui.max_rect() + frame.inner_margin;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(bounds.min, egui::vec2(bounds.width(), 1.)),
+                        0,
+                        palette.rule,
+                    );
+                }
+                ui.spacing_mut().interact_size.y = ui.available_height();
+                contents(ui);
+            });
+    }
+
+    pub fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        if crate::linux_desktop::is_dde() {
+            return Self::DDE;
+        }
+        Self::STANDARD
+    }
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 pub fn bar(ui: &mut Ui, palette: &Palette) {
     let style = ui.style_mut();
@@ -71,7 +121,7 @@ pub fn popup<R>(context: &egui::Context, show: impl FnOnce() -> R) -> R {
 pub fn rows(ui: &mut Ui) {
     let palette = Palette::new(ui.ctx());
     let style = ui.style_mut();
-    style.spacing.interact_size.y = 30.0;
+    style.spacing.interact_size.y = MenuLayout::current().row;
     style.spacing.item_spacing = egui::vec2(9.0, 2.0);
     style.spacing.icon_spacing = 9.0;
     style.spacing.button_padding = egui::vec2(8.0, 3.0);
@@ -183,6 +233,28 @@ pub fn submenu<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_menu_hit_areas_fit_the_bar() {
+        for (size, hit_height) in [(MenuLayout::STANDARD, 24.), (MenuLayout::DDE, 30.)] {
+            let ctx = egui::Context::default();
+            let output = ctx.run(Default::default(), |ctx| {
+                size.show_bar(ctx, &Palette::new(ctx), |ui| {
+                    egui::menu::bar(ui, |ui| {
+                        let item = ui.menu_button("File", |_| {});
+                        assert_eq!(item.response.rect.height(), hit_height);
+                        assert!(ui.clip_rect().contains_rect(item.response.rect));
+                    });
+                });
+                assert_eq!(ctx.available_rect().top(), size.bar);
+            });
+            let has_rule = output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r) if r.rect.top() == 0. && r.rect.height() == 1.
+                    && r.rect.width() == ctx.screen_rect().width() && r.fill == Palette::new(&ctx).rule
+            ));
+            assert_eq!(has_rule, size.title_separator);
+        }
+    }
 
     #[test]
     fn expanded_bar_item_uses_the_theme_selection_color() {

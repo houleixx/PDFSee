@@ -1,5 +1,5 @@
 use super::{message, Request};
-use crate::localization::tr;
+use crate::{localization::tr, workspace};
 use eframe::egui;
 use pdfsee::child_process::Process;
 use std::{
@@ -60,52 +60,74 @@ impl QueuePicker {
 
         let default = tr("System default", "系统默认");
         let mut refresh = false;
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_label(tr("Printer", "打印机"))
-                .icon(|ui, rect, visuals, is_open, _| {
-                    crate::workspace::paint_combo_arrow(ui, rect, visuals, is_open, 4.0);
-                })
-                .selected_text(if queue.is_empty() {
-                    default
-                } else {
-                    queue.as_str()
-                })
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(queue.is_empty() && !self.manual, default)
-                        .clicked()
-                    {
-                        queue.clear();
-                        self.manual = false;
-                    }
-                    if let QueueState::Ready(Ok(queues)) = &self.state {
-                        for name in queues {
-                            if ui
-                                .selectable_label(queue == name && !self.manual, name)
-                                .clicked()
-                            {
-                                queue.clone_from(name);
-                                self.manual = false;
-                            }
-                        }
-                    }
-                    if ui
-                        .selectable_label(self.manual, tr("Enter queue name…", "输入队列名称…"))
-                        .clicked()
-                    {
-                        self.manual = true;
-                    }
-                });
-            refresh = ui
-                .add_enabled(
-                    !matches!(self.state, QueueState::Loading(_)),
-                    egui::Button::new(tr("Refresh", "刷新")),
-                )
-                .clicked();
+        let palette = workspace::Palette::new(ui.ctx());
+        ui.spacing_mut().interact_size.y = 33.;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("Print", "打印")).strong().size(23.));
             if matches!(self.state, QueueState::Loading(_)) {
                 ui.spinner();
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                refresh = ui
+                    .add_enabled(
+                        !matches!(self.state, QueueState::Loading(_)),
+                        egui::Button::new(
+                            egui::RichText::new(tr("Refresh printers", "刷新打印机"))
+                                .color(palette.accent),
+                        )
+                        .frame(false),
+                    )
+                    .clicked();
+            });
         });
+        ui.spacing_mut().interact_size.y = 36.;
+        ui.add_space(2.);
+        let origin = ui.next_widget_position();
+        let manual = tr("Enter queue name…", "输入队列名称…");
+        let label = if self.manual {
+            manual
+        } else if queue.is_empty() {
+            default
+        } else {
+            queue.as_str()
+        };
+        workspace::print_dropdown(
+            ui,
+            "print-queue",
+            label.to_owned(),
+            |ui| {
+                if ui
+                    .selectable_label(queue.is_empty() && !self.manual, default)
+                    .clicked()
+                {
+                    queue.clear();
+                    self.manual = false;
+                }
+                if let QueueState::Ready(Ok(queues)) = &self.state {
+                    for name in queues {
+                        if ui
+                            .selectable_label(queue == name && !self.manual, name)
+                            .clicked()
+                        {
+                            queue.clone_from(name);
+                            self.manual = false;
+                        }
+                    }
+                }
+                if ui.selectable_label(self.manual, manual).clicked() {
+                    self.manual = true;
+                }
+            },
+            43.,
+            41.,
+        );
+        let icon = workspace::texture(ui.ctx(), workspace::toolbar_icon!("printer"));
+        ui.painter().image(
+            icon.id(),
+            egui::Rect::from_min_size(origin + egui::vec2(13., 13.), egui::Vec2::splat(17.)),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+            palette.label,
+        );
         if self.manual {
             ui.add(
                 egui::TextEdit::singleline(queue).hint_text(tr("CUPS queue name", "CUPS 队列名称")),
@@ -235,6 +257,15 @@ fn submit_with(
     if request.landscape {
         command.args(["-o", "orientation-requested=4"]);
     }
+    use pdfsee::print_layout::Sides;
+    command.args([
+        "-o",
+        match request.output.sides {
+            Sides::Long => "sides=two-sided-long-edge",
+            Sides::Short => "sides=two-sided-short-edge",
+            _ => "sides=one-sided",
+        },
+    ]);
     command
         .args(["-o", "print-scaling=none", "--"])
         .arg(path)
@@ -322,6 +353,9 @@ test "$7" = -o
 test "$8" = 'orientation-requested=4'
 test "$9" = -o
 shift 9
+test "$1" = 'sides=one-sided'
+test "$2" = -o
+shift 2
 test "$1" = 'print-scaling=none'
 test "$2" = --
 shift 2
@@ -334,6 +368,7 @@ grep -q '^%PDF-' "$1"
         std::fs::write(&output, b"%PDF-test").unwrap();
         let request = Request {
             pages: vec![0],
+            output: Default::default(),
             paper: Paper::Letter,
             landscape: true,
             options: Options::default(),

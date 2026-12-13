@@ -90,3 +90,173 @@ pub fn layout(page: Size, sheet: Size, options: Options) -> Layout {
         scale,
     }
 }
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Parity {
+    #[default]
+    All,
+    Odd,
+    Even,
+}
+
+pub fn filter_pages(pages: &mut Vec<usize>, parity: Parity, reverse: bool) {
+    // PDF indices are zero based. Filter on original page numbers, not range positions.
+    pages.retain(|i| match parity {
+        Parity::All => true,
+        Parity::Odd => i % 2 == 0,
+        Parity::Even => i % 2 == 1,
+    });
+    if reverse {
+        pages.reverse();
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Sides {
+    #[default]
+    Single,
+    Long,
+    Short,
+    Manual,
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Pass {
+    #[default]
+    Both,
+    Front,
+    Back {
+        reverse: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Output {
+    pub per_side: usize,
+    pub copies: usize,
+    pub collate: bool,
+    pub gray: bool,
+    pub sides: Sides,
+    pub pass: Pass,
+}
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            per_side: 1,
+            copies: 1,
+            collate: true,
+            gray: false,
+            sides: Sides::Single,
+            pass: Pass::Both,
+        }
+    }
+}
+impl Output {
+    pub fn faces(self, len: usize) -> usize {
+        len.div_ceil(self.per_side)
+    }
+    pub fn sheets(self, len: usize) -> usize {
+        self.faces(len)
+            .div_ceil(if self.sides == Sides::Single { 1 } else { 2 })
+            * self.copies
+    }
+    pub fn face(self, pages: &[usize], i: usize) -> &[usize] {
+        let start = (i * self.per_side).min(pages.len());
+        &pages[start..(start + self.per_side).min(pages.len())]
+    }
+    // Order physical sheets first so uncollated duplex never pairs two fronts.
+    // Pad missing backs between copies to keep subsequent fronts aligned.
+    pub fn order(self, len: usize) -> impl DoubleEndedIterator<Item = usize> {
+        let duplex = self.sides != Sides::Single;
+        let count = self.sheets(len);
+        let faces = self.faces(len);
+        (0..count).flat_map(move |i| {
+            let index = if self.collate {
+                i % (count / self.copies)
+            } else {
+                i / self.copies
+            };
+            let front = if duplex { index * 2 } else { index };
+            let pair = match self.pass {
+                Pass::Both => [
+                    Some(front),
+                    (duplex && (front + 1 < faces || i + 1 < count)).then_some(front + 1),
+                ],
+                Pass::Front => [Some(front), None],
+                Pass::Back { .. } => [(front + 1 < faces).then_some(front + 1), None],
+            };
+            pair.into_iter().flatten()
+        })
+    }
+    pub fn sequence(self, len: usize) -> impl Iterator<Item = usize> {
+        let mut order = self.order(len);
+        std::iter::from_fn(move || {
+            if self.pass == (Pass::Back { reverse: true }) {
+                order.next_back()
+            } else {
+                order.next()
+            }
+        })
+    }
+}
+
+/// Use a stable grid even for a partially populated last side or mixed page sizes.
+pub fn slots(area: Rect, n: usize) -> Vec<Rect> {
+    if n == 1 {
+        return vec![area];
+    }
+    let (mut cols, mut rows) = match n {
+        2 => (1, 2),
+        4 => (2, 2),
+        6 => (2, 3),
+        9 => (3, 3),
+        _ => unreachable!(),
+    };
+    if area.size.width > area.size.height {
+        std::mem::swap(&mut cols, &mut rows)
+    }
+    let gap = 6.;
+    let w = (area.size.width + gap) / cols as f64;
+    let h = (area.size.height + gap) / rows as f64;
+    (0..n)
+        .map(|i| Rect {
+            x: area.x + (i % cols) as f64 * w,
+            y: area.y + (rows - 1 - i / cols) as f64 * h,
+            size: Size {
+                width: w - gap,
+                height: h - gap,
+            },
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    #[test]
+    fn original_numbers() {
+        let mut p = crate::pages::parse("6-2, 3, 1", 6).unwrap();
+        filter_pages(&mut p, Parity::Odd, true);
+        assert_eq!(p, [0, 2, 2, 4]);
+        filter_pages(&mut p, Parity::Even, false);
+        assert!(p.is_empty());
+    }
+    #[test]
+    fn duplex_copies_and_manual() {
+        let mut o = Output {
+            sides: Sides::Long,
+            per_side: 2,
+            copies: 2,
+            ..Default::default()
+        };
+        assert_eq!(o.sheets(5), 4);
+        assert_eq!(o.sequence(5).collect::<Vec<_>>(), [0, 1, 2, 3, 0, 1, 2]);
+        o.collate = false;
+        assert_eq!(o.sequence(5).collect::<Vec<_>>(), [0, 1, 0, 1, 2, 3, 2]);
+        o.sides = Sides::Manual;
+        o.pass = Pass::Front;
+        assert_eq!(o.sequence(5).collect::<Vec<_>>(), [0, 0, 2, 2]);
+        o.pass = Pass::Back { reverse: true };
+        assert_eq!(o.sequence(10).collect::<Vec<_>>(), [3, 3, 1, 1]);
+        assert_eq!(o.sequence(1).count(), 0);
+    }
+}

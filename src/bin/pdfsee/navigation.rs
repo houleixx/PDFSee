@@ -171,36 +171,12 @@ impl Navigation {
         page: u16,
         orientation: Orientation,
     ) -> Option<Action> {
-        let palette = super::workspace::Palette::new(ui.ctx());
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
-            for (active, title) in [(false, tr("Pages", "页面")), (true, tr("Contents", "目录"))]
-            {
-                let selected = self.show_bookmarks == active;
-                let ink = if selected {
-                    palette.accent
-                } else {
-                    palette.secondary_label
-                };
-                let text = egui::RichText::new(title).size(13.0).color(ink);
-                let fill = if selected {
-                    palette.selected
-                } else {
-                    palette.panel
-                };
-                let button = egui::Button::new(text).min_size(egui::vec2(width, 26.0));
-                if ui
-                    .add(super::workspace::button_surface(
-                        button,
-                        fill,
-                        egui::Stroke::NONE,
-                    ))
-                    .clicked()
-                {
-                    self.show_bookmarks = active;
-                }
-            }
-        });
+        super::workspace::segments(
+            ui,
+            &mut self.show_bookmarks,
+            &[(false, tr("Pages", "页面")), (true, tr("Contents", "目录"))],
+            egui::vec2(ui.available_width(), 26.),
+        );
         ui.separator();
         if self.show_bookmarks {
             self.show_bookmarks(ui, document, page).map(Action::Jump)

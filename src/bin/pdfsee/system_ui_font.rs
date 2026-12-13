@@ -56,16 +56,14 @@ fn system_faces() -> (Option<egui::FontData>, Option<egui::FontData>) {
     let configured = std::env::var("XDG_CURRENT_DESKTOP")
         .ok()
         .and_then(|desktop| {
-            if desktop
-                .split(':')
-                .any(|name| name.eq_ignore_ascii_case("Deepin") || name.eq_ignore_ascii_case("DDE"))
-            {
-                desktop_font_setting("com.deepin.dde.appearance", "font-standard")
+            if crate::linux_desktop::is_deepin(&desktop) {
+                crate::linux_desktop::setting("com.deepin.dde.appearance", "font-standard")
             } else if desktop
                 .split(':')
                 .any(|name| name.eq_ignore_ascii_case("GNOME"))
             {
-                let name = desktop_font_setting("org.gnome.desktop.interface", "font-name")?;
+                let name =
+                    crate::linux_desktop::setting("org.gnome.desktop.interface", "font-name")?;
                 // GNOME stores a point size after the font family.
                 Some(match name.rsplit_once(' ') {
                     Some((family, size)) if size.parse::<f32>().is_ok() => family.to_owned(),
@@ -85,20 +83,6 @@ fn system_faces() -> (Option<egui::FontData>, Option<egui::FontData>) {
         })
         .and_then(|face| read_face(&face.file, face.index));
     (read_face(&regular.file, regular.index), emphasis)
-}
-
-#[cfg(target_os = "linux")]
-fn desktop_font_setting(schema: &str, key: &str) -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/gsettings")
-        .args(["get", schema, key])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let value = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .trim_matches('\'');
-    (!value.is_empty()).then(|| value.to_owned())
 }
 
 #[cfg(target_os = "linux")]

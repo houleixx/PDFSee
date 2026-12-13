@@ -78,6 +78,39 @@ impl Palette {
 
 pub(super) const DIALOG_BACKDROP: Color32 = Color32::from_black_alpha(77);
 
+pub(super) fn dialog_close(ui: &mut Ui, close_center: egui::Pos2, palette: &Palette) -> bool {
+    let close_rect = egui::Rect::from_center_size(close_center, egui::Vec2::splat(28.0));
+    let label = tr("Close dialog", "关闭对话框");
+    let close = ui.interact(
+        close_rect,
+        ui.id().with("dialog-close"),
+        egui::Sense::click(),
+    );
+    close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let active = close.hovered() || close.has_focus() || close.is_pointer_button_down_on();
+    if active {
+        ui.painter().rect_filled(close_rect, 6, palette.rail_hover);
+    }
+    let stroke = egui::Stroke::new(
+        1.35,
+        if active {
+            palette.label
+        } else {
+            palette.secondary_label
+        },
+    );
+    for dy in [-4.0, 4.0] {
+        ui.painter().line_segment(
+            [
+                close_center + egui::vec2(-4.0, dy),
+                close_center + egui::vec2(4.0, -dy),
+            ],
+            stroke,
+        );
+    }
+    close.on_hover_text(label).clicked()
+}
+
 pub(super) fn dialog_card(context: &egui::Context, id: &'static str) -> egui::Modal {
     let palette = Palette::new(context);
     let frame = Frame::popup(&context.style())
@@ -125,7 +158,12 @@ macro_rules! rail_icon {
 
 macro_rules! toolbar_icon {
     ($name:literal) => {
-        include_bytes!(concat!("../../../resources/icons/toolbar/", $name, ".png"))
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/resources/icons/toolbar/",
+            $name,
+            ".png"
+        ))
     };
 }
 
@@ -1160,6 +1198,92 @@ pub fn reader_field_style(ui: &mut Ui) {
     }
 }
 
+// egui positions popups globally but normally takes their width from local
+// coordinates. Project the field width too, so both edges stay aligned.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+pub(crate) fn print_dropdown(
+    ui: &mut Ui,
+    id: &str,
+    label: String,
+    options: impl FnOnce(&mut Ui),
+    height: f32,
+    inset: f32,
+) {
+    let popup = ui.make_persistent_id(id);
+    let (rect, mut response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), &label)
+    });
+    if response.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    let open = ui.memory(|m| m.is_popup_open(popup));
+    let visuals = ui.style().interact(&response);
+    let ink = ui.visuals().text_color();
+    ui.painter().rect(
+        rect,
+        6,
+        visuals.weak_bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let text = egui::WidgetText::from(label).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        rect.width() - inset - 38.,
+        egui::FontId::proportional(if height > 36. { 15. } else { 14. }),
+    );
+    ui.painter().galley(
+        rect.left_center() + egui::vec2(inset, -text.size().y / 2.),
+        text,
+        ink,
+    );
+    paint_combo_arrow(
+        ui,
+        egui::Rect::from_center_size(
+            rect.right_center() - egui::vec2(20., 0.),
+            egui::Vec2::splat(16.),
+        ),
+        visuals,
+        open,
+        5.,
+    );
+    if !open {
+        return;
+    }
+    let transform = ui
+        .ctx()
+        .layer_transform_to_global(ui.layer_id())
+        .unwrap_or_default();
+    let global = transform * rect;
+    response.rect.set_width(global.width());
+    let screen = ui.ctx().screen_rect();
+    let above = global.top() - screen.top();
+    let below = screen.bottom() - global.bottom();
+    let side = if below < 210. && above > below {
+        egui::AboveOrBelow::Above
+    } else {
+        egui::AboveOrBelow::Below
+    };
+    egui::popup::popup_above_or_below_widget(
+        ui,
+        popup,
+        &response,
+        side,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            ui.spacing_mut().interact_size.y = 28.;
+            egui::ScrollArea::vertical()
+                .max_height((above.max(below) - 20.).min(250.))
+                .show(ui, options);
+        },
+    );
+}
+
 pub fn field_combo(
     ui: &mut Ui,
     id: &'static str,
@@ -1352,6 +1476,82 @@ pub fn form_button(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> bool 
         response.clicked()
     })
     .inner
+}
+
+/// Mutually exclusive choices share one outline and one divider per boundary.
+pub fn segments<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    choices: &[(T, &str)],
+    size: Vec2,
+) -> bool {
+    let palette = Palette::new(ui.ctx());
+    let (outer, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let old = *value;
+    let width = outer.width() / choices.len() as f32;
+    for (i, &(choice, label)) in choices.iter().enumerate() {
+        let rect = egui::Rect::from_min_size(
+            outer.min + egui::vec2(width * i as f32, 0.),
+            egui::vec2(width, size.y),
+        );
+        let response = ui
+            .interact(rect, ui.next_auto_id().with(i), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            *value = choice;
+        }
+        let selected = choice == *value;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                selected,
+                label,
+            )
+        });
+        let painter = ui.painter().with_clip_rect(rect);
+        let fill = if selected {
+            palette.selected
+        } else if response.hovered() {
+            palette.rail_hover
+        } else {
+            palette.action_background
+        };
+        painter.rect_filled(outer, 6, fill);
+        let ink = if selected {
+            palette.accent
+        } else {
+            palette.label
+        };
+        let font = egui::FontId::proportional(if size.y >= 35. { 14. } else { 13. });
+        let text = painter.layout_no_wrap(label.to_owned(), font, ink);
+        if text.size().x > width - 4. {
+            response.clone().on_hover_text(label);
+        }
+        painter.galley(rect.center() - text.size() * 0.5, text, ink);
+        if response.has_focus() && !response.hovered() {
+            painter.rect_stroke(
+                rect.shrink(2.),
+                3,
+                Stroke::new(1., palette.secondary_label),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    for i in 1..choices.len() {
+        ui.painter().vline(
+            outer.left() + width * i as f32,
+            outer.y_range(),
+            Stroke::new(1., palette.rule),
+        );
+    }
+    ui.painter().rect_stroke(
+        outer,
+        6,
+        Stroke::new(1., palette.action_border),
+        StrokeKind::Inside,
+    );
+    old != *value
 }
 
 #[cfg(test)]

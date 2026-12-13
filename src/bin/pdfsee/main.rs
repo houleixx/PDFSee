@@ -8,9 +8,15 @@ mod association;
 mod background;
 mod batch_export;
 mod compress_pdf;
+#[cfg(target_os = "linux")]
+#[path = "platform/dde_caption.rs"]
+mod dde_caption;
 mod editing;
 mod highlight;
 mod image_convert;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux_desktop.rs"]
+mod linux_desktop;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux_update.rs"]
 mod linux_update;
