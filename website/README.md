@@ -21,7 +21,7 @@ website/
     index.html                  # 英文首页
   404.html                      # 404 页面（双语）
   assets/
-    styles-4ae5c48a.css         # 样式表
+    styles-569125d9.css         # 样式表
     language-d8e2f1a3.js        # 语言检测脚本
     brand-mark-e2934915.png     # 品牌图标（导航和页脚）
     related-picsee-702c6ce4.png  # 相关产品图标
