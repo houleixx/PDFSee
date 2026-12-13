@@ -4,7 +4,7 @@ mod editor;
 mod font;
 mod storage;
 use crate::localization::tr;
-pub use editor::{tool_button, Editor, Outcome};
+pub use editor::{Editor, Outcome};
 use eframe::egui::{self, Color32, FontFamily, FontId, Vec2};
 use serde::{Deserialize, Serialize};
 pub use storage::{find, write, Change};

@@ -2,27 +2,6 @@ use super::*;
 use crate::workspace::{self, Palette};
 use egui::{pos2, vec2, Align, Context, Rect, RichText, Sense, Stroke, Ui};
 
-pub fn tool_button(ui: &mut Ui, active: bool) -> egui::Response {
-    let p = Palette::new(ui.ctx());
-    let r = button(ui, &p, "", active, 27.);
-    let c = r.rect.center();
-    let s = Stroke::new(
-        1.6,
-        if active {
-            p.icon_accent
-        } else {
-            ui.visuals().text_color()
-        },
-    );
-    let at = |x, y| c + vec2(x, y);
-    ui.painter().add(egui::Shape::line(
-        vec![at(-5., -3.), at(-5., -6.), at(5., -6.), at(5., -3.)],
-        s,
-    ));
-    ui.painter().line_segment([at(0., -6.), at(0., 6.)], s);
-    ui.painter().line_segment([at(-2.5, 6.), at(2.5, 6.)], s);
-    r.on_hover_text(tr("Add text", "添加文字"))
-}
 fn button(ui: &mut Ui, p: &Palette, label: &str, on: bool, width: f32) -> egui::Response {
     let mut text = RichText::new(label)
         .color(if on { p.icon_accent } else { p.label })

@@ -4700,8 +4700,13 @@ impl eframe::App for Reader<'_> {
                                 let tool = self.documents[index].page_tool;
                                 Self::reader_divider(ui, &palette);
                                 let active = matches!(tool, Some(editing::PageTool::AddText));
-                                if text_box::tool_button(ui, active || self.text_editor.is_some())
-                                    .clicked()
+                                if workspace::toggle_control(
+                                    ui,
+                                    toolbar_icon!("type"),
+                                    tr("Add text", "添加文字"),
+                                    active || self.text_editor.is_some(),
+                                )
+                                .clicked()
                                 {
                                     let open = &mut self.documents[index];
                                     open.selection.clear();
