@@ -56,6 +56,8 @@ pub(super) enum MenuCommand {
     CheckForUpdates,
     Language(Language),
     AddWatermark,
+    Feedback,
+    ToggleSidebar,
 }
 
 const MENU_COMMANDS: &[MenuCommand] = &[
@@ -79,6 +81,8 @@ const MENU_COMMANDS: &[MenuCommand] = &[
     MenuCommand::Reader(Action::SetPassword),
     MenuCommand::Reader(Action::RemovePassword),
     MenuCommand::AddWatermark,
+    MenuCommand::Feedback,
+    MenuCommand::ToggleSidebar,
 ];
 
 pub(super) fn take_commands() -> Vec<MenuCommand> {
@@ -129,6 +133,7 @@ pub(super) struct Registration {
     menu_installed: Cell<bool>,
     password_item: Cell<Id>,
     remove_password_item: Cell<Id>,
+    sidebar_item: Cell<Id>,
 }
 
 impl Registration {
@@ -160,6 +165,7 @@ impl Registration {
                 menu_installed: Cell::new(false),
                 password_item: Cell::new(std::ptr::null_mut()),
                 remove_password_item: Cell::new(std::ptr::null_mut()),
+                sidebar_item: Cell::new(std::ptr::null_mut()),
             }
         }
     }
@@ -174,7 +180,17 @@ impl Registration {
         }
     }
 
-    pub(super) fn install_menu(&self, language: &Preference) {
+    pub(super) fn update_sidebar_menu(&self, visible: bool) {
+        let item = self.sidebar_item.get();
+        if !item.is_null() {
+            // The View menu owns the item until the next menu rebuild.
+            unsafe {
+                let _: () = msg_send![item, setState:isize::from(visible)];
+            }
+        }
+    }
+
+    pub(super) fn install_menu(&self, language: &Preference, sidebar_visible: bool) {
         unsafe {
             let app: Id = msg_send![class!(NSApplication), sharedApplication];
             let main: Id = msg_send![app, mainMenu];
@@ -278,6 +294,12 @@ impl Registration {
                 let state = isize::from(selection == Some(language));
                 let _: () = msg_send![item, setState:state];
             }
+            let separator: Id = msg_send![class!(NSMenuItem), separatorItem];
+            let _: () = msg_send![view, addItem:separator];
+            self.sidebar_item
+                .set(add(view, tr("Show Sidebar", "显示侧边栏"), "", 21));
+            self.update_sidebar_menu(sidebar_visible);
+
             let window = submenu(main, tr("Window", "窗口"));
             let minimize = menu_item(tr("Minimize", "最小化"), "m", sel!(performMiniaturize:));
             let _: () = msg_send![window, addItem:minimize];
@@ -290,6 +312,10 @@ impl Registration {
                 msg_send![fullscreen, setKeyEquivalentModifierMask:(1usize << 18) | (1usize << 20)];
             let _: () = msg_send![window, addItem:fullscreen];
             let _: () = msg_send![app, setWindowsMenu:window];
+
+            let help = submenu(main, tr("Help", "帮助"));
+            add(help, tr("Feedback", "反馈"), "", 20);
+            let _: () = msg_send![app, setHelpMenu:help];
         }
     }
 }
@@ -360,5 +386,21 @@ pub(super) fn prefers_chinese() -> bool {
                 .is_ok_and(super::localization::is_chinese);
         let _: () = msg_send![pool, drain];
         chinese
+    }
+}
+
+// Font assets can move between macOS releases. Ask AppKit for the active collection.
+pub(super) fn pingfang_path() -> Option<PathBuf> {
+    #[link(name = "CoreText", kind = "framework")]
+    extern "C" {
+        static kCTFontURLAttribute: Id;
+    }
+    unsafe {
+        let font: Id =
+            msg_send![class!(NSFont),fontWithName:ns_string("PingFangSC-Regular") size:14.0f64];
+        let descriptor: Id = msg_send![font, fontDescriptor];
+        let url: Id = msg_send![descriptor,objectForKey:kCTFontURLAttribute];
+        let path: *const c_char = msg_send![url, fileSystemRepresentation];
+        (!path.is_null()).then(|| PathBuf::from(OsStr::from_bytes(CStr::from_ptr(path).to_bytes())))
     }
 }

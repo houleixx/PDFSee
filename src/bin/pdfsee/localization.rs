@@ -290,6 +290,12 @@ pub fn install_fonts(context: &egui::Context) {
         .families
         .insert(egui::FontFamily::Name("ui-bold".into()), family);
     super::system_ui_font::install(&mut fonts);
+    for name in ["text-serif", "text-system", "text-arial", "text-sans"] {
+        fonts.families.insert(
+            egui::FontFamily::Name(name.into()),
+            fonts.families[&egui::FontFamily::Name("dialog-body".into())].clone(),
+        );
+    }
     context.set_fonts(fonts);
 }
 

@@ -442,6 +442,7 @@ impl EditAction {
 
 #[derive(Clone, Copy)]
 pub enum PageTool {
+    AddText,
     AddNote,
     MoveNote(usize),
     HighlightArea {
@@ -487,7 +488,7 @@ impl PageTool {
 
     pub fn instruction(self) -> Option<&'static str> {
         match self {
-            Self::AddNote | Self::HighlightText { .. } => None,
+            Self::AddText | Self::AddNote | Self::HighlightText { .. } => None,
             Self::MoveNote(_) => Some(tr(
                 "Click the new location for the note",
                 "点击便签的新位置",

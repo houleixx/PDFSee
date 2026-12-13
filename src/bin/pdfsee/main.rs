@@ -37,6 +37,7 @@ mod search;
 mod selection;
 mod shortcuts;
 mod system_ui_font;
+mod text_box;
 mod update_download;
 mod updates;
 mod watermark;

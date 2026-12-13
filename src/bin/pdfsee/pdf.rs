@@ -146,6 +146,25 @@ impl<'engine> Document<'engine> {
         &self.0
     }
 
+    pub fn text_matrix(
+        &self,
+        index: u16,
+        view: crate::page_view::PageView,
+        size: eframe::egui::Vec2,
+    ) -> Result<[f32; 6], String> {
+        let page = self.0.pages().get(index.into()).map_err(message)?;
+        let config = reader_render_config();
+        let map = |at| {
+            let (x, y) = view.pixel_at(at);
+            page.pixels_to_points(x, y, &config)
+                .map(|(x, y)| eframe::egui::vec2(x.value, y.value))
+                .map_err(message)
+        };
+        let origin = map(view.rect.min)?;
+        let x = (map(view.rect.right_top())? - origin) / size.x;
+        let y = (origin - map(view.rect.left_bottom())?) / size.y;
+        Ok([x.x, x.y, y.x, y.y, origin.x, origin.y])
+    }
     pub fn link_target(&self, index: u16, point: (i32, i32)) -> Option<LinkTarget> {
         let page = self.0.pages().get(index.into()).ok()?;
         let (x, y) = page
@@ -593,6 +612,7 @@ impl<'engine> Document<'engine> {
 
 #[derive(Clone, Copy)]
 pub enum Edit<'a> {
+    TextBox(super::text_box::Change<'a>),
     AddNote {
         point: (i32, i32),
         text: &'a str,
@@ -644,6 +664,7 @@ impl Edit<'_> {
                 | Self::RotatePage
                 | Self::MovePage(_)
                 | Self::InsertFiles { .. }
+                | Self::TextBox(_)
                 | Self::Watermark { .. }
         )
     }
@@ -825,7 +846,7 @@ impl<'engine> Document<'engine> {
         edit: Edit<'_>,
     ) -> Result<(Self, UndoSnapshot), String> {
         let permissions = self.0.permissions();
-        let allowed = if matches!(edit, Edit::Watermark { .. }) {
+        let allowed = if matches!(edit, Edit::Watermark { .. } | Edit::TextBox(_)) {
             permissions.can_modify_document_content()
         } else if matches!(
             edit,
@@ -844,6 +865,14 @@ impl<'engine> Document<'engine> {
         undo.write_all(&snapshot)
             .map_err(|error| error.to_string())?;
         let undo = UndoSnapshot(undo);
+        if let Edit::TextBox(change) = edit {
+            let updated =
+                super::text_box::write(&snapshot, password, index, change).map_err(message)?;
+            return Ok((
+                Self::from_snapshot(engine, updated, password).map_err(message)?,
+                undo,
+            ));
+        }
         if let Edit::MovePage(movement) = edit {
             let moved = super::page_order::reorder(
                 engine,
@@ -1055,7 +1084,7 @@ impl<'engine> Document<'engine> {
                 Edit::MovePage(_) | Edit::InsertFiles { .. } | Edit::RecolorHighlight { .. } => {
                     unreachable!()
                 }
-                Edit::DeletePage(_) | Edit::Watermark { .. } => unreachable!(),
+                Edit::DeletePage(_) | Edit::Watermark { .. } | Edit::TextBox(_) => unreachable!(),
             }
         }
         Ok((Self(staged), undo))

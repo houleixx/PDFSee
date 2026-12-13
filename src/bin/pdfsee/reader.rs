@@ -1,3 +1,5 @@
+mod text_edit;
+use super::text_box;
 mod presentation;
 #[cfg(any(windows, target_os = "linux"))]
 mod print_dialog;
@@ -229,6 +231,7 @@ impl<'engine> OpenDocument<'engine> {
                     color,
                 })
             }
+            Some(editing::PageTool::AddText) => Some(editing::PageTool::AddText),
             Some(editing::PageTool::AddNote) => Some(editing::PageTool::AddNote),
             _ => None,
         };
@@ -494,6 +497,8 @@ pub(super) struct Reader<'engine> {
     #[cfg(target_os = "macos")]
     native_print: Option<std::sync::mpsc::Receiver<bool>>,
     retry_tool: Option<PdfTool>,
+    text_editor: Option<text_box::Editor>,
+    text_style: text_box::Style,
     edit_dialog: Option<editing::Dialog>,
     close_request: Option<CloseRequest>,
     page_number_dialog: Option<PageNumberDialog>,
@@ -564,6 +569,8 @@ impl<'engine> Reader<'engine> {
             #[cfg(target_os = "macos")]
             native_print: None,
             retry_tool: None,
+            text_editor: None,
+            text_style: Default::default(),
             edit_dialog: None,
             close_request: None,
             page_number_dialog: None,
@@ -575,7 +582,11 @@ impl<'engine> Reader<'engine> {
     }
 
     fn open_pending_inputs(&mut self, context: &egui::Context) {
-        if self.pending_inputs.is_empty() || !self.editing_allowed() || self.edit_dialog.is_some() {
+        if self.text_editor.is_some()
+            || self.pending_inputs.is_empty()
+            || !self.editing_allowed()
+            || self.edit_dialog.is_some()
+        {
             return;
         }
         let mut errors = Vec::new();
@@ -1162,6 +1173,7 @@ impl<'engine> Reader<'engine> {
 
     fn show_close_prompt(&mut self, context: &egui::Context) {
         if context.input(|input| input.viewport().close_requested())
+            && self.text_editor.is_none()
             && !self.allow_close
             && !matches!(
                 self.edit_dialog,
@@ -1605,6 +1617,107 @@ impl<'engine> Reader<'engine> {
         }
     }
 
+    fn open_feedback(context: &egui::Context) {
+        context.open_url(egui::OpenUrl::new_tab("https://pdfsee.pages.dev/feedback"));
+    }
+
+    fn tool_sidebar_button(&mut self, ui: &mut egui::Ui) {
+        if workspace::control(
+            ui,
+            toolbar_icon!("panel-left"),
+            tr("Toggle tool sidebar", "切换工具栏"),
+        )
+        .clicked()
+        {
+            self.rail_visible = !self.rail_visible;
+        }
+    }
+
+    fn show_workspace_header(&mut self, context: &egui::Context, palette: &Palette) {
+        egui::TopBottomPanel::top("workspace-header")
+            .exact_height(51.0)
+            .frame(palette.frame(palette.paper, 12, 0))
+            .show(context, |ui| {
+                ui.horizontal_centered(|ui| {
+                    self.tool_sidebar_button(ui);
+                    let title = if self.workspace == Tool::Reader {
+                        self.active_document()
+                            .and_then(|doc| doc.path.file_name())
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| self.workspace.label().into())
+                    } else {
+                        self.workspace.label().into()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title)
+                                .size(14.0)
+                                .family(egui::FontFamily::Name("ui-bold".into()))
+                                .color(palette.label),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let feedback = if self.workspace == Tool::Watermark {
+                            let icon =
+                                workspace::texture(context, toolbar_icon!("message-square-text"));
+                            ui.add(
+                                egui::Button::image_and_text(
+                                    egui::Image::new((icon.id(), egui::Vec2::splat(14.0)))
+                                        .tint(palette.action_ink),
+                                    tr("Feedback", "反馈"),
+                                )
+                                .frame(false)
+                                .min_size(egui::vec2(76.0, workspace::HEADER_BUTTON_HEIGHT)),
+                            )
+                        } else {
+                            workspace::action(
+                                ui,
+                                toolbar_icon!("message-square-text"),
+                                tr("Feedback", "反馈"),
+                                egui::vec2(90.0, workspace::HEADER_BUTTON_HEIGHT),
+                                false,
+                                false,
+                            )
+                        };
+                        if feedback.clicked() {
+                            Self::open_feedback(context);
+                        }
+                        if self.workspace == Tool::Reader {
+                            let open = ui
+                                .add_enabled_ui(
+                                    self.workspace_can_switch() && self.engine.is_ok(),
+                                    |ui| {
+                                        workspace::action(
+                                            ui,
+                                            toolbar_icon!("folder-open"),
+                                            tr("Open PDF", "打开 PDF"),
+                                            egui::vec2(103.0, workspace::HEADER_BUTTON_HEIGHT),
+                                            true,
+                                            false,
+                                        )
+                                    },
+                                )
+                                .inner;
+                            if open.clicked() {
+                                self.choose_workspace(Tool::Reader);
+                                self.choose_document(context);
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn reader_divider(ui: &mut egui::Ui, palette: &Palette) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 16.0), egui::Sense::hover());
+        ui.painter().vline(
+            rect.center().x,
+            rect.y_range(),
+            egui::Stroke::new(1.0, palette.rule),
+        );
+    }
+
     fn show_tabs(&mut self, context: &egui::Context) {
         if self.documents.is_empty() {
             return;
@@ -1618,20 +1731,34 @@ impl<'engine> Reader<'engine> {
             .show_separator_line(false)
             .frame(palette.frame(palette.panel, 0, 0))
             .show(context, |ui| {
-                ui.add_space(6.0);
                 let strip = ui.available_rect_before_wrap();
                 let baseline = egui::Rect::from_min_max(
                     egui::pos2(strip.left(), strip.bottom() - 1.0),
                     strip.right_bottom(),
                 );
                 ui.painter().rect_filled(baseline, 0, palette.rule);
-                ui.add_enabled_ui(self.workspace_can_switch(), |ui| {
+                let enabled = self.workspace_can_switch()
+                    && !(self.text_editor.is_some() && context.memory(|m| m.any_popup_open()));
+                // Keep both buttons outside the scrolling document list.
+                let inset = workspace::READER_CONTROL_WIDTH + 23.0;
+                let mut tabs = strip.shrink2(egui::vec2(inset, 0.0));
+                tabs.min.y += 6.0;
+                let mut left = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_max(strip.min, tabs.left_bottom()))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                left.spacing_mut().item_spacing.x = 0.0;
+                left.add_space(10.0);
+                self.tool_sidebar_button(&mut left);
+                Self::reader_divider(&mut left, &palette);
+                let mut tab_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs));
+                let tab_list = tab_ui.add_enabled_ui(enabled, |ui| {
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.add_space(12.0);
+                                ui.spacing_mut().item_spacing.x = 10.0;
                                 for (index, open) in self.documents.iter().enumerate() {
                                     ui.push_id(&open.path, |ui| {
                                         let title = open
@@ -1648,21 +1775,21 @@ impl<'engine> Reader<'engine> {
                                             text
                                         };
                                         let text = egui::WidgetText::from(text);
-                                        let leading = if dirty { 17.0 } else { 9.0 };
+                                        let leading = if dirty { 19.0 } else { 12.0 };
                                         let full = text.clone().into_galley(
                                             ui,
                                             Some(egui::TextWrapMode::Extend),
                                             f32::INFINITY,
                                             egui::TextStyle::Button,
                                         );
-                                        let width = (full.size().x.ceil() + leading + 38.0)
+                                        let width = (full.size().x.ceil() + leading + 46.0)
                                             .clamp(92.0, 215.0);
                                         let (tab, _) = ui.allocate_exact_size(
                                             egui::vec2(width, TAB_HEIGHT),
                                             egui::Sense::hover(),
                                         );
                                         let close_rect = egui::Rect::from_center_size(
-                                            egui::pos2(tab.right() - 16.0, tab.center().y),
+                                            egui::pos2(tab.right() - 18.0, tab.center().y),
                                             egui::vec2(24.0, 28.0),
                                         );
                                         let title_rect = egui::Rect::from_min_max(
@@ -1786,6 +1913,25 @@ impl<'engine> Reader<'engine> {
                             });
                         });
                 });
+                let mut right = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_max(
+                            egui::pos2(tab_list.response.rect.right(), tabs.top()),
+                            strip.max,
+                        ))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                right.add_space(8.0);
+                if right
+                    .add_enabled_ui(enabled, |ui| {
+                        workspace::control(ui, toolbar_icon!("plus"), tr("Open PDF…", "打开 PDF…"))
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.choose_workspace(Tool::Reader);
+                    self.choose_document(context);
+                }
             });
         if let Some(index) = close {
             self.request_close_tab(context, index);
@@ -2451,6 +2597,9 @@ impl<'engine> Reader<'engine> {
                         });
                     });
                 });
+        if destination.is_some() && !self.finish_text(context, false) {
+            return;
+        }
         match destination {
             Some(super::navigation::Action::Jump(page)) => self.change_page(context, page),
             Some(super::navigation::Action::Delete(page)) => self.request_page_deletion(page),
@@ -3764,7 +3913,7 @@ impl<'engine> Reader<'engine> {
 
     #[cfg(target_os = "macos")]
     pub(super) fn install_native_menu(&mut self, menu: super::macos_open::Registration) {
-        menu.install_menu(&self.language);
+        menu.install_menu(&self.language, self.rail_visible);
         menu.update_password_menu(self.password_action_title(), self.has_opening_password());
         self.native_menu = Some(menu);
     }
@@ -3777,7 +3926,7 @@ impl<'engine> Reader<'engine> {
         self.language.select(language);
         #[cfg(target_os = "macos")]
         if let Some(menu) = &self.native_menu {
-            menu.install_menu(&self.language);
+            menu.install_menu(&self.language, self.rail_visible);
             menu.update_password_menu(self.password_action_title(), self.has_opening_password());
         }
         context.request_repaint();
@@ -3786,7 +3935,11 @@ impl<'engine> Reader<'engine> {
     #[cfg(target_os = "macos")]
     fn handle_native_menu(&mut self, context: &egui::Context) {
         for command in super::macos_open::take_commands() {
-            self.handle_native_menu_command(context, command);
+            if matches!(command, super::macos_open::MenuCommand::ToggleSidebar)
+                || self.finish_text(context, false)
+            {
+                self.handle_native_menu_command(context, command);
+            }
         }
     }
 
@@ -3799,12 +3952,14 @@ impl<'engine> Reader<'engine> {
         use super::{macos_open::MenuCommand, shortcuts::Action};
 
         match command {
+            MenuCommand::ToggleSidebar => self.rail_visible = !self.rail_visible,
             MenuCommand::Appearance(preference) => {
                 self.appearance = preference;
                 appearance::apply(context, preference);
             }
             MenuCommand::Language(language) => self.select_language(context, language),
             MenuCommand::Reader(Action::CloseWindow) => self.request_app_close(context),
+            MenuCommand::Feedback => Self::open_feedback(context),
             MenuCommand::About => {
                 if self.about_allowed() {
                     self.about.visible = true;
@@ -4102,6 +4257,17 @@ impl<'engine> Reader<'engine> {
                                 if ui
                                     .add(menu_style::button(
                                         ui,
+                                        tr("Feedback", "反馈"),
+                                        toolbar_icon!("message-square-text"),
+                                    ))
+                                    .clicked()
+                                {
+                                    Self::open_feedback(context);
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .add(menu_style::button(
+                                        ui,
                                         tr("About PDFSee", "关于 PDFSee"),
                                         toolbar_icon!("info"),
                                     ))
@@ -4265,6 +4431,16 @@ impl eframe::App for Reader<'_> {
         self.poll_update_download();
         self.association_prompt.poll(context);
         self.start_pending_update(context);
+        let closing = context.input(|i| i.viewport().close_requested());
+        if self
+            .text_editor
+            .as_ref()
+            .is_some_and(|e| closing || (self.error_notice.is_none() && e.should_finish(context)))
+            && !self.finish_text(context, false)
+            && closing
+        {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         let rail_was_visible = self.rail_visible;
         let annotation_panel = matches!(
             self.edit_dialog,
@@ -4275,7 +4451,9 @@ impl eframe::App for Reader<'_> {
         }
         #[cfg(target_os = "macos")]
         self.handle_native_menu(context);
-        self.handle_shortcut(context);
+        if self.text_editor.is_none() {
+            self.handle_shortcut(context);
+        }
         let palette = Palette::new(context);
         #[cfg(any(windows, target_os = "linux"))]
         self.show_desktop_menu_bar(context, &palette);
@@ -4329,89 +4507,9 @@ impl eframe::App for Reader<'_> {
             });
         }
         let mut zoom_multiplier = 1.0;
-        egui::TopBottomPanel::top("workspace-header")
-            .exact_height(51.0)
-            .frame(palette.frame(palette.paper, 12, 0))
-            .show(context, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if workspace::control(
-                        ui,
-                        toolbar_icon!("panel-left"),
-                        tr("Toggle tool sidebar", "切换工具栏"),
-                    )
-                    .clicked()
-                    {
-                        self.rail_visible = !self.rail_visible;
-                    }
-                    let title = if self.workspace == Tool::Reader {
-                        self.active_document()
-                            .and_then(|doc| doc.path.file_name())
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| self.workspace.label().into())
-                    } else {
-                        self.workspace.label().into()
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(title)
-                                .size(14.0)
-                                .family(egui::FontFamily::Name("ui-bold".into()))
-                                .color(palette.label),
-                        )
-                        .truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let feedback = if self.workspace == Tool::Watermark {
-                            let icon =
-                                workspace::texture(context, toolbar_icon!("message-square-text"));
-                            ui.add(
-                                egui::Button::image_and_text(
-                                    egui::Image::new((icon.id(), egui::Vec2::splat(14.0)))
-                                        .tint(palette.action_ink),
-                                    tr("Feedback", "反馈"),
-                                )
-                                .frame(false)
-                                .min_size(egui::vec2(76.0, workspace::HEADER_BUTTON_HEIGHT)),
-                            )
-                        } else {
-                            workspace::action(
-                                ui,
-                                toolbar_icon!("message-square-text"),
-                                tr("Feedback", "反馈"),
-                                egui::vec2(90.0, workspace::HEADER_BUTTON_HEIGHT),
-                                false,
-                                false,
-                            )
-                        };
-                        if feedback.clicked() {
-                            context.open_url(egui::OpenUrl::new_tab(
-                                "https://pdfsee.pages.dev/feedback",
-                            ));
-                        }
-                        if self.workspace == Tool::Reader {
-                            let open = ui
-                                .add_enabled_ui(
-                                    self.workspace_can_switch() && self.engine.is_ok(),
-                                    |ui| {
-                                        workspace::action(
-                                            ui,
-                                            toolbar_icon!("folder-open"),
-                                            tr("Open PDF", "打开 PDF"),
-                                            egui::vec2(103.0, workspace::HEADER_BUTTON_HEIGHT),
-                                            true,
-                                            false,
-                                        )
-                                    },
-                                )
-                                .inner;
-                            if open.clicked() {
-                                self.choose_workspace(Tool::Reader);
-                                self.choose_document(context);
-                            }
-                        }
-                    });
-                });
-            });
+        if self.workspace != Tool::Reader || self.documents.is_empty() {
+            self.show_workspace_header(context, &palette);
+        }
         if self.association_prompt.visible {
             const BUTTON_WIDTH: f32 = 76.0;
             const BUTTON_HEIGHT: f32 = 24.0;
@@ -4508,7 +4606,7 @@ impl eframe::App for Reader<'_> {
                                     self.documents[index].navigation.visible =
                                         !self.documents[index].navigation.visible;
                                 }
-                                ui.separator();
+                                Self::reader_divider(ui, &palette);
                                 let previous = ui
                                     .add_enabled_ui(current > 0, |ui| {
                                         workspace::control(
@@ -4525,7 +4623,7 @@ impl eframe::App for Reader<'_> {
                                     .update_while_editing(false);
                                 let jump = ui
                                     .scope(|ui| {
-                                        workspace::outlined_field_style(ui);
+                                        workspace::reader_field_style(ui);
                                         ui.add_sized(egui::vec2(48.0, 28.0), jump_field)
                                     })
                                     .inner;
@@ -4540,7 +4638,7 @@ impl eframe::App for Reader<'_> {
                                         .clicked()
                                     })
                                     .inner;
-                                ui.separator();
+                                Self::reader_divider(ui, &palette);
                                 if workspace::control(
                                     ui,
                                     toolbar_icon!("minus"),
@@ -4567,7 +4665,7 @@ impl eframe::App for Reader<'_> {
                                 } else if jump.changed() {
                                     self.change_page(context, number - 1);
                                 }
-                                ui.separator();
+                                Self::reader_divider(ui, &palette);
                                 let undo = !self.documents[index].undo.is_empty();
                                 if ui
                                     .add_enabled_ui(undo, |ui| {
@@ -4583,6 +4681,17 @@ impl eframe::App for Reader<'_> {
                                     self.undo_edit(context);
                                 }
                                 let tool = self.documents[index].page_tool;
+                                Self::reader_divider(ui, &palette);
+                                let active = matches!(tool, Some(editing::PageTool::AddText));
+                                if text_box::tool_button(ui, active || self.text_editor.is_some())
+                                    .clicked()
+                                {
+                                    let open = &mut self.documents[index];
+                                    open.selection.clear();
+                                    open.update_selection_texture(context);
+                                    open.page_tool =
+                                        (!active).then_some(editing::PageTool::AddText);
+                                }
                                 if workspace::toggle_control(
                                     ui,
                                     toolbar_icon!("highlighter"),
@@ -4620,6 +4729,7 @@ impl eframe::App for Reader<'_> {
                                         Some(editing::PageTool::AddNote)
                                     };
                                 }
+                                Self::reader_divider(ui, &palette);
                                 let dirty = self.documents[index].dirty();
                                 if ui
                                     .add_enabled_ui(dirty, |ui| {
@@ -4766,6 +4876,13 @@ impl eframe::App for Reader<'_> {
                         ui.label(format!("{} · {count}", tr("Files added", "已添加文件")));
                     }
                 } else if let Some(open) = self.active_document() {
+                    if matches!(open.page_tool, Some(editing::PageTool::AddText)) {
+                        ui.label(tr(
+                            "Click the page to add or edit text. Press Esc to cancel.",
+                            "点击页面添加文字或编辑已添加的文字，按 Esc 取消",
+                        ));
+                        return;
+                    }
                     if matches!(open.page_tool, Some(editing::PageTool::AddNote)) {
                         ui.label(tr(
                             "Click the PDF to add a note. Press Esc to cancel.",
@@ -4832,6 +4949,8 @@ impl eframe::App for Reader<'_> {
         self.open_pending_inputs(context);
         self.drive_ocr(context);
         self.show_search(context);
+        let mut text_click = None;
+        let mut text_view = None;
         let mut page_gesture = None;
         let mut page_response = None;
         let mut activated_link = None;
@@ -4892,7 +5011,8 @@ impl eframe::App for Reader<'_> {
                 }
                 if let Some(index) = self.active {
                     let enabled = self.editing_allowed();
-                    let can_interact = enabled && self.edit_dialog.is_none();
+                    let can_interact =
+                        enabled && self.edit_dialog.is_none() && self.text_editor.is_none();
                     let open = &mut self.documents[index];
                     if open.selection.enabled || open.search.visible {
                         if let Some(ocr::Page::Error(error)) = open.ocr.get(open.page) {
@@ -4961,6 +5081,7 @@ impl eframe::App for Reader<'_> {
                     let jump = std::mem::take(&mut open.scroll_to_page);
                     let max_scroll = (stack.size.y - viewport.height()).max(0.0);
                     let mut scroll = egui::ScrollArea::both()
+                        .enable_scrolling(self.text_editor.is_none())
                         .auto_shrink([false, false])
                         .animated(false)
                         .drag_to_scroll(!open.selection.enabled && open.page_tool.is_none())
@@ -5064,7 +5185,10 @@ impl eframe::App for Reader<'_> {
                                 ui.interact(rect, ui.id().with(("pdf-page-surface", page)), sense);
                             if can_interact {
                                 match open.page_tool {
-                                    Some(editing::PageTool::HighlightText { .. }) => {
+                                    Some(
+                                        editing::PageTool::AddText
+                                        | editing::PageTool::HighlightText { .. },
+                                    ) => {
                                         highlight::show_system_cursor(
                                             ui,
                                             &response,
@@ -5106,7 +5230,24 @@ impl eframe::App for Reader<'_> {
                                         response.clone().on_hover_cursor(egui::CursorIcon::Text);
                                     }
                                 }
-                                open.orientation.paint(ui.painter(), rect, texture.id());
+                                text_view = Some((rect, viewport));
+                                let shown = self
+                                    .text_editor
+                                    .as_ref()
+                                    .and_then(|e| e.preview.as_ref())
+                                    .unwrap_or(texture);
+                                open.orientation.paint(ui.painter(), rect, shown.id());
+                                let create =
+                                    matches!(open.page_tool, Some(editing::PageTool::AddText));
+                                if can_interact
+                                    && ((create && response.clicked())
+                                        || (open.page_tool.is_none() && response.double_clicked()))
+                                {
+                                    if let Some(at) = response.interact_pointer_pos() {
+                                        text_click = Some((view, at, create));
+                                        return;
+                                    }
+                                }
                                 open.paint_notes(ui, view, open.page, false);
                                 let page_tool = open.page_tool.as_mut().filter(|_| can_interact);
                                 open.search.paint(ui, view, open.page);
@@ -5215,6 +5356,17 @@ impl eframe::App for Reader<'_> {
                 }
             });
 
+        if let Some((view, at, create)) = text_click {
+            if let Err(error) = self.begin_text(context, view, at, create) {
+                self.error = Some(error)
+            }
+        }
+        if let (Some(editor), Some((rect, viewport))) = (&mut self.text_editor, text_view) {
+            let outcome = editor.show(context, rect, viewport);
+            if outcome != text_box::Outcome::Keep {
+                self.finish_text(context, outcome == text_box::Outcome::Delete);
+            }
+        }
         if let Some(response) = page_response {
             menu_style::popup(context, || {
                 response.context_menu(|ui| self.edit_menu(ui, context))
@@ -5345,6 +5497,10 @@ impl eframe::App for Reader<'_> {
         self.show_error_notice(context);
         self.show_success_notice(context);
         if self.rail_visible != rail_was_visible {
+            #[cfg(target_os = "macos")]
+            if let Some(menu) = &self.native_menu {
+                menu.update_sidebar_menu(self.rail_visible);
+            }
             if let Some(storage) = frame.storage_mut() {
                 eframe::set_value(storage, TOOL_SIDEBAR_VISIBLE_KEY, &self.rail_visible);
                 storage.flush();
@@ -5357,6 +5513,7 @@ impl eframe::App for Reader<'_> {
         if !self.allow_close
             && self.editing_allowed()
             && self.edit_dialog.is_none()
+            && self.text_editor.is_none()
             && !self.pending_inputs.is_empty()
         {
             context.request_repaint();
@@ -5970,7 +6127,13 @@ fn restores_the_saved_tool_sidebar_visibility() {
     let mut reader = Reader::new(Err("test"), VecDeque::new(), Some(&storage), &context);
     assert!(reader.rail_visible);
     for visible in [false, true] {
-        reader.rail_visible = visible;
+        #[cfg(target_os = "macos")]
+        reader.handle_native_menu_command(&context, super::macos_open::MenuCommand::ToggleSidebar);
+        #[cfg(not(target_os = "macos"))]
+        {
+            reader.rail_visible = visible;
+        }
+        assert_eq!(reader.rail_visible, visible);
         eframe::App::save(&mut reader, &mut storage);
         let reopened = Reader::new(Err("test"), VecDeque::new(), Some(&storage), &context);
         assert_eq!(reopened.rail_visible, visible);
@@ -6032,4 +6195,82 @@ fn save_as_recovers_collapsed_height_after_reopening() {
     reader.begin_password_save(true);
     let reopened = measure(&mut reader);
     assert_eq!(reopened, collapsed);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the PDFium 7350 shared library"]
+fn compact_tabs_keep_both_controls_visible_when_tabs_overflow() {
+    let engine = pdf::test_engine();
+    let directory = tempfile::tempdir().unwrap();
+    let mut sample = engine.create_new_pdf().unwrap();
+    sample
+        .pages_mut()
+        .create_page_at_end(pdfium_render::prelude::PdfPagePaperSize::a4())
+        .unwrap();
+    let context = egui::Context::default();
+    super::localization::install_fonts(&context);
+    let _ = context.run(
+        egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &context);
+    for name in [
+        "first-document.pdf",
+        "second-document.pdf",
+        "third-document.pdf",
+    ] {
+        let path = directory.path().join(name);
+        sample.save_to_file(&path).unwrap();
+        reader.open(&context, path, None);
+    }
+    assert_eq!(reader.documents.len(), 3);
+    let initial_visibility = reader.rail_visible;
+    let mut draw = |width, events| {
+        context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 300.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| reader.show_tabs(ctx),
+        )
+    };
+    let controls = |frame: egui::FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(rect) if rect.brush.is_some() => Some(rect.rect),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let wide = controls(draw(1000.0, vec![]));
+    let narrow = controls(draw(320.0, vec![]));
+    assert_eq!(wide.len(), 2);
+    assert_eq!(narrow.len(), 2);
+    assert_eq!(narrow[0], wide[0]);
+    assert!((narrow[0].center().x - 23.5).abs() <= 0.5);
+    assert_eq!(narrow[0].center().y, 20.0);
+    assert_eq!(narrow[1].center().y, 23.0);
+    assert_eq!(wide[1].center().y, narrow[1].center().y);
+    assert!((narrow[1].center().x - 291.5).abs() <= 0.5);
+    assert!(wide[1].left() > 320.0 && wide[1].right() < 800.0);
+    let pos = narrow[0].center();
+    let click = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = draw(320.0, vec![egui::Event::PointerMoved(pos), click(true)]);
+    let _ = draw(320.0, vec![click(false)]);
+    assert_ne!(reader.rail_visible, initial_visibility);
 }

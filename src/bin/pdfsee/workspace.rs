@@ -1128,6 +1128,38 @@ pub fn outlined_field_style(ui: &mut Ui) {
     }
 }
 
+pub fn reader_field_style(ui: &mut Ui) {
+    if !ui.visuals().dark_mode {
+        outlined_field_style(ui);
+        return;
+    }
+
+    let visuals = ui.visuals_mut();
+    let fill = rgb(0x27292d);
+    let border = rgb(0x494c52);
+    let focus = rgb(0x91959e);
+    let ink = rgb(0xe8e9eb);
+    visuals.extreme_bg_color = fill;
+    visuals.selection.stroke = Stroke::new(1.0, focus);
+    visuals.override_text_color = Some(ink);
+    visuals.window_fill = fill;
+    visuals.window_stroke = Stroke::new(1.0, border);
+    let widgets = &mut visuals.widgets;
+    for (state, background, outline) in [
+        (&mut widgets.inactive, fill, border),
+        (&mut widgets.hovered, rgb(0x32353a), rgb(0x656870)),
+        (&mut widgets.active, fill, focus),
+        (&mut widgets.open, rgb(0x303237), focus),
+    ] {
+        state.bg_fill = background;
+        state.weak_bg_fill = background;
+        state.bg_stroke = Stroke::new(1.0, outline);
+        state.fg_stroke.color = ink;
+        state.corner_radius = 6.into();
+        state.expansion = 0.0;
+    }
+}
+
 pub fn field_combo(
     ui: &mut Ui,
     id: &'static str,
@@ -1142,8 +1174,8 @@ pub fn field_combo(
         egui::vec2(width, height),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
-            outlined_field_style(ui);
             if form {
+                outlined_field_style(ui);
                 let (fill, border, ink) = if ui.visuals().dark_mode {
                     (rgb(0x2c2e32), rgb(0x656870), rgb(0xe8e9eb))
                 } else {
@@ -1171,6 +1203,8 @@ pub fn field_combo(
                 style
                     .text_styles
                     .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+            } else {
+                reader_field_style(ui);
             }
             let text_height = selected
                 .clone()
@@ -1323,6 +1357,46 @@ pub fn form_button(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_fields_share_a_neutral_dark_surface_and_keep_the_light_style() {
+        let context = egui::Context::default();
+        install_styles(&context);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            context.set_theme(theme);
+            let frame = context.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.scope(|ui| {
+                        reader_field_style(ui);
+                        let mut page = 1;
+                        ui.add_sized(egui::vec2(48.0, 28.0), egui::DragValue::new(&mut page));
+                        if theme == egui::Theme::Dark {
+                            let visuals = ui.visuals();
+                            let widgets = &visuals.widgets;
+                            assert_eq!(visuals.extreme_bg_color, widgets.inactive.bg_fill);
+                            assert_ne!(widgets.hovered.bg_fill, widgets.inactive.bg_fill);
+                            assert_eq!(widgets.open.bg_stroke, visuals.selection.stroke);
+                            assert_eq!(widgets.active.bg_stroke, visuals.selection.stroke);
+                        }
+                    });
+                    field_combo(ui, "zoom", 104.0, "100%", |_| {}, false);
+                });
+            });
+            let fill = if theme == egui::Theme::Dark {
+                rgb(0x27292d)
+            } else {
+                Palette::new(&context).action_background
+            };
+            let fields = frame
+                .shapes
+                .iter()
+                .filter(
+                    |shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == fill),
+                )
+                .count();
+            assert_eq!(fields, 2, "{theme:?}");
+        }
+    }
 
     #[test]
     fn export_menu_button_has_no_idle_fill() {
