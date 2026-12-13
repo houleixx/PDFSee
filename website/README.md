@@ -25,15 +25,10 @@ website/
     language-d8e2f1a3.js        # 语言检测脚本
     brand-mark-e2934915.png     # 品牌图标（导航和页脚）
     favicon-4236d9f1.png        # 96x96 图标
-    social-preview-80a5182d.jpg # 社交分享预览图（1200x630）
-    hero-app-preview-1158e04e.webp  # Hero 区域展示图（1200x1006）
-    feature-read-pdf-5578ead3.webp  # 功能1：多标签阅读（1080x720）
-    feature-annotate-pdf-02b06360.webp  # 功能2：彩色高亮与便签批注（1080x720）
-    feature-merge-pdf-019e91a8.webp   # 功能3：合并 PDF（1080x729）
-    feature-split-pdf-24a148d2.webp   # 功能4：拆分 PDF（1080x900）
-    feature-extract-pages-468a6676.webp # 功能5：提取页面（1080x777）
-    feature-export-pdf-15b1ca38.webp   # 功能6：从 PDF 导出（1080x720）
-    feature-convert-pdf-4f926b9c.webp   # 功能7：生成 PDF（1080x729）
+    download-343726d3.js        # 下载按钮排序
+    social-preview-*.jpg        # 中英文社交分享图（1200×630）
+    hero-app-preview-*.webp     # 中英文首页阅读器截图（1296×996）
+    feature-*.webp              # 阅读、批注、合并、拆分、提取、转换截图
   robots.txt
   sitemap.xml
   _headers                      # Cloudflare 缓存头
@@ -42,7 +37,7 @@ website/
 
 ## 产品截图
 
-首屏和功能图来自 PDFSee 的实际浅色界面，使用专为网站生成的样本文档。社交分享图使用应用图标和阅读器截图。更新图片或样式时，请更换文件名中的内容哈希，并同步更新中英文首页的引用，避免 CDN 继续提供旧资源。
+首屏和功能图来自 PDFSee 的实际浅色界面，使用专为网站生成的样本文档。中英文页面各自使用对应语言的截图和社交分享图。文件名以语言代码和 SHA-256 摘要的前八位结尾。更新图片或样式时，请更换文件名中的内容哈希，并同步更新中英文首页的引用，避免 CDN 继续提供旧资源。
 
 ## 本地预览
 
