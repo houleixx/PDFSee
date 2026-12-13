@@ -484,6 +484,7 @@ pub(super) struct Reader<'engine> {
     active: Option<usize>,
     workspace: Tool,
     rail_visible: bool,
+    preferred_rail_visible: bool,
     rail_width: workspace::SidebarWidth,
     reader_width: workspace::SidebarWidth,
     password_prompt: Option<PasswordPrompt>,
@@ -541,7 +542,8 @@ impl<'engine> Reader<'engine> {
             documents: Vec::new(),
             active: None,
             workspace: Tool::Reader,
-            rail_visible: storage
+            rail_visible: true,
+            preferred_rail_visible: storage
                 .and_then(|storage| eframe::get_value(storage, TOOL_SIDEBAR_VISIBLE_KEY))
                 .unwrap_or(true),
             rail_width: workspace::SidebarWidth::load(
@@ -629,6 +631,7 @@ impl<'engine> Reader<'engine> {
         let path = path.canonicalize().unwrap_or(path);
         if let Some(index) = self.documents.iter().position(|open| open.path == path) {
             self.activate_opened_pdf(context, index);
+            self.notify_success(tr("File already open", "文件已打开"));
             return;
         }
         let (document, source_version) = match pdf::Document::open_tracked(engine, &path, password)
@@ -713,6 +716,10 @@ impl<'engine> Reader<'engine> {
     }
 
     fn activate(&mut self, context: &egui::Context, index: Option<usize>) {
+        // The empty workspace exposes the tools without changing the reading preference.
+        if self.active.is_some() != index.is_some() {
+            self.rail_visible = index.is_none() || self.preferred_rail_visible;
+        }
         self.active = index;
         self.error = None;
         let title = self
@@ -1621,6 +1628,11 @@ impl<'engine> Reader<'engine> {
         context.open_url(egui::OpenUrl::new_tab("https://pdfsee.pages.dev/feedback"));
     }
 
+    fn toggle_tool_sidebar(&mut self) {
+        self.rail_visible = !self.rail_visible;
+        self.preferred_rail_visible = self.rail_visible;
+    }
+
     fn tool_sidebar_button(&mut self, ui: &mut egui::Ui) {
         if workspace::control(
             ui,
@@ -1629,7 +1641,7 @@ impl<'engine> Reader<'engine> {
         )
         .clicked()
         {
-            self.rail_visible = !self.rail_visible;
+            self.toggle_tool_sidebar();
         }
     }
 
@@ -3952,7 +3964,7 @@ impl<'engine> Reader<'engine> {
         use super::{macos_open::MenuCommand, shortcuts::Action};
 
         match command {
-            MenuCommand::ToggleSidebar => self.rail_visible = !self.rail_visible,
+            MenuCommand::ToggleSidebar => self.toggle_tool_sidebar(),
             MenuCommand::Appearance(preference) => {
                 self.appearance = preference;
                 appearance::apply(context, preference);
@@ -4166,7 +4178,7 @@ impl<'engine> Reader<'engine> {
                                 )
                                 .clicked()
                                 {
-                                    self.rail_visible = !self.rail_visible;
+                                    self.toggle_tool_sidebar();
                                     ui.close_menu();
                                 }
                                 if ui
@@ -4402,7 +4414,11 @@ impl eframe::App for Reader<'_> {
         self.language.save(storage);
         appearance::save(self.appearance, storage);
         self.highlight_color.save(storage);
-        eframe::set_value(storage, TOOL_SIDEBAR_VISIBLE_KEY, &self.rail_visible);
+        eframe::set_value(
+            storage,
+            TOOL_SIDEBAR_VISIBLE_KEY,
+            &self.preferred_rail_visible,
+        );
         self.rail_width.save(storage);
         self.reader_width.save(storage);
         self.about.save(storage);
@@ -4442,6 +4458,7 @@ impl eframe::App for Reader<'_> {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let rail_was_visible = self.rail_visible;
+        let previous_rail_preference = self.preferred_rail_visible;
         let annotation_panel = matches!(
             self.edit_dialog,
             Some(editing::Dialog::Note { .. } | editing::Dialog::Highlight { .. })
@@ -5501,11 +5518,17 @@ impl eframe::App for Reader<'_> {
             if let Some(menu) = &self.native_menu {
                 menu.update_sidebar_menu(self.rail_visible);
             }
+            context.request_repaint();
+        }
+        if self.preferred_rail_visible != previous_rail_preference {
             if let Some(storage) = frame.storage_mut() {
-                eframe::set_value(storage, TOOL_SIDEBAR_VISIBLE_KEY, &self.rail_visible);
+                eframe::set_value(
+                    storage,
+                    TOOL_SIDEBAR_VISIBLE_KEY,
+                    &self.preferred_rail_visible,
+                );
                 storage.flush();
             }
-            context.request_repaint();
         }
         if let Some(language) = language {
             self.select_language(context, language);
@@ -6106,6 +6129,98 @@ fn watermark_document_tab_closes_to_the_empty_state_and_accepts_another_pdf() {
 
 #[cfg(test)]
 #[test]
+#[ignore = "requires the PDFium 7350 shared library"]
+fn reopening_a_pdf_shows_a_toast_and_preserves_the_edited_tab() {
+    let engine = pdf::test_engine();
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("sample.pdf");
+    let other = directory.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let mut sample = engine.create_new_pdf().unwrap();
+    sample
+        .pages_mut()
+        .create_page_at_end(pdfium_render::prelude::PdfPagePaperSize::a4())
+        .unwrap();
+    sample.save_to_file(&first).unwrap();
+    let second = other.join("sample.pdf");
+    std::fs::copy(&first, &second).unwrap();
+
+    let context = egui::Context::default();
+    super::localization::install_fonts(&context);
+    let _ = context.run(
+        egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &context);
+    reader.open(&context, first.clone(), None);
+    reader.apply_edit(&context, pdf::Edit::RotatePage).unwrap();
+    reader.open(&context, second, None);
+    assert_eq!(reader.active, Some(1));
+    assert!(reader.success_notice.is_none());
+
+    for path in [other.join("../sample.pdf"), first] {
+        reader.pending_inputs.push_back(path);
+        reader.open_pending_inputs(&context);
+        assert_eq!(reader.documents.len(), 2);
+        assert_eq!(reader.active, Some(0));
+        assert!(reader.active_document().unwrap().dirty());
+        assert_eq!(
+            reader.success_notice.take().unwrap().0,
+            tr("File already open", "文件已打开")
+        );
+    }
+    reader.undo_edit(&context);
+    assert!(!reader.active_document().unwrap().dirty());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the PDFium 7350 shared library"]
+fn tool_sidebar_expands_only_when_leaving_the_last_document() {
+    let engine = pdf::test_engine();
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.pdf");
+    let second = directory.path().join("second.pdf");
+    let mut sample = engine.create_new_pdf().unwrap();
+    sample
+        .pages_mut()
+        .create_page_at_end(pdfium_render::prelude::PdfPagePaperSize::a4())
+        .unwrap();
+    sample.save_to_file(&first).unwrap();
+    std::fs::copy(&first, &second).unwrap();
+    let context = egui::Context::default();
+    let _ = context.run(
+        egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    let mut reader = Reader::new(Ok(engine), [first.clone()].into(), None, &context);
+    reader.preferred_rail_visible = false;
+    assert!(reader.rail_visible);
+    reader.open_pending_inputs(&context);
+    assert!(!reader.rail_visible);
+    reader.open(&context, second, None);
+    assert!(!reader.rail_visible);
+    reader.toggle_tool_sidebar();
+    reader.open(&context, first.clone(), None);
+    assert!(reader.rail_visible);
+    reader.toggle_tool_sidebar();
+    reader.close_tab(&context, 0);
+    assert!(!reader.rail_visible);
+    reader.close_tab(&context, 0);
+    assert!(reader.rail_visible);
+    assert!(!reader.preferred_rail_visible);
+    reader.open(&context, first, None);
+    assert!(!reader.rail_visible);
+}
+
+#[cfg(test)]
+#[test]
 fn restores_the_saved_tool_sidebar_visibility() {
     #[derive(Default)]
     struct TestStorage(HashMap<String, String>);
@@ -6130,13 +6245,12 @@ fn restores_the_saved_tool_sidebar_visibility() {
         #[cfg(target_os = "macos")]
         reader.handle_native_menu_command(&context, super::macos_open::MenuCommand::ToggleSidebar);
         #[cfg(not(target_os = "macos"))]
-        {
-            reader.rail_visible = visible;
-        }
+        reader.toggle_tool_sidebar();
         assert_eq!(reader.rail_visible, visible);
         eframe::App::save(&mut reader, &mut storage);
         let reopened = Reader::new(Err("test"), VecDeque::new(), Some(&storage), &context);
-        assert_eq!(reopened.rail_visible, visible);
+        assert!(reopened.rail_visible);
+        assert_eq!(reopened.preferred_rail_visible, visible);
     }
 }
 
