@@ -363,6 +363,13 @@ a {
   box-shadow: 0 8px 24px rgba(23, 23, 22, 0.09);
 }
 
+/* Keep the captured window edge below the visible merge panel. */
+.story-image .merge-preview {
+  aspect-ratio: 1088 / 1012;
+  object-fit: cover;
+  object-position: top;
+}
+
 /* ========== Story Sections ========== */
 .story {
   display: grid;
