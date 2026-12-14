@@ -254,6 +254,23 @@ jobs:
           if ($versionInfo.FileDescription -ne 'PDFSee' -or $versionInfo.ProductName -ne 'PDFSee') {
             throw 'PDFSee executable display name is missing'
           }
+          Add-Type -Name IconCheck -Namespace PDFSee -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+          public static extern uint ExtractIconEx(string path, int index, System.IntPtr large, System.IntPtr small, uint count);
+          '@
+          $exe = (Get-Item "$destination/pdfsee.exe").FullName
+          $icons = [PDFSee.IconCheck]::ExtractIconEx($exe, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+          if ($icons -ne 1) { throw "Expected one embedded PDFSee icon group, got $icons" }
+          $class = 'HKCU:\Software\Classes\PDFSeeDesktop.PDF'
+          $capabilities = 'HKCU:\Software\PDFSee Desktop\Capabilities'
+          foreach ($key in "$class\Application", $capabilities) {
+            if ((Get-ItemPropertyValue -LiteralPath $key -Name ApplicationIcon) -ne "$exe,0") {
+              throw "Incorrect application icon in $key"
+            }
+          }
+          if ((Get-Item "$class\DefaultIcon").GetValue('') -ne "$exe,0") {
+            throw 'Incorrect PDFSee file icon'
+          }
           $result = Start-Process -FilePath "$destination/pdfsee.exe" -ArgumentList @(
             '--check-runtime', "`"$sample`""
           ) -Wait -PassThru

@@ -9,9 +9,55 @@ pub enum Orientation {
     Left,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum PageLayout {
+    #[default]
+    Single,
+    Two,
+    Cover,
+}
+
+impl PageLayout {
+    fn row(self, page: usize, count: usize) -> std::ops::Range<usize> {
+        let first = match self {
+            Self::Single => return page..page + 1,
+            Self::Cover if page == 0 => return 0..1,
+            Self::Cover => page - (page - 1) % 2,
+            Self::Two => page - page % 2,
+        };
+        first..(first + 2).min(count)
+    }
+
+    // Reserve a matching blank page for an isolated cover or final page.
+    pub fn zoom_bounds(
+        self,
+        pages: &[Vec2],
+        page: usize,
+        orientation: Orientation,
+        mut viewport: Vec2,
+    ) -> (Vec2, Vec2) {
+        let row = self.row(page, pages.len());
+        let left = orientation.displayed_size(pages[row.start]);
+        if self == Self::Single {
+            return (viewport, left);
+        }
+        let right = orientation.displayed_size(pages[row.end - 1]);
+        viewport.x -= PageStack::GAP;
+        (viewport, vec2(left.x + right.x, left.y.max(right.y)))
+    }
+}
+
+struct PageRow {
+    pages: std::ops::Range<usize>,
+    top: f32,
+    height: f32,
+}
+
 pub(super) struct PageStack {
-    offsets: Vec<f32>,
-    sizes: Vec<Vec2>,
+    layout: PageLayout,
+    rows: Vec<PageRow>,
+    // Horizontal coordinates are relative to the center of the canvas.
+    rects: Vec<Rect>,
     pub size: Vec2,
 }
 
@@ -23,73 +69,115 @@ impl PageStack {
         viewport: Vec2,
         zoom: super::zoom::Zoom,
         orientation: Orientation,
+        layout: PageLayout,
     ) -> Self {
-        let mut offsets = Vec::with_capacity(pages.len());
-        let mut sizes = Vec::with_capacity(pages.len());
+        let mut rows = Vec::new();
+        let mut rects = Vec::with_capacity(pages.len());
         let mut size = Vec2::ZERO;
-        for &page in pages {
-            let page = zoom.size(viewport, orientation.displayed_size(page));
-            offsets.push(size.y);
-            sizes.push(page);
-            size.x = size.x.max(page.x);
-            size.y += page.y + Self::GAP;
+        while rects.len() < pages.len() {
+            let first = rects.len();
+            let range = layout.row(first, pages.len());
+            let (available, bounds) = layout.zoom_bounds(pages, first, orientation, viewport);
+            let spread = zoom.size(available, bounds);
+            let scale = spread.x / bounds.x;
+            let width = spread.x
+                + if layout == PageLayout::Single {
+                    0.0
+                } else {
+                    Self::GAP
+                };
+            let mut x = if first == 0 && layout == PageLayout::Cover {
+                Self::GAP / 2.0
+            } else {
+                -width / 2.0
+            };
+            for &page in &pages[range.clone()] {
+                let displayed = orientation.displayed_size(page) * scale;
+                rects.push(Rect::from_min_size(pos2(x, size.y), displayed));
+                x += displayed.x + Self::GAP;
+            }
+            rows.push(PageRow {
+                pages: range,
+                top: size.y,
+                height: spread.y,
+            });
+            size.x = size.x.max(width);
+            size.y += spread.y + Self::GAP;
         }
         size.y = (size.y - Self::GAP).max(0.0);
         Self {
-            offsets,
-            sizes,
+            layout,
+            rows,
+            rects,
             size,
         }
     }
 
     pub fn rect(&self, page: usize, width: f32) -> Rect {
-        let size = self.sizes[page];
-        Rect::from_min_size(pos2((width - size.x) / 2.0, self.offsets[page]), size)
+        self.rects[page].translate(vec2(width / 2.0, 0.0))
     }
 
     pub fn visible(&self, top: f32, bottom: f32) -> std::ops::Range<usize> {
-        let first = self
-            .offsets
-            .partition_point(|offset| *offset <= top)
-            .saturating_sub(1);
-        let first = if first < self.sizes.len() && self.offsets[first] + self.sizes[first].y < top {
-            first + 1
-        } else {
-            first
+        let start = self.rows.partition_point(|row| row.top + row.height < top);
+        let end = self.rows.partition_point(|row| row.top <= bottom);
+        let boundary = |i: usize| {
+            self.rows
+                .get(i)
+                .map_or(self.rects.len(), |row| row.pages.start)
         };
-        first
-            ..self
-                .offsets
-                .partition_point(|offset| *offset <= bottom)
-                .max(first)
+        boundary(start)..boundary(end)
     }
 
-    pub fn anchor(&self, offset: f32) -> (usize, f32) {
-        let page = self
-            .offsets
-            .partition_point(|top| *top <= offset)
+    pub fn anchor(&self, offset: f32, active: usize) -> (usize, f32) {
+        let index = self
+            .rows
+            .partition_point(|row| row.top <= offset)
             .saturating_sub(1);
-        (
-            page,
-            ((offset - self.offsets[page]) / self.sizes[page].y).clamp(0.0, 1.0),
-        )
+        let row = &self.rows[index];
+        let page = if row.pages.contains(&active) {
+            active
+        } else {
+            row.pages.start
+        };
+        (page, ((offset - row.top) / row.height).clamp(0.0, 1.0))
     }
 
     pub fn most_visible(
         &self,
         visible: std::ops::Range<usize>,
-        top: f32,
-        bottom: f32,
+        viewport: Rect,
+        active: usize,
     ) -> Option<usize> {
-        let visible_height = |page: usize| {
-            let start = self.offsets[page];
-            (start + self.sizes[page].y).min(bottom) - start.max(top)
+        let width = self.size.x.max(viewport.width());
+        let score = |page| {
+            let rect = self.rect(page, width);
+            let overlap = rect.intersect(viewport);
+            if self.layout == PageLayout::Single {
+                overlap.height()
+            } else {
+                overlap.width().max(0.0) * overlap.height().max(0.0)
+            }
         };
-        visible.max_by(|&a, &b| visible_height(a).total_cmp(&visible_height(b)))
+        let best =
+            visible.max_by(|&a, &b| score(a).total_cmp(&score(b)).then_with(|| b.cmp(&a)))?;
+        if score(best) <= 0.0 {
+            return None;
+        }
+        // Keep a selected right-hand page active while its spread is in view.
+        if self.layout.row(best, self.rects.len()).contains(&active) && score(active) > 0.0 {
+            Some(active)
+        } else {
+            Some(best)
+        }
     }
 
     pub fn offset(&self, page: usize, fraction: f32) -> f32 {
-        self.offsets[page] + self.sizes[page].y * fraction
+        let range = self.layout.row(page, self.rects.len());
+        let height = self.rects[range]
+            .iter()
+            .map(Rect::height)
+            .fold(0.0, f32::max);
+        self.rects[page].top() + height * fraction
     }
 }
 
@@ -185,12 +273,20 @@ mod tests {
             vec2(640.0, 480.0),
             super::super::zoom::Zoom::Fixed(0.75),
             Orientation::Original,
+            PageLayout::Single,
         );
         assert_eq!(stack.offset(1, 0.0), 612.0);
         assert_eq!(stack.visible(595.0, 680.0), 0..2);
         assert_eq!(stack.visible(602.0, 611.0), 1..1);
-        assert_eq!(stack.most_visible(0..2, 595.0, 680.0), Some(1));
-        let (page, fraction) = stack.anchor(812.0);
+        assert_eq!(
+            stack.most_visible(
+                0..2,
+                Rect::from_min_max(pos2(0., 595.), pos2(640., 680.)),
+                0
+            ),
+            Some(1)
+        );
+        let (page, fraction) = stack.anchor(812.0, 1);
         assert_eq!(page, 1);
         assert!((fraction - 0.5).abs() < 0.001);
         let rotated = PageStack::new(
@@ -198,8 +294,65 @@ mod tests {
             vec2(640.0, 480.0),
             super::super::zoom::Zoom::Fixed(0.75),
             Orientation::Right,
+            PageLayout::Single,
         );
         assert!((rotated.offset(page, fraction) - 712.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn spreads_fit_both_pages_and_keep_the_selected_side() {
+        use super::super::zoom::Zoom;
+        let viewport = vec2(852., 650.);
+        let stack = PageStack::new(
+            &[vec2(400., 600.); 5],
+            viewport,
+            Zoom::FitWidth,
+            Orientation::Original,
+            PageLayout::Two,
+        );
+        assert!((stack.size - vec2(812., 1824.)).length() < 0.001);
+        assert_eq!(stack.visible(0., 599.), 0..2);
+        assert_eq!(stack.visible(601., 611.), 2..2);
+        assert_eq!(stack.visible(612., 1300.), 2..5);
+        assert_eq!(
+            stack.rect(0, 852.).right() + 12.,
+            stack.rect(1, 852.).left()
+        );
+        assert!((stack.rect(4, 852.).width() - 400.).abs() < 0.001);
+        let (page, fraction) = stack.anchor(912., 3);
+        assert_eq!(page, 3);
+        assert!((fraction - 0.5).abs() < 0.001);
+        assert!((stack.offset(3, 0.5) - 912.).abs() < 0.001);
+        let view = Rect::from_min_size(pos2(0., 612.), viewport);
+        assert_eq!(stack.most_visible(2..5, view, 1), Some(2));
+        assert_eq!(stack.most_visible(2..5, view, 3), Some(3));
+        let right = Rect::from_min_size(pos2(412., 612.), vec2(400., 600.));
+        assert_eq!(stack.most_visible(2..4, right, 2), Some(3));
+    }
+
+    #[test]
+    fn cover_is_on_right_and_rotated_mixed_sizes_share_a_scale() {
+        use super::super::zoom::Zoom;
+        let pages = [
+            vec2(600., 400.),
+            vec2(400., 400.),
+            vec2(600., 400.),
+            vec2(600., 400.),
+        ];
+        let stack = PageStack::new(
+            &pages,
+            vec2(852., 605.),
+            Zoom::FitPage,
+            Orientation::Right,
+            PageLayout::Cover,
+        );
+        assert_eq!(stack.visible(0., 600.), 0..1);
+        assert_eq!(stack.visible(1100., 1150.), 1..3);
+        assert_eq!(stack.rect(0, 852.).left(), stack.rect(2, 852.).left());
+        assert_eq!(stack.rect(1, 852.).left(), stack.rect(3, 852.).left());
+        assert!((stack.rect(1, 852.).height() - 400.).abs() < 0.001);
+        assert!((stack.rect(2, 852.).height() - 600.).abs() < 0.001);
+        assert!((stack.offset(3, 0.) - 1224.).abs() < 0.001);
     }
 
     #[test]

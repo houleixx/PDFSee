@@ -50,6 +50,7 @@ fn main() {
 #[cfg(windows)]
 fn build_windows_version_info() {
     let source = "resources/windows-version.rc";
+    println!("cargo:rerun-if-changed=resources/icons/PDFSee.ico");
     println!("cargo:rerun-if-changed={source}");
 
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -79,6 +80,7 @@ fn build_windows_version_info() {
     let status = Command::new(compiler)
         .args(["/nologo", "/I"])
         .arg(&output)
+        .args(["/I", "resources/icons"])
         .arg("/fo")
         .arg(&resource)
         .arg(source)

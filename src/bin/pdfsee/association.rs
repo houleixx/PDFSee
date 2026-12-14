@@ -12,6 +12,23 @@ mod windows;
 type Outcome = Result<(), String>;
 const DISMISSED_KEY: &str = "pdfsee.default_pdf_prompt.dismissed";
 
+pub(super) const PROMPT_BUTTON_SIZE: egui::Vec2 = egui::vec2(76.0, 24.0);
+
+pub(super) fn prompt_button(ui: &egui::Ui, label: egui::RichText) -> egui::Button<'static> {
+    let mut text = egui::WidgetText::from(label.size(13.0)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    // egui centers the line box. Give it the same vertical midpoint as the visible glyphs.
+    let center = text.mesh_bounds.center().y;
+    if center.is_finite() && center > 0.0 {
+        std::sync::Arc::make_mut(&mut text).rect.max.y = 2.0 * center;
+    }
+    egui::Button::new(text).min_size(PROMPT_BUTTON_SIZE)
+}
+
 pub(super) struct Prompt {
     dismissed: bool,
     pub visible: bool,
@@ -248,4 +265,53 @@ fn request(completion: Completion) -> Outcome {
         })
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+#[test]
+fn prompt_buttons_center_visible_glyphs() {
+    let ctx = egui::Context::default();
+    super::localization::install_fonts(&ctx);
+    for scale in [1.0, 1.5, 2.0] {
+        ctx.set_pixels_per_point(scale);
+        for (label, primary) in [
+            ("设为默认", true),
+            ("不再提示", false),
+            ("Set as default", true),
+            ("Don’t ask again", false),
+        ] {
+            let mut bounds = egui::Rect::NOTHING;
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let text = egui::RichText::new(label);
+                        let button = prompt_button(ui, if primary { text.strong() } else { text });
+                        bounds = ui
+                            .add(workspace::button_surface(
+                                button,
+                                egui::Color32::WHITE,
+                                egui::Stroke::NONE,
+                            ))
+                            .rect;
+                    });
+                });
+            });
+            let center = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos.y + t.galley.mesh_bounds.center().y)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                (center - bounds.center().y).abs() * scale <= 0.51,
+                "{label} at {scale}x"
+            );
+            if matches!(label, "设为默认" | "不再提示") {
+                assert_eq!(bounds.size(), PROMPT_BUTTON_SIZE);
+            }
+        }
+    }
 }

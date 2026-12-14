@@ -1384,6 +1384,102 @@ pub(super) fn paint_combo_arrow(
     ));
 }
 
+pub fn radio_value<T: PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    value: T,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let palette = Palette::new(ui.ctx());
+    let selected = *current == value;
+    ui.scope(|ui| {
+        let outline = if selected {
+            palette.accent
+        } else {
+            palette.secondary_label
+        };
+        let visuals = ui.visuals_mut();
+        visuals.override_text_color = Some(palette.label);
+        for state in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.hovered,
+        ] {
+            state.bg_fill = palette.paper;
+            state.bg_stroke = egui::Stroke::new(1.25, outline);
+            state.fg_stroke.color = palette.accent;
+            state.expansion = 0.0;
+        }
+        ui.radio_value(current, value, label)
+    })
+    .inner
+}
+
+/// Use a common width so the space after short labels is clickable too.
+pub fn radio_menu<T: Copy + PartialEq, const N: usize>(
+    ui: &mut Ui,
+    current: &mut T,
+    options: [(T, &str); N],
+) -> bool {
+    let palette = Palette::new(ui.ctx());
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let rows = options.map(|(value, label)| {
+        let text = ui
+            .painter()
+            .layout_no_wrap(label.into(), font.clone(), Color32::PLACEHOLDER);
+        (value, text)
+    });
+    let width = rows
+        .iter()
+        .map(|(_, text)| text.size().x)
+        .fold(0., f32::max)
+        .ceil()
+        + 38.;
+    let mut clicked = false;
+    ui.spacing_mut().item_spacing.y = 2.;
+    for (value, text) in rows {
+        let selected = *current == value;
+        let size = egui::vec2(width, (text.size().y + 10.).max(27.));
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::RadioButton,
+                ui.is_enabled(),
+                selected,
+                text.text(),
+            )
+        });
+        let painter = ui.painter();
+        let hovered = response.hovered() || response.has_focus();
+        let center = egui::pos2(rect.left() + 13., rect.center().y);
+        let ink = if selected {
+            palette.accent
+        } else {
+            palette.label
+        };
+        let outline = if selected || hovered {
+            palette.accent
+        } else {
+            palette.secondary_label
+        };
+        let width = if hovered { 1.5 } else { 1.0 };
+        painter.circle_stroke(center, 5.5, Stroke::new(width, outline));
+        if selected {
+            painter.circle_filled(center, 3., palette.accent);
+        }
+        painter.galley(
+            egui::pos2(rect.left() + 27., rect.center().y - text.size().y / 2.),
+            text,
+            ink,
+        );
+        if response.clicked() {
+            *current = value;
+            clicked = true;
+        }
+    }
+    clicked
+}
+
 pub fn field_option<T: PartialEq>(
     ui: &mut Ui,
     current: &mut T,
@@ -1596,6 +1692,71 @@ mod tests {
                 .count();
             assert_eq!(fields, 2, "{theme:?}");
         }
+    }
+
+    #[test]
+    fn radio_selection_uses_theme_accent_in_both_themes() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let context = egui::Context::default();
+            context.set_theme(theme);
+            let mut current = 1;
+            let output = context.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    radio_menu(ui, &mut current, [(0, "Single"), (1, "Two")]);
+                });
+            });
+            let palette = Palette::for_dark_mode(theme == egui::Theme::Dark);
+            assert!(!output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Rect(rect) if rect.fill == palette.selected
+            )));
+            let circles: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(circle) => Some(circle),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(circles.len(), 3);
+            assert!(circles[1].center.y - circles[0].center.y >= 29.);
+            assert_eq!(circles[1].radius, 5.5);
+            assert_eq!(circles[0].stroke.color, palette.secondary_label);
+            assert_eq!(circles[1].stroke.color, palette.accent);
+            assert_eq!(circles[2].fill, palette.accent);
+        }
+    }
+
+    #[test]
+    fn layout_menu_accepts_clicks_past_short_labels() {
+        let ctx = egui::Context::default();
+        let mut current = 1;
+        let mut target = egui::Pos2::ZERO;
+        for press in [None, Some(true), Some(false)] {
+            let mut input = egui::RawInput::default();
+            if let Some(pressed) = press {
+                input.events.push(egui::Event::PointerMoved(target));
+                input.events.push(egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let top = ui.cursor().top();
+                    let menu = ui.scope(|ui| {
+                        radio_menu(
+                            ui,
+                            &mut current,
+                            [(0, "Single"), (1, "Two pages with cover")],
+                        )
+                    });
+                    target = egui::pos2(menu.response.rect.right() - 5., top + 13.);
+                });
+            });
+        }
+        assert_eq!(current, 0);
     }
 
     #[test]

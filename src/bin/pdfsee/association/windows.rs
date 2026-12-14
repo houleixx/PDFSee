@@ -114,7 +114,17 @@ pub fn register_and_open_settings() -> io::Result<()> {
     command.extend(path.as_os_str().encode_wide());
     command.extend(wide("\" \"%1\""));
     let class = format!(r"Software\Classes\{PROG_ID}");
+    let mut icon = path.as_os_str().to_owned();
+    icon.push(",0");
+    let icon = wide(icon);
     set_value(&class, None, &wide("PDF document"))?;
+    set_value(&format!(r"{class}\DefaultIcon"), None, &icon)?;
+    set_value(
+        &format!(r"{class}\Application"),
+        Some("ApplicationIcon"),
+        &icon,
+    )?;
+    set_value(CAPABILITIES, Some("ApplicationIcon"), &icon)?;
     set_value(&format!(r"{class}\shell\open\command"), None, &command)?;
     set_value(CAPABILITIES, Some("ApplicationName"), &wide(NAME))?;
     set_value(

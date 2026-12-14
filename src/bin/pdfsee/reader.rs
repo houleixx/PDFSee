@@ -17,7 +17,7 @@ use super::{
     appearance, association, batch_export, editing, highlight, menu_style,
     navigation::Navigation,
     ocr,
-    page_view::{Orientation, PageStack, PageView},
+    page_view::{Orientation, PageLayout, PageStack, PageView},
     pdf,
     reader_render::{self, Request as RenderRequest, Size as RenderSize},
     search::Search,
@@ -33,6 +33,7 @@ use std::{
     sync::Arc,
 };
 
+const PAGE_LAYOUT_KEY: &str = "pdfsee.reader.layout";
 const TOOL_SIDEBAR_VISIBLE_KEY: &str = "pdfsee.tools.visible";
 
 struct OpenDocument<'engine> {
@@ -52,7 +53,7 @@ struct OpenDocument<'engine> {
     scroll_to_page: bool,
     scroll_position: Option<f32>,
     scroll_anchor: Option<(usize, f32)>,
-    scroll_layout: Option<(egui::Vec2, Zoom, Orientation)>,
+    scroll_layout: Option<(egui::Vec2, Zoom, Orientation, PageLayout)>,
     zoom: Zoom,
     orientation: Orientation,
     search: Search,
@@ -503,6 +504,7 @@ pub(super) struct Reader<'engine> {
     active: Option<usize>,
     workspace: Tool,
     rail_visible: bool,
+    page_layout: PageLayout,
     preferred_rail_visible: bool,
     rail_width: workspace::SidebarWidth,
     reader_width: workspace::SidebarWidth,
@@ -568,6 +570,9 @@ impl<'engine> Reader<'engine> {
             active: None,
             workspace: Tool::Reader,
             rail_visible: true,
+            page_layout: storage
+                .and_then(|s| eframe::get_value(s, PAGE_LAYOUT_KEY))
+                .unwrap_or_default(),
             preferred_rail_visible: storage
                 .and_then(|storage| eframe::get_value(storage, TOOL_SIDEBAR_VISIBLE_KEY))
                 .unwrap_or(true),
@@ -1724,8 +1729,31 @@ impl<'engine> Reader<'engine> {
             });
     }
 
+    const TOOLBAR_TRAILING_BUTTONS: usize = 5;
+    const DIVIDER_WIDTH: f32 = 6.;
+    const PAGE_NUMBER_WIDTH: f32 = 48.;
+
+    fn fit_toolbar_spacing(ui: &mut egui::Ui, count_label: &str) {
+        let label = ui.painter().layout_no_wrap(
+            count_label.into(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            ui.visuals().text_color(),
+        );
+        // 12 leading buttons, 5 dividers, page number, page count and zoom.
+        let buttons = 12 + Self::TOOLBAR_TRAILING_BUTTONS;
+        let fixed = buttons as f32 * workspace::READER_CONTROL_WIDTH
+            + 5. * Self::DIVIDER_WIDTH
+            + Self::PAGE_NUMBER_WIDTH
+            + Zoom::PRESET_WIDTH
+            + label.size().x.ceil();
+        let gaps = (buttons + 5 + 3 - 1) as f32;
+        let gap = ((ui.available_width() - fixed) / gaps).floor().max(3.);
+        ui.spacing_mut().item_spacing.x = gap.min(ui.spacing().item_spacing.x);
+    }
+
     fn reader_divider(ui: &mut egui::Ui, palette: &Palette) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 16.0), egui::Sense::hover());
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(Self::DIVIDER_WIDTH, 16.0), egui::Sense::hover());
         ui.painter().vline(
             rect.center().x,
             rect.y_range(),
@@ -2203,27 +2231,7 @@ impl<'engine> Reader<'engine> {
                     ),
                     (true, tr("Save to original file", "保存到原文件")),
                 ] {
-                    let selected = dialog.in_place == in_place;
-                    ui.scope(|ui| {
-                        let outline = if selected {
-                            palette.accent
-                        } else {
-                            palette.secondary_label
-                        };
-                        let visuals = ui.visuals_mut();
-                        visuals.override_text_color = Some(palette.label);
-                        for state in [
-                            &mut visuals.widgets.inactive,
-                            &mut visuals.widgets.active,
-                            &mut visuals.widgets.hovered,
-                        ] {
-                            state.bg_fill = palette.paper;
-                            state.bg_stroke = egui::Stroke::new(1.25, outline);
-                            state.fg_stroke.color = palette.accent;
-                            state.expansion = 0.0;
-                        }
-                        ui.radio_value(&mut dialog.in_place, in_place, label);
-                    });
+                    workspace::radio_value(ui, &mut dialog.in_place, in_place, label);
                 }
             }
             ui.add_space(6.0);
@@ -4456,6 +4464,7 @@ impl<'engine> Reader<'engine> {
 
 impl eframe::App for Reader<'_> {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, PAGE_LAYOUT_KEY, &self.page_layout);
         self.presentation.save(storage);
         self.language.save(storage);
         appearance::save(self.appearance, storage);
@@ -4622,17 +4631,16 @@ impl eframe::App for Reader<'_> {
             self.show_workspace_header(context, &palette);
         }
         if self.association_prompt.visible {
-            const BUTTON_WIDTH: f32 = 76.0;
-            const BUTTON_HEIGHT: f32 = 24.0;
+            let size = association::PROMPT_BUTTON_SIZE;
             egui::TopBottomPanel::top("default-pdf-banner")
                 .frame(palette.frame(palette.selected, 12, 6))
                 .show(context, |ui| {
                     ui.horizontal(|ui| {
                         let text_width =
-                            (ui.available_width() - 2.0 * (BUTTON_WIDTH + ui.spacing().item_spacing.x))
+                            (ui.available_width() - 2.0 * (size.x + ui.spacing().item_spacing.x))
                                 .max(60.0);
                         ui.allocate_ui_with_layout(
-                            egui::vec2(text_width, BUTTON_HEIGHT),
+                            egui::vec2(text_width, size.y),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| ui.add(egui::Label::new(
                                 egui::RichText::new(tr(
@@ -4647,12 +4655,11 @@ impl eframe::App for Reader<'_> {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(workspace::button_surface(
-                                    egui::Button::new(
+                                    association::prompt_button(
+                                        ui,
                                         egui::RichText::new(tr("Don’t ask again", "不再提示"))
-                                            .size(13.0)
                                             .color(palette.label),
-                                    )
-                                    .min_size(egui::vec2(BUTTON_WIDTH, BUTTON_HEIGHT)),
+                                    ),
                                     palette.paper,
                                     egui::Stroke::new(1.0, palette.rule),
                                 ))
@@ -4668,13 +4675,12 @@ impl eframe::App for Reader<'_> {
                                 .add_enabled(
                                     self.workspace_can_switch(),
                                     workspace::button_surface(
-                                        egui::Button::new(
+                                        association::prompt_button(
+                                            ui,
                                             egui::RichText::new(tr("Set as default", "设为默认"))
-                                                .size(13.0)
                                                 .strong()
                                                 .color(egui::Color32::WHITE),
-                                        )
-                                        .min_size(egui::vec2(BUTTON_WIDTH, BUTTON_HEIGHT)),
+                                        ),
                                         palette.primary,
                                         egui::Stroke::NONE,
                                     ),
@@ -4707,6 +4713,8 @@ impl eframe::App for Reader<'_> {
                             if let Some(index) = self.active {
                                 let current = self.documents[index].page;
                                 let count = self.documents[index].document.page_count();
+                                let count_label = format!("/ {count}");
+                                Self::fit_toolbar_spacing(ui, &count_label);
                                 if workspace::control(
                                     ui,
                                     toolbar_icon!("panel-left"),
@@ -4735,10 +4743,13 @@ impl eframe::App for Reader<'_> {
                                 let jump = ui
                                     .scope(|ui| {
                                         workspace::reader_field_style(ui);
-                                        ui.add_sized(egui::vec2(48.0, 28.0), jump_field)
+                                        ui.add_sized(
+                                            egui::vec2(Self::PAGE_NUMBER_WIDTH, 28.0),
+                                            jump_field,
+                                        )
                                     })
                                     .inner;
-                                ui.label(format!("/ {count}"));
+                                ui.label(count_label);
                                 let next = ui
                                     .add_enabled_ui(current + 1 < count, |ui| {
                                         workspace::control(
@@ -4769,6 +4780,23 @@ impl eframe::App for Reader<'_> {
                                 {
                                     zoom_multiplier *= 1.1;
                                 }
+                                workspace::reader_menu(ui, toolbar_icon!("two-pages"), |ui| {
+                                    if workspace::radio_menu(
+                                        ui,
+                                        &mut self.page_layout,
+                                        [
+                                            (PageLayout::Single, tr("Single page", "单页连续")),
+                                            (PageLayout::Two, tr("Two pages", "双页连续")),
+                                            (
+                                                PageLayout::Cover,
+                                                tr("Two pages with cover", "双页连续（独立封面）"),
+                                            ),
+                                        ],
+                                    ) {
+                                        ui.close_menu();
+                                    }
+                                })
+                                .on_hover_text(tr("Page layout", "阅读布局"));
                                 if previous {
                                     self.change_page(context, current - 1);
                                 } else if next {
@@ -4873,8 +4901,10 @@ impl eframe::App for Reader<'_> {
                                 {
                                     self.begin_password_save(true);
                                 }
-                                let trailing_width = 4.0 * workspace::READER_CONTROL_WIDTH
-                                    + 3.0 * ui.spacing().item_spacing.x;
+                                let trailing_width = Self::TOOLBAR_TRAILING_BUTTONS as f32
+                                    * workspace::READER_CONTROL_WIDTH
+                                    + (Self::TOOLBAR_TRAILING_BUTTONS - 1) as f32
+                                        * ui.spacing().item_spacing.x;
                                 if ui.available_size_before_wrap().x < trailing_width {
                                     ui.end_row();
                                 }
@@ -5162,9 +5192,13 @@ impl eframe::App for Reader<'_> {
                         });
                     }
                     let viewport = ui.available_rect_before_wrap();
-                    let points = open
-                        .orientation
-                        .displayed_size(open.page_sizes[usize::from(open.page)]);
+                    let active_page = usize::from(open.page);
+                    let (zoom_viewport, points) = self.page_layout.zoom_bounds(
+                        &open.page_sizes,
+                        active_page,
+                        open.orientation,
+                        viewport.size(),
+                    );
                     if can_interact {
                         if ui.rect_contains_pointer(viewport) {
                             zoom_multiplier *= ui.input(|input| input.zoom_delta());
@@ -5185,15 +5219,25 @@ impl eframe::App for Reader<'_> {
                                 }
                             });
                         }
-                        open.zoom.adjust(viewport.size(), points, zoom_multiplier);
+                        open.zoom.adjust(zoom_viewport, points, zoom_multiplier);
                     }
                     let stack = PageStack::new(
                         &open.page_sizes,
                         viewport.size(),
                         open.zoom,
                         open.orientation,
+                        self.page_layout,
                     );
-                    let scroll_layout = (viewport.size(), open.zoom, open.orientation);
+                    let scroll_layout = (
+                        viewport.size(),
+                        open.zoom,
+                        open.orientation,
+                        self.page_layout,
+                    );
+                    let layout_changed = open.scroll_layout != Some(scroll_layout);
+                    let mode_changed = open
+                        .scroll_layout
+                        .is_some_and(|old| old.3 != self.page_layout);
                     let jump = std::mem::take(&mut open.scroll_to_page);
                     let max_scroll = (stack.size.y - viewport.height()).max(0.0);
                     let mut scroll = egui::ScrollArea::both()
@@ -5202,11 +5246,25 @@ impl eframe::App for Reader<'_> {
                         .animated(false)
                         .drag_to_scroll(!open.selection.enabled && open.page_tool.is_none())
                         .id_salt((&open.path, "continuous-pages"));
-                    if jump {
+                    if (jump || layout_changed)
+                        && (self.page_layout != PageLayout::Single || mode_changed)
+                    {
+                        let rect = stack.rect(active_page, stack.size.x);
+                        scroll = scroll.horizontal_scroll_offset(
+                            (rect.center().x - viewport.width() / 2.0)
+                                .clamp(0.0, (stack.size.x - viewport.width()).max(0.0)),
+                        );
+                    }
+                    if jump
+                        || (mode_changed
+                            && open
+                                .scroll_anchor
+                                .is_some_and(|(page, _)| page != active_page))
+                    {
                         scroll = scroll.vertical_scroll_offset(
                             stack.offset(usize::from(open.page), 0.0).min(max_scroll),
                         );
-                    } else if open.scroll_layout != Some(scroll_layout) {
+                    } else if layout_changed {
                         if let Some((page, fraction)) = open.scroll_anchor {
                             let page = page.min(open.page_sizes.len() - 1);
                             scroll = scroll.vertical_scroll_offset(
@@ -5235,7 +5293,7 @@ impl eframe::App for Reader<'_> {
                             open.scroll_forward =
                                 open.scroll_position.is_none_or(|old| viewport.top() > old);
                         }
-                        open.scroll_anchor = Some(stack.anchor(viewport.top()));
+                        open.scroll_anchor = Some(stack.anchor(viewport.top(), active_page));
                         let press = ui
                             .input(|input| {
                                 input
@@ -5259,15 +5317,18 @@ impl eframe::App for Reader<'_> {
                                     .contains(point)
                             })
                         });
-                        let scrolled_page = if can_interact && !jump && scrolled && !pointer_down {
-                            if viewport.bottom() >= stack.size.y - 1.0 {
+                        let scrolled_page = if can_interact
+                            && !jump
+                            && !layout_changed
+                            && scrolled
+                            && !pointer_down
+                        {
+                            if self.page_layout == PageLayout::Single
+                                && viewport.bottom() >= stack.size.y - 1.0
+                            {
                                 visible.clone().last()
                             } else {
-                                stack.most_visible(
-                                    visible.clone(),
-                                    viewport.top(),
-                                    viewport.bottom(),
-                                )
+                                stack.most_visible(visible.clone(), viewport, active_page)
                             }
                         } else {
                             None
@@ -6321,7 +6382,7 @@ fn tool_sidebar_expands_only_when_leaving_the_last_document() {
 
 #[cfg(test)]
 #[test]
-fn restores_the_saved_tool_sidebar_visibility() {
+fn restores_the_saved_tool_sidebar_visibility_and_page_layout() {
     #[derive(Default)]
     struct TestStorage(HashMap<String, String>);
 
@@ -6341,7 +6402,9 @@ fn restores_the_saved_tool_sidebar_visibility() {
     let mut storage = TestStorage::default();
     let mut reader = Reader::new(Err("test"), VecDeque::new(), Some(&storage), &context);
     assert!(reader.rail_visible);
-    for visible in [false, true] {
+    assert_eq!(reader.page_layout, PageLayout::Single);
+    for (visible, layout) in [(false, PageLayout::Two), (true, PageLayout::Cover)] {
+        reader.page_layout = layout;
         #[cfg(target_os = "macos")]
         reader.handle_native_menu_command(&context, super::macos_open::MenuCommand::ToggleSidebar);
         #[cfg(not(target_os = "macos"))]
@@ -6351,6 +6414,7 @@ fn restores_the_saved_tool_sidebar_visibility() {
         let reopened = Reader::new(Err("test"), VecDeque::new(), Some(&storage), &context);
         assert!(reopened.rail_visible);
         assert_eq!(reopened.preferred_rail_visible, visible);
+        assert_eq!(reopened.page_layout, layout);
     }
 }
 
@@ -6409,6 +6473,78 @@ fn save_as_recovers_collapsed_height_after_reopening() {
     reader.begin_password_save(true);
     let reopened = measure(&mut reader);
     assert_eq!(reopened, collapsed);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the PDFium 7350 shared library"]
+fn reader_toolbar_fits_compact_window() {
+    let engine = pdf::test_engine();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("toolbar.pdf");
+    let mut sample = engine.create_new_pdf().unwrap();
+    for _ in 0..6 {
+        sample
+            .pages_mut()
+            .create_page_at_end(pdfium_render::prelude::PdfPagePaperSize::a4())
+            .unwrap();
+    }
+    sample.save_to_file(&path).unwrap();
+    let context = egui::Context::default();
+    super::localization::install_fonts(&context);
+    let _ = context.run(
+        egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &context);
+    reader.open(&context, path, None);
+    reader.rail_visible = false;
+    let mut frame = eframe::Frame::_new_kittest();
+    for width in [829., 800., 1000., 680.] {
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.),
+                )),
+                max_texture_side: Some(4096),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut reader, ctx, &mut frame),
+        );
+        // The presentation button is vector drawn. The other 16 toolbar
+        // buttons use 16-point images. Count the largest aligned group.
+        let icons = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r)
+                    if r.brush.is_some() && r.rect.size() == egui::Vec2::splat(16.) =>
+                {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut row = icons
+            .iter()
+            .map(|p| icons.iter().filter(|q| q.y == p.y).collect::<Vec<_>>())
+            .max_by_key(Vec::len)
+            .unwrap();
+        assert_eq!(
+            row.len(),
+            if width == 680. { 12 } else { 16 },
+            "width {width}"
+        );
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert!(row.last().unwrap().x < width);
+        assert!(row
+            .windows(2)
+            .all(|pair| pair[1].x - pair[0].x >= workspace::READER_CONTROL_WIDTH));
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ pub enum Zoom {
 }
 
 impl Zoom {
+    pub const PRESET_WIDTH: f32 = 104.;
     const LOGICAL_PIXELS_PER_POINT: f32 = 96.0 / 72.0;
     const PRESETS: [Self; 11] = [
         Self::Automatic,
@@ -40,7 +41,7 @@ impl Zoom {
         super::workspace::field_combo(
             ui,
             "pdf-zoom",
-            104.0,
+            Self::PRESET_WIDTH,
             selected,
             |ui| {
                 for preset in Self::PRESETS {
