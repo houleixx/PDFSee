@@ -700,11 +700,16 @@ pub fn rail(ui: &mut Ui, palette: &Palette, active: Tool) -> (Option<Tool>, egui
     ui.add_space(16.0 - ui.spacing().item_spacing.y);
     let footer_bottom = ui.max_rect().bottom();
     let footer_top = footer_bottom - 29.5;
+    let footer = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), footer_top..=footer_bottom);
     let list_height = (footer_top - ui.next_widget_position().y).max(0.0);
     egui::ScrollArea::vertical()
         .max_height(list_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Keep the scroll area's extra paint margin out of the fixed footer.
+            let mut clip = ui.clip_rect();
+            clip.max.y = clip.max.y.min(footer_top);
+            ui.set_clip_rect(clip);
             ui.spacing_mut().item_spacing.y = 0.0;
             for ((english, chinese), tools) in Tool::GROUPS {
                 ui.add_space(11.0);
@@ -810,11 +815,9 @@ pub fn rail(ui: &mut Ui, palette: &Palette, active: Tool) -> (Option<Tool>, egui
                 }
             }
         });
-    ui.painter().hline(
-        ui.max_rect().x_range(),
-        footer_top,
-        Stroke::new(1.0, palette.rule),
-    );
+    ui.painter().rect_filled(footer, 0, palette.rail);
+    ui.painter()
+        .hline(footer.x_range(), footer_top, Stroke::new(1.0, palette.rule));
     ui.painter().text(
         egui::pos2(ui.max_rect().left() + 8.0, footer_bottom - 8.25),
         egui::Align2::LEFT_CENTER,
@@ -1829,6 +1832,59 @@ mod tests {
         let (hover_rect, fill, _) = frame(rect.center());
         assert_eq!(hover_rect, rect);
         assert_eq!(fill, Some(shade_button(primary, 0.79)));
+    }
+
+    #[test]
+    fn scrolling_tools_stay_above_the_opaque_footer() {
+        let context = egui::Context::default();
+        crate::localization::install_fonts(&context);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            let palette = Palette::new(&context);
+            for delta in [0.0, -17.0, -38.0] {
+                let frame = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(200., 470.),
+                        )),
+                        events: vec![
+                            egui::Event::PointerMoved(egui::pos2(90., 200.)),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0., delta),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            rail(ui, &palette, Tool::Reader);
+                        });
+                    },
+                );
+                let top = frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.fill == palette.rail && r.fill.a() == 255 => {
+                            Some(r.rect.top())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                for s in &frame.shapes {
+                    if let egui::Shape::Text(t) = &s.shape {
+                        if Tool::GROUPS.iter().any(|(_, tools)| {
+                            tools.iter().any(|tool| tool.label() == t.galley.text())
+                        }) {
+                            assert!(s.clip_rect.bottom() <= top);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
