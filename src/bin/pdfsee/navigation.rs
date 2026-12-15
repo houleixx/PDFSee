@@ -177,7 +177,7 @@ impl Navigation {
             &[(false, tr("Pages", "页面")), (true, tr("Contents", "目录"))],
             egui::vec2(ui.available_width(), 26.),
         );
-        ui.separator();
+        ui.add_space(12.0 - ui.spacing().item_spacing.y);
         if self.show_bookmarks {
             self.show_bookmarks(ui, document, page).map(Action::Jump)
         } else {

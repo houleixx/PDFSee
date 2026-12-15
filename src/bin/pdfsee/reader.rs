@@ -36,6 +36,72 @@ use std::{
 const PAGE_LAYOUT_KEY: &str = "pdfsee.reader.layout";
 const TOOL_SIDEBAR_VISIBLE_KEY: &str = "pdfsee.tools.visible";
 
+const TAB_GAP: f32 = 10.0;
+const TAB_MIN: f32 = 110.0;
+const TAB_MAX: f32 = 215.0;
+
+fn fit_tab_widths(widths: &mut [f32], available: f32) {
+    let mut remaining = available - widths.len().saturating_sub(1) as f32 * TAB_GAP;
+    if widths.iter().sum::<f32>() <= remaining {
+        return;
+    }
+    // Short titles keep their natural width. Share the rest among longer titles.
+    let mut sorted = widths.to_vec();
+    sorted.sort_unstable_by(f32::total_cmp);
+    for (i, width) in sorted.into_iter().enumerate() {
+        let cap = (remaining / (widths.len() - i) as f32).floor().max(TAB_MIN);
+        if width > cap {
+            for width in widths {
+                *width = width.min(cap);
+            }
+            break;
+        }
+        remaining -= width;
+    }
+}
+
+fn tab_title(ui: &egui::Ui, title: &str, active: bool) -> Arc<egui::Galley> {
+    let mut text = egui::RichText::new(title).size(13.0);
+    if active {
+        text = text.family(egui::FontFamily::Name("ui-bold".into()));
+    }
+    egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    )
+}
+
+fn compact_tab_title(ui: &egui::Ui, title: &str, active: bool, width: f32) -> Arc<egui::Galley> {
+    let chars: Vec<_> = title.chars().collect();
+    let extension = title
+        .rsplit_once('.')
+        .map_or(0, |(_, ext)| ext.chars().count() + 1);
+    let mut best = tab_title(ui, "…", active);
+    let mut low = 1;
+    let mut high = chars.len().saturating_sub(1);
+    while low <= high {
+        let keep = (low + high) / 2;
+        let head = keep.saturating_sub(extension) / 2;
+        let tail = keep - head;
+        let short: String = chars[..head]
+            .iter()
+            .copied()
+            .chain(['…'])
+            .chain(chars[chars.len() - tail..].iter().copied())
+            .collect();
+        let candidate = tab_title(ui, &short, active);
+        if candidate.size().x <= width {
+            best = candidate;
+            low = keep + 1;
+        } else {
+            high = keep - 1;
+        }
+    }
+    best
+}
+
 struct OpenDocument<'engine> {
     document: pdf::Document<'engine>,
     path: PathBuf,
@@ -502,6 +568,8 @@ pub(super) struct Reader<'engine> {
     highlight_color: highlight::Color,
     documents: Vec<OpenDocument<'engine>>,
     active: Option<usize>,
+    tab_offset: f32,
+    tab_layout: Option<(usize, f32, f32, f32)>,
     workspace: Tool,
     rail_visible: bool,
     page_layout: PageLayout,
@@ -568,6 +636,8 @@ impl<'engine> Reader<'engine> {
             highlight_color: highlight::Color::load(storage),
             documents: Vec::new(),
             active: None,
+            tab_offset: 0.0,
+            tab_layout: None,
             workspace: Tool::Reader,
             rail_visible: true,
             page_layout: storage
@@ -751,6 +821,7 @@ impl<'engine> Reader<'engine> {
             self.rail_visible = index.is_none() || self.preferred_rail_visible;
         }
         self.active = index;
+        self.tab_layout = None;
         self.error = None;
         let title = self.window_title();
         context.send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -1795,44 +1866,115 @@ impl<'engine> Reader<'engine> {
                 left.add_space(10.0);
                 self.tool_sidebar_button(&mut left);
                 Self::reader_divider(&mut left, &palette);
+                let mut widths = Vec::with_capacity(self.documents.len());
+                let mut labels = Vec::with_capacity(self.documents.len());
+                for (index, open) in self.documents.iter().enumerate() {
+                    let title = open
+                        .path
+                        .file_name()
+                        .unwrap_or(open.path.as_os_str())
+                        .to_string_lossy();
+                    let active = self.active == Some(index);
+                    let dirty = open.dirty();
+                    let leading = if dirty { 19.0 } else { 12.0 };
+                    let full = tab_title(ui, &title, active);
+                    widths.push((full.size().x.ceil() + leading + 46.0).clamp(TAB_MIN, TAB_MAX));
+                    labels.push((open, title, active, dirty, leading, full));
+                }
+                fit_tab_widths(&mut widths, tabs.width());
+                let mut content_width = 0.0;
+                let mut active_bounds = None;
+                for (index, &width) in widths.iter().enumerate() {
+                    if index > 0 {
+                        content_width += TAB_GAP;
+                    }
+                    if self.active == Some(index) {
+                        active_bounds = Some((index, content_width, content_width + width));
+                    }
+                    content_width += width;
+                }
+                let overflow = content_width > tabs.width();
+                let button_width = workspace::READER_CONTROL_WIDTH;
+                if overflow {
+                    tabs.max.x -= 2.0 * button_width + 4.0;
+                }
+                let viewport = tabs.width().max(1.0);
+                let limit = (content_width - viewport).max(0.0);
+                // Reveal the selection once, then allow scrolling away from it.
+                let layout =
+                    active_bounds.map(|(index, left, right)| (index, left, right, viewport));
+                if self.tab_layout != layout {
+                    if let Some((_, left, right)) = active_bounds {
+                        self.tab_offset = self.tab_offset.max(right - viewport).min(left);
+                    }
+                    self.tab_layout = layout;
+                }
+                self.tab_offset = self.tab_offset.clamp(0.0, limit);
+                if overflow {
+                    for (i, direction, label) in [
+                        (0, -1.0, tr("Scroll tabs left", "向左滚动标签页")),
+                        (1, 1.0, tr("Scroll tabs right", "向右滚动标签页")),
+                    ] {
+                        let center = egui::pos2(
+                            tabs.right() + 4.0 + (i as f32 + 0.5) * button_width,
+                            tabs.center().y,
+                        );
+                        let rect =
+                            egui::Rect::from_center_size(center, egui::Vec2::splat(button_width));
+                        let mut arrow = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                        let available = if direction < 0.0 {
+                            self.tab_offset > 0.0
+                        } else {
+                            self.tab_offset < limit
+                        };
+                        let icon = workspace::image(context, toolbar_icon!("chevron-up"), 16.0)
+                            .rotate(
+                                direction * std::f32::consts::FRAC_PI_2,
+                                egui::Vec2::splat(0.5),
+                            )
+                            .tint(ui.visuals().text_color());
+                        let button = egui::Button::image(icon).min_size(rect.size());
+                        if arrow
+                            .add_enabled(
+                                enabled && available,
+                                workspace::button_surface(
+                                    button,
+                                    egui::Color32::TRANSPARENT,
+                                    egui::Stroke::NONE,
+                                ),
+                            )
+                            .on_hover_text(label)
+                            .clicked()
+                        {
+                            self.tab_offset =
+                                (self.tab_offset + direction * viewport * 0.8).clamp(0.0, limit);
+                        }
+                    }
+                }
                 let mut tab_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs));
+                tab_ui.set_clip_rect(tabs.intersect(ui.clip_rect()));
+                tab_ui.style_mut().always_scroll_the_only_direction = true;
                 let tab_list = tab_ui.add_enabled_ui(enabled, |ui| {
                     egui::ScrollArea::horizontal()
+                        .min_scrolled_width(1.0)
+                        .horizontal_scroll_offset(self.tab_offset)
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                for (index, open) in self.documents.iter().enumerate() {
+                                ui.spacing_mut().item_spacing.x = TAB_GAP;
+                                for (index, (open, title, active, dirty, leading, full)) in
+                                    labels.into_iter().enumerate()
+                                {
                                     ui.push_id(&open.path, |ui| {
-                                        let title = open
-                                            .path
-                                            .file_name()
-                                            .unwrap_or(open.path.as_os_str())
-                                            .to_string_lossy();
-                                        let active = self.active == Some(index);
-                                        let dirty = open.dirty();
-                                        let text = egui::RichText::new(title.as_ref()).size(13.0);
-                                        let text = if active {
-                                            text.family(egui::FontFamily::Name("ui-bold".into()))
-                                        } else {
-                                            text
-                                        };
-                                        let text = egui::WidgetText::from(text);
-                                        let leading = if dirty { 19.0 } else { 12.0 };
-                                        let full = text.clone().into_galley(
-                                            ui,
-                                            Some(egui::TextWrapMode::Extend),
-                                            f32::INFINITY,
-                                            egui::TextStyle::Button,
-                                        );
-                                        let width = (full.size().x.ceil() + leading + 46.0)
-                                            .clamp(92.0, 215.0);
                                         let (tab, _) = ui.allocate_exact_size(
-                                            egui::vec2(width, TAB_HEIGHT),
+                                            egui::vec2(widths[index], TAB_HEIGHT),
                                             egui::Sense::hover(),
                                         );
+                                        let compact = tab.width() < 140.0;
+                                        let leading = if compact { leading - 4.0 } else { leading };
+                                        let close_inset = if compact { 15.0 } else { 18.0 };
                                         let close_rect = egui::Rect::from_center_size(
-                                            egui::pos2(tab.right() - 18.0, tab.center().y),
+                                            egui::pos2(tab.right() - close_inset, tab.center().y),
                                             egui::vec2(24.0, 28.0),
                                         );
                                         let title_rect = egui::Rect::from_min_max(
@@ -1901,7 +2043,10 @@ impl<'engine> Reader<'engine> {
                                         workspace::button_focus(ui, &dismiss, 5);
                                         if dirty {
                                             painter.circle_filled(
-                                                egui::pos2(tab.left() + 11.0, tab.center().y),
+                                                egui::pos2(
+                                                    tab.left() + leading - 8.0,
+                                                    tab.center().y,
+                                                ),
                                                 3.0,
                                                 palette.accent,
                                             );
@@ -1910,12 +2055,7 @@ impl<'engine> Reader<'engine> {
                                         let label = if full.size().x <= label_width {
                                             full
                                         } else {
-                                            text.into_galley(
-                                                ui,
-                                                Some(egui::TextWrapMode::Truncate),
-                                                label_width,
-                                                egui::TextStyle::Button,
-                                            )
+                                            compact_tab_title(ui, &title, active, label_width)
                                         };
                                         let label_pos = egui::pos2(
                                             tab.left() + leading,
@@ -1954,12 +2094,18 @@ impl<'engine> Reader<'engine> {
                                     });
                                 }
                             });
-                        });
+                        })
                 });
+                self.tab_offset = tab_list.inner.state.offset.x;
+                let plus_left = if overflow {
+                    strip.right() - inset
+                } else {
+                    tab_list.response.rect.right()
+                };
                 let mut right = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(egui::Rect::from_min_max(
-                            egui::pos2(tab_list.response.rect.right(), tabs.top()),
+                            egui::pos2(plus_left, tabs.top()),
                             strip.max,
                         ))
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
@@ -6547,6 +6693,15 @@ fn reader_toolbar_fits_compact_window() {
     }
 }
 
+#[test]
+fn tabs_shrink_long_titles_before_scrolling() {
+    let mut widths = [110.0, 215.0, 215.0];
+    fit_tab_widths(&mut widths, 450.0);
+    assert_eq!(widths, [110.0, 160.0, 160.0]);
+    fit_tab_widths(&mut widths, 349.0);
+    assert_eq!(widths, [110.0; 3]);
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires the PDFium 7350 shared library"]
@@ -6570,8 +6725,8 @@ fn compact_tabs_keep_both_controls_visible_when_tabs_overflow() {
     let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &context);
     for name in [
         "first-document.pdf",
-        "second-document.pdf",
-        "third-document.pdf",
+        "项目费用审批表十二月汇总.pdf",
+        "26112000001872589636.pdf",
     ] {
         let path = directory.path().join(name);
         sample.save_to_file(&path).unwrap();
@@ -6579,7 +6734,7 @@ fn compact_tabs_keep_both_controls_visible_when_tabs_overflow() {
     }
     assert_eq!(reader.documents.len(), 3);
     let initial_visibility = reader.rail_visible;
-    let mut draw = |width, events| {
+    let draw = |reader: &mut Reader, width, events| {
         context.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -6602,8 +6757,32 @@ fn compact_tabs_keep_both_controls_visible_when_tabs_overflow() {
             })
             .collect::<Vec<_>>()
     };
-    let wide = controls(draw(1000.0, vec![]));
-    let narrow = controls(draw(320.0, vec![]));
+    let wide = controls(draw(&mut reader, 1000.0, vec![]));
+    let compact = draw(&mut reader, 450.0, vec![]);
+    assert!(compact.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) => {
+            let name = text.galley.text();
+            name.starts_with('2')
+                && name.contains('…')
+                && name.ends_with("6.pdf")
+                && text.galley.size().x <= 71.0
+        }
+        _ => false,
+    }));
+    assert_eq!(reader.tab_offset, 0.0);
+    assert!(compact.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) => {
+            let name = text.galley.text();
+            name.starts_with('项')
+                && name.contains('…')
+                && name.ends_with("总.pdf")
+                && text.galley.size().x <= 71.0
+        }
+        _ => false,
+    }));
+    let _ = draw(&mut reader, 449.0, vec![]);
+    assert!(reader.tab_offset > 0.0);
+    let narrow = controls(draw(&mut reader, 320.0, vec![]));
     assert_eq!(wide.len(), 2);
     assert_eq!(narrow.len(), 2);
     assert_eq!(narrow[0], wide[0]);
@@ -6613,15 +6792,47 @@ fn compact_tabs_keep_both_controls_visible_when_tabs_overflow() {
     assert_eq!(wide[1].center().y, narrow[1].center().y);
     assert!((narrow[1].center().x - 291.5).abs() <= 0.5);
     assert!(wide[1].left() > 320.0 && wide[1].right() < 800.0);
-    let pos = narrow[0].center();
-    let click = |pressed| egui::Event::PointerButton {
+    let click = |pos, pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    let _ = draw(320.0, vec![egui::Event::PointerMoved(pos), click(true)]);
-    let _ = draw(320.0, vec![click(false)]);
+    let press = |reader: &mut Reader, pos| {
+        let _ = draw(
+            reader,
+            320.0,
+            vec![egui::Event::PointerMoved(pos), click(pos, true)],
+        );
+        let _ = draw(reader, 320.0, vec![click(pos, false)]);
+    };
+    let end = reader.tab_offset;
+    assert!(end > 0.0);
+    press(&mut reader, egui::pos2(230.0, 23.0));
+    let _ = draw(&mut reader, 320.0, vec![]);
+    assert!(reader.tab_offset < end);
+    press(&mut reader, egui::pos2(257.0, 23.0));
+    assert!((reader.tab_offset - end).abs() < 1.0);
+    reader.activate(&context, Some(0));
+    let _ = draw(&mut reader, 320.0, vec![]);
+    assert_eq!(reader.tab_offset, 0.0);
+    let _ = draw(
+        &mut reader,
+        320.0,
+        vec![
+            egui::Event::PointerMoved(egui::pos2(110.0, 23.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -5.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(reader.tab_offset > 0.0);
+    reader.activate(&context, Some(2));
+    let _ = draw(&mut reader, 320.0, vec![]);
+    assert!((reader.tab_offset - end).abs() < 1.0);
+    press(&mut reader, narrow[0].center());
     assert_ne!(reader.rail_visible, initial_visibility);
 }
 
