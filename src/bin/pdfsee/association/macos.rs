@@ -143,7 +143,7 @@ extern "C" fn completed(_: *const CompletionBlock, error: Id) {
     let pending = PENDING.lock().unwrap().take();
     if let Some(completion) = pending {
         completion.finish(if error.is_null() {
-            Ok(())
+            Ok(super::Status::Confirmed)
         } else {
             Err(instructions().into())
         });

@@ -64,8 +64,12 @@ pub fn should_prompt() -> bool {
         return false;
     }
 
-    buffer.fill(0);
-    length = buffer.len() as u32;
+    matches!(is_default(&executable), Ok(false))
+}
+
+fn is_default(executable: &Path) -> io::Result<bool> {
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
     let result = unsafe {
         AssocQueryStringW(
             0,
@@ -81,10 +85,18 @@ pub fn should_prompt() -> bool {
         .position(|&unit| unit == 0)
         .unwrap_or(buffer.len());
     // HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) means .pdf has no default.
-    result as u32 == 0x80070483
-        || (result == 0
-            && end != 0
-            && !same_path(Path::new(&OsString::from_wide(&buffer[..end])), &executable))
+    if result as u32 == 0x80070483 {
+        return Ok(false);
+    }
+    if result != 0 || end == 0 {
+        return Err(io::Error::other(format!(
+            "AssocQueryStringW (.pdf): {result:#x}"
+        )));
+    }
+    Ok(same_path(
+        Path::new(&OsString::from_wide(&buffer[..end])),
+        executable,
+    ))
 }
 
 fn set_value(key: &str, name: Option<&str>, data: &[u16]) -> io::Result<()> {
@@ -108,8 +120,14 @@ fn set_value(key: &str, name: Option<&str>, data: &[u16]) -> io::Result<()> {
     }
 }
 
-pub fn register_and_open_settings() -> io::Result<()> {
+pub(super) fn request(action: super::Action) -> io::Result<super::Status> {
     let path = std::env::current_exe()?;
+    super::resolve_windows(action, is_default(&path), || {
+        register_and_open_settings(&path)
+    })
+}
+
+fn register_and_open_settings(path: &Path) -> io::Result<()> {
     let mut command = vec![u16::from(b'"')];
     command.extend(path.as_os_str().encode_wide());
     command.extend(wide("\" \"%1\""));
