@@ -211,9 +211,41 @@ impl<'engine> Document<'engine> {
         index: u16,
         compact: bool,
     ) -> Result<RenderedPage, PdfiumError> {
+        self.render_reader_with_config(index, reader_page_config(compact))
+    }
+
+    pub(super) fn render_screen(
+        &self,
+        index: u16,
+        [width, height]: [i32; 2],
+    ) -> Result<RenderedPage, PdfiumError> {
+        let screen_config = || PdfRenderConfig::new().set_target_size(width, height);
+        let mut rendered = self.render_reader_with_config(index, screen_config())?;
+        let config = screen_config();
         let page = self.0.pages().get(index.into())?;
-        let config = reader_page_config(compact);
-        let notes = self.reader_note_hits(index, compact).unwrap_or_default();
+        let regions = page.objects().iter().filter_map(|object| {
+            let text = object.as_text_object()?;
+            let color = text.fill_color().ok()?;
+            if !text.is_visible()
+                || [color.red(), color.green(), color.blue(), color.alpha()] != [0, 0, 0, 255]
+            {
+                return None;
+            }
+            rect_to_pixels(&page, text.bounds().ok()?.to_rect(), &config).ok()
+        });
+        sharpen_text_edges(&mut rendered, regions);
+        Ok(rendered)
+    }
+
+    fn render_reader_with_config(
+        &self,
+        index: u16,
+        config: PdfRenderConfig,
+    ) -> Result<RenderedPage, PdfiumError> {
+        let page = self.0.pages().get(index.into())?;
+        let notes = self
+            .note_hits_with_config(index, &config)
+            .unwrap_or_default();
         let mut rendered = page.render_with_config(&config)?.as_image()?.into_rgba8();
         if notes.is_empty() {
             return Ok(rgba_page(rendered.into()));
@@ -728,9 +760,16 @@ impl<'engine> Document<'engine> {
         index: u16,
         compact: bool,
     ) -> Result<Vec<NoteHit>, PdfiumError> {
+        self.note_hits_with_config(index, &reader_page_config(compact))
+    }
+
+    fn note_hits_with_config(
+        &self,
+        index: u16,
+        config: &PdfRenderConfig,
+    ) -> Result<Vec<NoteHit>, PdfiumError> {
         let editable = self.0.permissions().can_add_or_modify_text_annotations()?;
         let page = self.0.pages().get(index.into())?;
-        let config = reader_page_config(compact);
         Ok(page
             .annotations()
             .iter()
@@ -742,7 +781,7 @@ impl<'engine> Document<'engine> {
                 }
                 Some(NoteHit {
                     index,
-                    bounds: rect_to_pixels(&page, annotation.bounds().ok()?, &config).ok()?,
+                    bounds: rect_to_pixels(&page, annotation.bounds().ok()?, config).ok()?,
                     draggable: editable && !note.is_locked() && !note.is_read_only(),
                 })
             })
@@ -1265,6 +1304,51 @@ pub fn rotate_page(page: &mut PdfPage<'_>, offset: PdfPageRenderRotation) -> Res
     Ok(())
 }
 
+// Apply a mild four-neighbour unsharp mask to antialiased black text only.
+// Sample the original intensities so overlapping text bounds never compound.
+fn sharpen_text_edges(page: &mut RenderedPage, regions: impl Iterator<Item = SearchRect>) {
+    let [width, height] = page.size;
+    if width < 3 || height < 3 {
+        return;
+    }
+    let mut regions = regions.peekable();
+    if regions.peek().is_none() {
+        return;
+    }
+    let source: Vec<_> = page.pixels.chunks_exact(4).map(|p| p[0]).collect();
+    let mut budget = width * height * 2;
+    for [(x0, y0), (x1, y1)] in regions {
+        let left = x0.min(x1).clamp(1, width as i32 - 1) as usize;
+        let right = x0.max(x1).clamp(1, width as i32 - 1) as usize;
+        let top = y0.min(y1).clamp(1, height as i32 - 1) as usize;
+        let bottom = y0.max(y1).clamp(1, height as i32 - 1) as usize;
+        // Bound work on documents containing many overlapping text objects.
+        let area = (right - left) * (bottom - top);
+        if area > budget {
+            break;
+        }
+        budget -= area;
+        for y in top..bottom {
+            for i in y * width + left..y * width + right {
+                let value = source[i] as i16;
+                if value == 0 || value == 255 {
+                    continue;
+                }
+                let pixel = &mut page.pixels[4 * i..4 * i + 4];
+                if pixel[0] != pixel[1] || pixel[1] != pixel[2] || pixel[3] != 255 {
+                    continue;
+                }
+                let sum = source[i - 1] as i16
+                    + source[i + 1] as i16
+                    + source[i - width] as i16
+                    + source[i + width] as i16;
+                let delta = ((4 * value - sum) / 8).clamp(-40, 40);
+                pixel[..3].fill((value + delta).clamp(0, 255) as u8);
+            }
+        }
+    }
+}
+
 fn rgba_page(image: image::DynamicImage) -> RenderedPage {
     let image = image.into_rgba8();
     RenderedPage {
@@ -1436,6 +1520,67 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn reader_sharpens_only_gray_edges_in_text_regions_once() {
+        let mut page = RenderedPage {
+            size: [7, 3],
+            pixels: vec![255; 7 * 3 * 4],
+        };
+        page.pixels[32..48].copy_from_slice(&[
+            130, 130, 130, 255, 32, 80, 100, 255, 140, 140, 140, 128, 120, 120, 120, 255,
+        ]);
+        let original = page.pixels.clone();
+        sharpen_text_edges(&mut page, std::iter::empty());
+        assert_eq!(page.pixels, original);
+        let region = [(4, 10), (-10, -10)];
+        sharpen_text_edges(&mut page, [region, region].into_iter());
+        assert_eq!(&page.pixels[..32], &original[..32]);
+        assert_eq!(&page.pixels[32..36], &[96, 96, 96, 255]);
+        assert_eq!(&page.pixels[36..], &original[36..]);
+    }
+
+    #[test]
+    #[ignore = "requires the PDFium 7350 shared library"]
+    fn reader_small_text_matches_screen_pixels() {
+        let engine = test_engine();
+        let mut fixture = engine.create_new_pdf().unwrap();
+        let font = fixture.fonts_mut().helvetica();
+        {
+            let mut page = fixture
+                .pages_mut()
+                .create_page_at_end(PdfPagePaperSize::a4())
+                .unwrap();
+            page.objects_mut()
+                .create_text_object(
+                    PdfPoints::new(20.0),
+                    PdfPoints::new(740.0),
+                    "Small print 123456789",
+                    font,
+                    PdfPoints::new(10.0),
+                )
+                .unwrap();
+        }
+        let document =
+            Document::from_snapshot(engine, fixture.save_to_bytes().unwrap(), None).unwrap();
+        let displayed = document.render_screen(0, [795, 1125]).unwrap();
+        let page = document.0.pages().get(0).unwrap();
+        let reference = page
+            .render_with_config(&PdfRenderConfig::new().set_target_size(795, 1125))
+            .unwrap()
+            .as_image()
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(displayed.size, [795, 1125]);
+        assert!(reference.pixels().any(|p| p[0] < 128));
+        let dark_pixels = |pixels: &[u8]| pixels.chunks_exact(4).filter(|p| p[0] < 64).count();
+        assert!(dark_pixels(&displayed.pixels) > dark_pixels(reference.as_raw()));
+        for (output, input) in displayed.pixels.chunks_exact(4).zip(reference.pixels()) {
+            if input[0] == 255 || input[0] == 0 {
+                assert_eq!(output, &input.0);
+            }
+        }
     }
 
     #[test]

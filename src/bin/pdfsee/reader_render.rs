@@ -10,6 +10,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Size {
     Full,
+    Screen([i32; 2]),
     Compact,
     Thumbnail,
 }
@@ -18,6 +19,60 @@ pub enum Size {
 pub struct Request {
     pub page: u16,
     pub size: Size,
+}
+
+// Keep the interaction bitmap in stable PDF coordinates. Only the display
+// texture follows the viewport and monitor scale.
+pub struct ScreenPage {
+    size: [i32; 2],
+    ready: bool,
+    pub texture: Option<egui::TextureHandle>,
+}
+
+impl ScreenPage {
+    pub fn new(size: [i32; 2]) -> Self {
+        Self {
+            size,
+            ready: false,
+            texture: None,
+        }
+    }
+
+    pub fn request(&mut self, page: u16, size: [i32; 2]) -> Option<Request> {
+        if self.size != size {
+            *self = Self::new(size);
+        }
+        (!self.ready).then_some(Request {
+            page,
+            size: Size::Screen(size),
+        })
+    }
+
+    pub fn complete(
+        &mut self,
+        context: &egui::Context,
+        size: [i32; 2],
+        image: Option<egui::ColorImage>,
+    ) {
+        if self.size == size {
+            self.ready = true;
+            self.texture = image.map(|image| {
+                context.load_texture("pdf-screen", image, egui::TextureOptions::NEAREST)
+            });
+        }
+    }
+}
+
+pub fn screen_size(points: egui::Vec2, scale: f32) -> Option<[i32; 2]> {
+    let pixels = (points * scale).round();
+    // Bound the extra texture for large zoom levels and oversized pages.
+    (pixels.min_elem() >= 1.0 && pixels.max_elem() <= 4096.0 && pixels.x * pixels.y <= 8_388_608.0)
+        .then_some([pixels.x as i32, pixels.y as i32])
+}
+
+pub fn align_page(rect: egui::Rect, scale: f32) -> egui::Rect {
+    let origin = (rect.min.to_vec2() * scale).round() / scale;
+    egui::Rect::from_min_size(origin.to_pos2(), (rect.size() * scale).round() / scale)
 }
 
 #[derive(Default)]
@@ -63,6 +118,7 @@ impl Worker {
                     let result = match &document {
                         Ok(document) => match request.size {
                             Size::Full => document.render_reader(request.page),
+                            Size::Screen(size) => document.render_screen(request.page, size),
                             Size::Compact => document.render_reader_page(request.page, true),
                             Size::Thumbnail => document.thumbnail(request.page),
                         }
@@ -209,6 +265,35 @@ pub fn selection_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_pixels_follow_scale_and_rotation() {
+        let rect = egui::Rect::from_min_size(egui::pos2(13.3, -20.5), egui::vec2(795.2, 1125.1));
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let aligned = align_page(rect, scale);
+            for corner in [aligned.min, aligned.max] {
+                let pixels = corner.to_vec2() * scale;
+                assert!((pixels - pixels.round()).length() < 0.001);
+            }
+            let rotated = crate::page_view::Orientation::Right.displayed_size(rect.size());
+            let [w, h] = screen_size(rotated, scale).unwrap();
+            assert_eq!([h, w], screen_size(aligned.size(), scale).unwrap());
+        }
+        assert_eq!(screen_size(rect.size(), 1.0), Some([795, 1125]));
+        assert_eq!(screen_size(rect.size(), 5.0), None);
+    }
+
+    #[test]
+    fn late_render_cannot_replace_new_zoom() {
+        let mut screen = ScreenPage::new([795, 1125]);
+        let next = [1590, 2250];
+        assert!(screen.request(1, next).is_some());
+        let context = egui::Context::default();
+        screen.complete(&context, [795, 1125], None);
+        assert!(screen.request(1, next).is_some());
+        screen.complete(&context, next, None);
+        assert!(screen.request(1, next).is_none());
+    }
 
     #[test]
     fn selection_tints_page_background_without_recoloring_dark_text() {

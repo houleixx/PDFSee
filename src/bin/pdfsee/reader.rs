@@ -111,6 +111,7 @@ struct OpenDocument<'engine> {
     selection_bounds: Option<[usize; 4]>,
     page_sizes: Vec<egui::Vec2>,
     adjacent_pages: HashMap<u16, (RenderSize, Option<egui::TextureHandle>)>,
+    screen_pages: HashMap<u16, reader_render::ScreenPage>,
     nearby_pages: std::ops::Range<usize>,
     renderer: Option<reader_render::Worker>,
     full_render_failed: bool,
@@ -223,6 +224,7 @@ impl<'engine> OpenDocument<'engine> {
             // annotation-free thumbnails can stay visible while the worker restarts.
             self.adjacent_pages.remove(&self.page);
         }
+        self.screen_pages.clear();
         self.renderer = None;
         self.full_render_failed = false;
         self.page_image = None;
@@ -311,7 +313,12 @@ impl<'engine> OpenDocument<'engine> {
 
     fn paint_adjacent_page(&mut self, ui: &egui::Ui, page: u16, rect: egui::Rect) {
         if let Some((size, Some(texture))) = self.adjacent_pages.get(&page) {
-            self.orientation.paint(ui.painter(), rect, texture.id());
+            let shown = self
+                .screen_pages
+                .get(&page)
+                .and_then(|p| p.texture.as_ref())
+                .unwrap_or(texture);
+            self.orientation.paint(ui.painter(), rect, shown.id());
             let view = PageView::new(rect, texture.size_vec2(), self.orientation);
             let compact = *size == RenderSize::Compact;
             self.paint_notes(ui, view, page, compact);
@@ -345,6 +352,11 @@ impl<'engine> OpenDocument<'engine> {
         }
         let texture = |image| context.load_texture("pdf-page", image, egui::TextureOptions::LINEAR);
         match request.size {
+            RenderSize::Screen(size) => {
+                if let Some(page) = self.screen_pages.get_mut(&request.page) {
+                    page.complete(context, size, result.ok());
+                }
+            }
             RenderSize::Thumbnail => self
                 .navigation
                 .store_thumbnail(request.page, result.ok().map(texture)),
@@ -396,7 +408,8 @@ impl<'engine> OpenDocument<'engine> {
             [neighbors[1], neighbors[0]]
         };
         let scale = context.pixels_per_point();
-        for page in visible.chain(neighbors.into_iter().flatten()) {
+        let mut prefetch = Vec::new();
+        for page in visible.clone().chain(neighbors.into_iter().flatten()) {
             if page == active || page >= self.page_sizes.len() {
                 continue;
             }
@@ -411,9 +424,32 @@ impl<'engine> OpenDocument<'engine> {
             let cached = self.adjacent_pages.get(&page).map(|(size, _)| *size);
             if cached.is_none() || (size == RenderSize::Full && cached == Some(RenderSize::Compact))
             {
-                requests.push(RenderRequest { page, size });
+                let request = RenderRequest { page, size };
+                if visible.contains(&usize::from(page)) {
+                    requests.push(request);
+                } else {
+                    prefetch.push(request);
+                }
             }
         }
+        self.screen_pages
+            .retain(|page, _| visible.contains(&usize::from(*page)));
+        for page in visible {
+            let points = self
+                .orientation
+                .displayed_size(stack.rect(page, stack.size.x).size());
+            let page = page as u16;
+            if let Some(size) = reader_render::screen_size(points, scale) {
+                let screen = self
+                    .screen_pages
+                    .entry(page)
+                    .or_insert_with(|| reader_render::ScreenPage::new(size));
+                requests.extend(screen.request(page, size));
+            } else {
+                self.screen_pages.remove(&page);
+            }
+        }
+        requests.extend(prefetch);
         requests.extend(
             self.navigation
                 .missing_thumbnails()
@@ -773,6 +809,7 @@ impl<'engine> Reader<'engine> {
                     selection_bounds: None,
                     page_sizes,
                     adjacent_pages: HashMap::new(),
+                    screen_pages: HashMap::new(),
                     nearby_pages: 0..0,
                     renderer: None,
                     full_render_failed: false,
@@ -5503,7 +5540,10 @@ impl eframe::App for Reader<'_> {
                             egui::Sense::hover()
                         };
                         for page in visible {
-                            let rect = stack.rect(page, width).translate(origin.to_vec2());
+                            let rect = reader_render::align_page(
+                                stack.rect(page, width).translate(origin.to_vec2()),
+                                context.pixels_per_point(),
+                            );
                             let response =
                                 ui.interact(rect, ui.id().with(("pdf-page-surface", page)), sense);
                             if can_interact {
@@ -5558,6 +5598,12 @@ impl eframe::App for Reader<'_> {
                                     .text_editor
                                     .as_ref()
                                     .and_then(|e| e.preview.as_ref())
+                                    .or_else(|| {
+                                        open.screen_pages
+                                            .get(&open.page)
+                                            .filter(|_| open.selection_bounds.is_none())
+                                            .and_then(|p| p.texture.as_ref())
+                                    })
                                     .unwrap_or(texture);
                                 open.orientation.paint(ui.painter(), rect, shown.id());
                                 let create =
