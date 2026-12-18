@@ -87,7 +87,7 @@ pub fn show(
             .inner
         });
         let (delete, cancel) = card.inner;
-        *open = !cancel && !card.should_close();
+        *open = !cancel && !super::workspace::dialog_escape(&card);
         return (delete && *open).then_some(EditAction::DeletePage(page));
     }
     let mut action = None;
@@ -321,7 +321,7 @@ pub fn show(
             content(ui);
             ui.button(tr("Close", "关闭")).clicked()
         });
-        *open = !card.inner && !card.should_close();
+        *open = !card.inner && !super::workspace::dialog_escape(&card);
         return action;
     }
     if let Some(panel) = window.show(context, content) {
@@ -684,6 +684,31 @@ impl NoteDrag {
 mod tests {
     use super::*;
     use crate::page_view::{Orientation, PageView};
+
+    #[test]
+    fn backdrop_preserves_note_drafts_and_delete_confirmation() {
+        let annotations = [Annotation {
+            index: 0,
+            note: Some("Original".into()),
+            editable: true,
+        }];
+        for mut dialog in [
+            Dialog::Annotations {
+                selected: Some(0),
+                text: "Draft".into(),
+            },
+            Dialog::DeletePage(0),
+        ] {
+            let mut open = true;
+            crate::workspace::assert_modal_dismissal(|ctx| {
+                assert!(show(&mut dialog, ctx, &annotations, &mut open).is_none());
+                if let Dialog::Annotations { text, .. } = &dialog {
+                    assert_eq!(text, "Draft");
+                }
+                open
+            });
+        }
+    }
 
     #[test]
     fn note_popup_stays_clear_of_the_marker() {

@@ -186,7 +186,7 @@ impl About {
             )
             .inner
         });
-        if card.inner || card.should_close() {
+        if card.inner || workspace::dialog_escape(&card) {
             self.visible = false;
         }
         if check_again {
@@ -376,7 +376,7 @@ fn update_prompt(
             });
         });
     });
-    if card.should_close() {
+    if workspace::dialog_escape(&card) {
         UpdateAction::Dismiss
     } else {
         action
@@ -491,6 +491,30 @@ fn parse_release(repository: &str, response: &[u8], current: &Version) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_dialogs_ignore_backdrop_clicks_but_accept_escape() {
+        let (_sender, receiver) = mpsc::channel();
+        for check in [
+            Check::Pending(receiver),
+            Check::Done(Ok(Release::Available {
+                version: Version::new(2, 0, 0),
+                url: String::new(),
+                package: None,
+            })),
+        ] {
+            let mut about = About {
+                visible: true,
+                ignored: None,
+                check,
+                download_error: None,
+            };
+            workspace::assert_modal_dismissal(|ctx| {
+                assert!(about.show(ctx).is_none());
+                about.visible
+            });
+        }
+    }
 
     #[test]
     fn failed_update_offers_website_without_starting_a_retry() {

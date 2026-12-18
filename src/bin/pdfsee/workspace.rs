@@ -123,6 +123,54 @@ pub(super) fn dialog_card(context: &egui::Context, id: &'static str) -> egui::Mo
         .backdrop_color(DIALOG_BACKDROP)
 }
 
+// Escape dismisses a dropdown first, matching egui's modal keyboard behavior.
+pub(super) fn dialog_escape<T>(modal: &egui::ModalResponse<T>) -> bool {
+    modal.is_top_modal
+        && !modal.any_popup_open
+        && modal
+            .response
+            .ctx
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+#[cfg(test)]
+pub(super) fn assert_modal_dismissal(mut show: impl FnMut(&egui::Context) -> bool) {
+    let ctx = egui::Context::default();
+    crate::localization::install_fonts(&ctx);
+    let mut frame = |events| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800., 600.),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut visible = false;
+        let _ = ctx.run(input, |ctx| visible = show(ctx));
+        visible
+    };
+    let pos = egui::pos2(4., 4.);
+    let click = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(vec![]);
+    frame(vec![egui::Event::PointerMoved(pos)]);
+    frame(vec![]);
+    frame(vec![egui::Event::PointerMoved(pos), click(true)]);
+    assert!(frame(vec![click(false)]));
+    assert!(!frame(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]));
+}
+
 pub(super) fn dialog_heading(ui: &mut Ui, title: &str) {
     ui.label(
         RichText::new(title)

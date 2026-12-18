@@ -861,7 +861,7 @@ impl Form {
                 .inner
             });
             let (cancel, save) = dialog.inner;
-            if cancel || save || dialog.should_close() {
+            if cancel || save || workspace::dialog_escape(&dialog) {
                 self.confirming = false;
             }
             if save {

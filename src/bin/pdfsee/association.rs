@@ -294,7 +294,7 @@ impl Dialog {
             })
             .inner
         });
-        let open = !card.inner && !card.should_close();
+        let open = !card.inner && !workspace::dialog_escape(&card);
         if start {
             *self = Self::start(context);
         }

@@ -534,17 +534,6 @@ struct BatchOptions {
     range: String,
 }
 
-// Never discard page selection or a pending duplex pass on a backdrop click.
-// Escape dismisses a dropdown first, matching egui's modal keyboard behavior.
-fn print_escape<T>(modal: &egui::ModalResponse<T>) -> bool {
-    modal.is_top_modal
-        && !modal.any_popup_open
-        && modal
-            .response
-            .ctx
-            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-}
-
 struct PrintOptions {
     range: String,
     paper: super::printing::Paper,
@@ -2453,7 +2442,7 @@ impl<'engine> Reader<'engine> {
             .inner
         });
         let (submit, cancel) = card.inner;
-        if cancel || card.should_close() {
+        if cancel || workspace::dialog_escape(&card) {
             return;
         }
         if submit && dialog.in_place {
@@ -2774,7 +2763,7 @@ impl<'engine> Reader<'engine> {
             .inner
         });
         let (submit, cancel) = card.inner;
-        let open = !cancel && !card.should_close();
+        let open = !cancel && !workspace::dialog_escape(&card);
         if submit {
             self.open(context, prompt.path, Some(&prompt.password));
         } else if open {
@@ -3064,7 +3053,7 @@ impl<'engine> Reader<'engine> {
                 })
                 .inner
             });
-            (!card.inner && !print_escape(&card), action)
+            (!card.inner && !workspace::dialog_escape(&card), action)
         };
         if action == Some(true) {
             if let Some(index) = self.active {
@@ -3546,7 +3535,7 @@ impl<'engine> Reader<'engine> {
             .inner
         });
         let (retry, cancel) = card.inner;
-        let visible = !card.should_close();
+        let visible = !workspace::dialog_escape(&card);
         if visible && !cancel {
             if retry {
                 self.convert_office_document(context, input);
@@ -4603,7 +4592,7 @@ impl<'engine> Reader<'engine> {
             .inner
         });
         let (submitted, cancel) = card.inner;
-        let visible = !cancel && !card.should_close();
+        let visible = !cancel && !workspace::dialog_escape(&card);
         if submitted && visible {
             let target = dialog
                 .input
@@ -6906,7 +6895,10 @@ fn print_dialog_ignores_backdrop_but_accepts_escape() {
             |ctx| {
                 let modal = egui::Modal::new(egui::Id::new("print-preview"))
                     .show(ctx, |ui| ui.set_min_size(egui::vec2(400., 300.)));
-                result = (modal.backdrop_response.clicked(), print_escape(&modal));
+                result = (
+                    modal.backdrop_response.clicked(),
+                    workspace::dialog_escape(&modal),
+                );
             },
         );
         result

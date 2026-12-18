@@ -846,7 +846,7 @@ fn manual(
         .inner
     };
     let modal = workspace::dialog_card(ctx, "manual-print").show(ctx, content);
-    if close || super::print_escape(&modal) || modal.inner {
+    if close || workspace::dialog_escape(&modal) || modal.inner {
         c.output.pass = Pass::Both;
         return (front, None);
     }
@@ -1187,5 +1187,5 @@ pub(super) fn show(
                     });
                 });
         });
-    (!close && !super::print_escape(&modal), action)
+    (!close && !workspace::dialog_escape(&modal), action)
 }
