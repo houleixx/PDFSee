@@ -231,7 +231,7 @@ impl<'a> Reader<'a> {
                 Err(mpsc::TryRecvError::Empty) => {
                     if !file_picker::waiting(
                         context,
-                        pending.started,
+                        pending.started.elapsed(),
                         Some(&pending.name),
                         pending.preview.as_ref(),
                     ) {

@@ -142,7 +142,7 @@ impl Reader<'_> {
         let started = picker.started;
         let cancel = std::mem::take(&mut self.cancel_picker);
         self.poll_picker(ctx, cancel);
-        if self.picker.is_some() && waiting(ctx, started, None, None) {
+        if self.picker.is_some() && waiting(ctx, started.elapsed(), None, None) {
             self.poll_picker(ctx, true);
         }
     }
@@ -176,7 +176,7 @@ const WAIT_DELAY: Duration = Duration::from_millis(500);
 
 pub(super) fn waiting(
     ctx: &egui::Context,
-    started: Instant,
+    elapsed: Duration,
     name: Option<&str>,
     preview: Option<&egui::TextureHandle>,
 ) -> bool {
@@ -186,8 +186,8 @@ pub(super) fn waiting(
     if name.is_none() && !cfg!(target_os = "linux") {
         return false;
     }
-    if let Some(remaining) = WAIT_DELAY.checked_sub(started.elapsed()) {
-        ctx.request_repaint_after(remaining);
+    if elapsed < WAIT_DELAY {
+        ctx.request_repaint_after(WAIT_DELAY - elapsed);
         return false;
     }
     let palette = workspace::Palette::new(ctx);
@@ -245,7 +245,7 @@ mod tests {
         crate::localization::install_fonts(&ctx);
         let frame = |elapsed, name| {
             ctx.run(egui::RawInput::default(), |ctx| {
-                assert!(!waiting(ctx, Instant::now() - elapsed, name, None));
+                assert!(!waiting(ctx, elapsed, name, None));
             })
         };
         let long_wait = Duration::from_secs(5);
@@ -256,6 +256,9 @@ mod tests {
         );
         let pdf = Some("sample.pdf");
         assert!(frame(Duration::ZERO, pdf).shapes.is_empty());
+        assert!(frame(WAIT_DELAY - Duration::from_millis(1), pdf)
+            .shapes
+            .is_empty());
         frame(WAIT_DELAY, pdf);
         assert!(!frame(WAIT_DELAY, pdf).shapes.is_empty());
     }
