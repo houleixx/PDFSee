@@ -8,7 +8,7 @@ use semver::Version;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 const DEFAULT_REPOSITORY: &str = "houleixx/PDFSee";
-const VERSION_HINT: &str = "https://pdfsee.pages.dev/updates/latest";
+const RELEASE_MANIFEST: &str = "https://pdfsee.pages.dev/updates/latest.json";
 const IGNORE_KEY: &str = "pdfsee.ignored_update_version";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
@@ -409,29 +409,23 @@ fn check_release(
     current: &Version,
     mut get: impl FnMut(&str, &str) -> Result<Vec<u8>, String>,
 ) -> Result<Release, String> {
-    // A cached tag can skip the API call, but never supplies an installer or digest.
-    let hint = (repository == DEFAULT_REPOSITORY)
-        .then(|| get(VERSION_HINT, "5"))
+    let manifest = (repository == DEFAULT_REPOSITORY)
+        .then(|| get(RELEASE_MANIFEST, "5"))
         .and_then(Result::ok)
-        .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
-        .and_then(|json| stable_version(json.get("tag_name")?.as_str()?));
-    if hint.as_ref() == Some(current) {
-        return Ok(Release::Current);
-    }
+        .and_then(|body| parse_release(repository, &body, current));
+    // Only fall back when the site cannot supply a usable release. Keep a
+    // validated release page if GitHub is also unavailable.
+    let fallback = match manifest {
+        Some(Release::Available { package: None, .. }) | None => manifest,
+        Some(release) => return Ok(release),
+    };
     let api = format!("https://api.github.com/repos/{repository}/releases/latest");
     get(&api, "15")
         .and_then(|body| {
             parse_release(repository, &body, current)
                 .ok_or_else(|| update_check_error(None).to_owned())
         })
-        .or_else(|error| {
-            let version = hint.filter(|v| v > current).ok_or(error)?;
-            Ok(Release::Available {
-                url: format!("https://github.com/{repository}/releases/tag/v{version}"),
-                version,
-                package: None,
-            })
-        })
+        .or_else(|error| fallback.ok_or(error))
 }
 
 fn request(url: &str, timeout: &str) -> Result<Vec<u8>, String> {
@@ -522,16 +516,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn current_hint_avoids_github_and_new_hint_cannot_supply_a_package() {
+    fn website_manifest_offers_installation_without_github_api() {
+        #[cfg(target_os = "linux")]
+        if crate::linux_update::formats().is_empty() {
+            return;
+        }
+        let body = include_bytes!("../../../website/updates/latest.json");
+        let result = check_release(DEFAULT_REPOSITORY, &Version::new(1, 1, 16), |url, _| {
+            assert_eq!(url, RELEASE_MANIFEST);
+            Ok(body.to_vec())
+        });
+        assert!(matches!(
+            result,
+            Ok(Release::Available {
+                package: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn invalid_manifest_digest_retries_github_for_package() {
+        let body = include_bytes!("../../../website/updates/latest.json");
+        let damaged = String::from_utf8_lossy(body).replace("sha256:", "invalid:");
+        let mut requests = Vec::new();
+        let result = check_release(DEFAULT_REPOSITORY, &Version::new(1, 1, 16), |url, _| {
+            requests.push(url.to_owned());
+            Ok(if url == RELEASE_MANIFEST {
+                damaged.as_bytes()
+            } else {
+                body
+            }
+            .to_vec())
+        });
+        assert_eq!(
+            requests,
+            [
+                RELEASE_MANIFEST,
+                "https://api.github.com/repos/houleixx/PDFSee/releases/latest"
+            ]
+        );
+        assert_eq!(
+            result.ok(),
+            parse_release(DEFAULT_REPOSITORY, body, &Version::new(1, 1, 16))
+        );
+    }
+
+    #[test]
+    fn current_manifest_skips_github_and_missing_package_preserves_release_page() {
         let current = Version::new(1, 1, 16);
         let result = check_release(DEFAULT_REPOSITORY, &current, |url, _| {
-            assert_eq!(url, VERSION_HINT);
-            Ok(br#"{"tag_name":"v1.1.16"}"#.to_vec())
+            assert_eq!(url, RELEASE_MANIFEST);
+            Ok(br#"{"tag_name":"v1.1.16","draft":false,"prerelease":false}"#.to_vec())
         });
         assert_eq!(result, Ok(Release::Current));
         let result = check_release(DEFAULT_REPOSITORY, &current, |url, _| {
-            if url == VERSION_HINT {
-                Ok(br#"{"tag_name":"v1.1.17"}"#.to_vec())
+            if url == RELEASE_MANIFEST {
+                Ok(
+                    br#"{"tag_name":"v1.1.17","draft":false,"prerelease":false,"assets":[]}"#
+                        .to_vec(),
+                )
             } else {
                 Err("rate limited".into())
             }
@@ -547,18 +591,21 @@ mod tests {
     }
 
     #[test]
-    fn github_handles_unavailable_or_invalid_hints_and_custom_repositories() {
+    fn github_handles_invalid_manifests_and_custom_repositories() {
         for repo in [DEFAULT_REPOSITORY, "other/example"] {
-            for hint in [
+            for manifest in [
                 Err("offline".to_owned()),
                 Ok(b"html".to_vec()),
                 Ok(br#"{"tag_name":"v1.2.0-beta"}"#.to_vec()),
-                Ok(br#"{"tag_name":"v1.2.0"}"#.to_vec()),
+                Ok(
+                    br#"{"tag_name":"v1.2.0","draft":false,"prerelease":false,"assets":[]}"#
+                        .to_vec(),
+                ),
             ] {
                 let result = check_release(repo, &Version::new(1, 1, 16), |url, _| {
-                    if url == VERSION_HINT {
+                    if url == RELEASE_MANIFEST {
                         assert_eq!(repo, DEFAULT_REPOSITORY);
-                        return hint.clone();
+                        return manifest.clone();
                     }
                     assert_eq!(
                         url,
