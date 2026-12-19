@@ -26,7 +26,7 @@ if (release.tag_name !== tag) {
 
 const version = tag.slice(1);
 const base = `https://github.com/${repo}/releases`;
-const downloadBase = repo === 'houleixx/PDFSee' ? `https://pdfsee.pages.dev/gh/${repo}/releases` : base;
+const downloadBase = repo === 'houleixx/PDFSee' ? 'https://pdfsee.pages.dev/download' : `${base}/download`;
 const macos = `PDFSee-macos-${version}.dmg`;
 const windows = `PDFSee-windows-${version}-arm64-x64.exe`;
 const packages = {
@@ -45,7 +45,7 @@ for (const [platform, name] of Object.entries(packages)) {
   if (!sha || !Number.isSafeInteger(asset.size) || asset.size <= 0) {
     throw new Error(`正式版本缺少安装包或校验信息：${name}`);
   }
-  targets.set(platform, `href="${downloadBase}/download/${tag}/${name}" data-bytes="${asset.size}" data-sha256="${sha[1]}"`);
+  targets.set(platform, `href="${downloadBase}/${tag}/${name}" data-bytes="${asset.size}" data-sha256="${sha[1]}"`);
 }
 
 const pages = ['index.html', 'en/index.html'].map(name => {
@@ -58,7 +58,7 @@ const pages = ['index.html', 'en/index.html'].map(name => {
       if (!targets.has(platform)) throw new Error(`未知下载入口：${platform}`);
       if (found.has(platform)) throw new Error(`${name} 有重复的 ${platform} 下载入口。`);
       found.add(platform);
-      const prefix = [`${base}/tag/`, `${base}/download/`, `${downloadBase}/download/`].find(p => url.startsWith(p));
+      const prefix = [`${base}/tag/`, `${base}/download/`, `${downloadBase}/`].find(p => url.startsWith(p));
       const current = prefix && stableTag.exec(url.slice(prefix.length).split('/')[0]);
       newerLink ||= Boolean(current && isNewer(current));
       return targets.get(platform);

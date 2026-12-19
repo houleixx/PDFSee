@@ -3,16 +3,16 @@ import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import worker from '../website/_worker.js';
 
-const base = 'https://pdfsee.pages.dev/gh/';
-const path = 'houleixx/PDFSee/releases/download/v1.1.16/PDFSee-macos-1.1.16.dmg';
+const base = 'https://pdfsee.pages.dev/download/';
+const path = 'v1.1.16/PDFSee-macos-1.1.16.dmg';
 const invoke = (suffix, init, ctx) => worker.fetch(new Request(base + suffix, init), {}, ctx);
 
 test('only versioned houleixx release paths are eligible', async t => {
   const routes = JSON.parse(readFileSync(new URL('../website/_routes.json', import.meta.url)));
-  assert.deepEqual(routes, { version: 1, include: ['/gh/*'], exclude: [] });
+  assert.deepEqual(routes, { version: 1, include: ['/download/*'], exclude: [] });
   const network = t.mock.method(globalThis, 'fetch', () => { throw new Error(); });
-  for (const invalid of [path.replace('houleixx', 'other'), path.replace('releases/download', 'raw'),
-    path + '?query=1', path + '/extra', path.replace('v1.1.16', 'bad%2Ftag'), '']) {
+  for (const invalid of ['other/PDFSee/releases/download/' + path, 'PicSee/raw/main/file.dmg',
+    path + '?query=1', path + '/extra/file', path.replace('v1.1.16', 'bad%2Ftag'), '']) {
     assert.equal((await invoke(invalid)).status, 404);
   }
   assert.equal((await invoke(path, { method: 'POST' })).status, 405);
@@ -39,10 +39,10 @@ test('cache complete downloads only and restrict redirects', async t => {
   assert.equal(first.status, 200);
   assert.equal(await first.text(), 'data');
   assert.match(first.headers.get('cache-control'), /2592000/);
-  assert.equal(network.mock.calls[0].arguments[0], 'https://github.com/' + path);
+  assert.equal(network.mock.calls[0].arguments[0], 'https://github.com/houleixx/PDFSee/releases/download/' + path);
   assert.equal(await (await invoke(path, {}, ctx)).text(), 'data');
   assert.equal(network.mock.callCount(), 2);
-  const other = 'houleixx/PicSee/releases/download/v1.0.0/PicSee.dmg';
+  const other = 'PicSee/v1.0.0/PicSee.dmg';
   assert.equal((await invoke(other, { method: 'HEAD' }, ctx)).status, 200);
   assert.equal((await invoke(other, { headers: { Range: 'bytes=0-3' } }, ctx)).status, 206);
   assert.equal(stored.size, 1);
@@ -58,10 +58,10 @@ test('PicSee stable link resolves the version on every request and only caches v
     put: async (key, response) => stored.set(key, response),
   } };
   t.after(() => { delete globalThis.caches; });
-  const alias = 'houleixx/PicSee/releases/latest/download/PicSee.dmg';
+  const alias = 'PicSee/latest/PicSee.dmg';
   let tag = 'v0.2.115';
   t.mock.method(globalThis, 'fetch', async url => {
-    if (url === 'https://github.com/' + alias) {
+    if (url === 'https://github.com/houleixx/PicSee/releases/latest/download/PicSee.dmg') {
       return Response.redirect('https://github.com/houleixx/PicSee/releases/download/' + tag + '/PicSee.dmg');
     }
     if (String(url).startsWith('https://github.com/')) {

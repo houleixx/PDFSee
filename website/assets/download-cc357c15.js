@@ -23,7 +23,7 @@
   let busy = false;
   for (const link of document.querySelectorAll('a[data-sha256]')) {
     link.addEventListener('click', async e => {
-      if (!plainClick(e) || !link.href.startsWith('https://pdfsee.pages.dev/gh/houleixx/PDFSee/releases/download/')) return;
+      if (!plainClick(e) || !link.href.startsWith('https://pdfsee.pages.dev/download/')) return;
       e.preventDefault();
       if (busy) return;
       busy = true;
@@ -53,7 +53,7 @@
         status.textContent = '';
       } catch {
         status.textContent = zh ? '已切换至 GitHub 直接下载。' : 'Switched to GitHub for download.';
-        location.assign('https://github.com/' + link.pathname.slice('/gh/'.length));
+        location.assign('https://github.com/houleixx/PDFSee/releases' + link.pathname);
       } finally {
         clearTimeout(timeout);
         busy = false;
