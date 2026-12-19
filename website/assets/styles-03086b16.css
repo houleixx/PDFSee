@@ -818,3 +818,27 @@ html[lang="zh-CN"] .hero-tagline strong {
   html[lang="en"] .hero-title-row .display-title { font-size: clamp(36px, 14cqi, 76px); flex-shrink: 0; }
   html[lang="en"] .hero-badge { font-size: clamp(9px, 3cqi, 16px); padding: 7px 10px; flex-shrink: 0; }
 }
+
+#linux-packages:not([hidden]) {
+  display: grid;
+  grid-template-columns: auto auto auto auto;
+  align-items: center;
+  width: min(100%, 360px);
+  margin-top: 14px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 13px;
+}
+#linux-packages a {
+  padding: 9px 3px;
+  text-align: center;
+  color: var(--primary-ink);
+}
+#linux-packages a:hover { text-decoration: underline; }
+#download-status:not(:empty) {
+  margin-top: 12px;
+  font-size: 14px;
+  color: var(--muted);
+}

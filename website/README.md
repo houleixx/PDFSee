@@ -6,7 +6,15 @@
 
 网站目录 `website/` 直接作为 Cloudflare Pages 的构建输出目录。无需构建步骤。
 
-中英文首页的 macOS 和 Windows 按钮直接下载安装包。Linux 按钮在新标签页打开 GitHub Release 的附件列表，可选择带 `-x86_64` 或 `-arm64` 后缀的 AppImage，也可选择 DEB 或 RPM。GitHub Actions 公开发布并校验安装包后，会将中英文首页三个下载按钮同步到最新正式版本，并推送到默认分支。Cloudflare Pages 会自动部署该提交。
+GitHub Actions 发布后，`scripts/update-website-downloads.cjs` 自动同步中英文首页中 8 个安装包的代理链接、文件大小和 SHA-256。Cloudflare Pages 会自动部署该提交。
+
+## 下载代理
+
+`_routes.json` 只将 `/gh/*` 发往 `_worker.js`。该函数仅接受 `GET` 和 `HEAD`，路径为 `/gh/houleixx/<仓库>/releases/download/<标签>/<文件名>`，不接受查询参数。使用固定版本标签，文件名和标签仅支持常见 ASCII 字符。PicSee 官网专用的固定地址 `/gh/houleixx/PicSee/releases/latest/download/PicSee.dmg` 先解析版本再查缓存，固定地址本身不缓存。完整下载的边缘缓存有效期设为 30 天，实际保留时间取决于边缘节点。请勿替换已发布的同名文件。分段请求直接转发，不写入整包缓存。
+
+官网普通点击优先下载代理文件，检查大小和 SHA-256 后再保存。代理连接超过 12 秒、传输超过 90 秒或校验失败时，浏览器转到原始 GitHub 链接，直连由浏览器接管。复制链接和禁用 JavaScript 时直接访问代理地址，自动回退需要 JavaScript。Linux 和统信 UOS 用户可在页面上选择架构和安装包格式。桌面端仍直接向 GitHub 查询版本，两条下载线路都校验大小和 SHA-256。
+
+可在项目根目录运行 `node --test scripts/test-download-proxy.mjs` 检查路由、缓存和上游响应。静态预览服务器不执行 Worker，安装包的绝对链接指向正式官网。
 
 ## 问题反馈
 
@@ -26,11 +34,13 @@ website/
     brand-mark-e2934915.png     # 品牌图标（导航和页脚）
     related-picsee-702c6ce4.png  # 相关产品图标
     favicon-4236d9f1.png        # 96x96 图标
-    download-343726d3.js        # 下载按钮排序
+    download-7b4d7c2a.js        # 下载按钮排序
     motion-cc4a19d8.js          # 功能区首次进入视口时渐显
     social-preview-*.jpg        # 中英文社交分享图（1200×630）
     hero-app-preview-*.webp     # 中英文首页阅读器截图（1296×996）
     feature-*.webp              # 阅读、文字与批注、页面整理、转换、压缩和水印截图（1188×792）
+  _worker.js                    # GitHub Releases 下载代理
+  _routes.json                  # 函数路由
   robots.txt
   sitemap.xml
   _headers                      # Cloudflare 缓存头

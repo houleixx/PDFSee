@@ -26,33 +26,44 @@ if (release.tag_name !== tag) {
 
 const version = tag.slice(1);
 const base = `https://github.com/${repo}/releases`;
+const downloadBase = repo === 'houleixx/PDFSee' ? `https://pdfsee.pages.dev/gh/${repo}/releases` : base;
 const macos = `PDFSee-macos-${version}.dmg`;
 const windows = `PDFSee-windows-${version}-arm64-x64.exe`;
-const uploaded = new Set(release.assets.filter(asset => asset.state === 'uploaded').map(asset => asset.name));
-for (const name of [macos, windows, `PDFSee-linux-${version}-amd64.deb`, `PDFSee-linux-${version}-arm64.deb`]) {
-  if (!uploaded.has(name)) throw new Error(`正式版本缺少安装包：${name}`);
-}
-const targets = {
-  macos: `${base}/download/${tag}/${macos}`,
-  windows: `${base}/download/${tag}/${windows}`,
-  linux: `${base}/tag/${tag}`,
+const packages = {
+  macos, windows,
+  'amd64.deb': `PDFSee-linux-${version}-amd64.deb`,
+  'arm64.deb': `PDFSee-linux-${version}-arm64.deb`,
+  'x86_64.AppImage': `PDFSee-linux-${version}-x86_64.AppImage`,
+  'arm64.AppImage': `PDFSee-linux-${version}-arm64.AppImage`,
+  'x86_64.rpm': `PDFSee-linux-${version}-x86_64.rpm`,
+  'aarch64.rpm': `PDFSee-linux-${version}-aarch64.rpm`,
 };
+const targets = new Map([['linux', `href="${base}/tag/${tag}"`]]);
+for (const [platform, name] of Object.entries(packages)) {
+  const asset = release.assets.find(a => a.name === name && a.state === 'uploaded');
+  const sha = /^sha256:([0-9a-f]{64})$/.exec(asset?.digest ?? '');
+  if (!sha || !Number.isSafeInteger(asset.size) || asset.size <= 0) {
+    throw new Error(`正式版本缺少安装包或校验信息：${name}`);
+  }
+  targets.set(platform, `href="${downloadBase}/download/${tag}/${name}" data-bytes="${asset.size}" data-sha256="${sha[1]}"`);
+}
 
 const pages = ['index.html', 'en/index.html'].map(name => {
   const path = join(process.cwd(), 'website', name);
   const html = readFileSync(path, 'utf8');
   const found = new Set();
   let newerLink = false;
-  const updated = html.replace(/href="([^"]+)"(?=[^>]*\bdata-download="(macos|windows|linux)")/g,
+  const updated = html.replace(/href="([^"]+)"(?: data-bytes="\d+" data-sha256="[a-f0-9]+")?(?=[^>]*\bdata-(?:download|package)="([^"]+)")/g,
     (match, url, platform) => {
+      if (!targets.has(platform)) throw new Error(`未知下载入口：${platform}`);
       if (found.has(platform)) throw new Error(`${name} 有重复的 ${platform} 下载入口。`);
       found.add(platform);
-      const prefix = platform === 'linux' ? `${base}/tag/` : `${base}/download/`;
-      const current = url.startsWith(prefix) && stableTag.exec(url.slice(prefix.length).split('/')[0]);
+      const prefix = [`${base}/tag/`, `${base}/download/`, `${downloadBase}/download/`].find(p => url.startsWith(p));
+      const current = prefix && stableTag.exec(url.slice(prefix.length).split('/')[0]);
       newerLink ||= Boolean(current && isNewer(current));
-      return `href="${targets[platform]}"`;
+      return targets.get(platform);
     });
-  if (found.size !== 3) throw new Error(`${name} 缺少平台下载入口。`);
+  if (found.size !== targets.size) throw new Error(`${name} 缺少平台下载入口。`);
   return { path, html, updated, newerLink };
 });
 
