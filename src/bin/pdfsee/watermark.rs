@@ -845,7 +845,7 @@ impl Form {
                 );
             });
         if self.confirming {
-            let dialog = workspace::dialog_card(ui.ctx(), "save-watermark").show(ui.ctx(), |ui| {
+            let dialog = workspace::show_dialog(ui.ctx(), "save-watermark", |ui| {
                 workspace::dialog_heading(ui, tr("Save to Current Document", "保存到原文档"));
                 ui.label(tr(
                     "Write the watermark to the current PDF?",
@@ -861,10 +861,10 @@ impl Form {
                 .inner
             });
             let (cancel, save) = dialog.inner;
-            if cancel || save || workspace::dialog_escape(&dialog) {
+            if cancel || save || dialog.dismissed {
                 self.confirming = false;
             }
-            if save {
+            if save && !cancel && !dialog.dismissed {
                 action = Some(Action::SaveCurrent);
             }
         }

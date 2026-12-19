@@ -78,9 +78,14 @@ impl Palette {
 
 pub(super) const DIALOG_BACKDROP: Color32 = Color32::from_black_alpha(77);
 
-pub(super) fn dialog_close(ui: &mut Ui, close_center: egui::Pos2, palette: &Palette) -> bool {
-    let close_rect = egui::Rect::from_center_size(close_center, egui::Vec2::splat(28.0));
-    let label = tr("Close dialog", "关闭对话框");
+const CLOSE_SIZE: f32 = 28.0;
+const CLOSE_INSET: f32 = 7.0;
+
+pub(super) fn dialog_close(ui: &mut Ui, bounds: egui::Rect) -> bool {
+    let palette = Palette::new(ui.ctx());
+    let label = tr("Close", "关闭");
+    let close_center = bounds.shrink(CLOSE_INSET + CLOSE_SIZE / 2.0).right_top();
+    let close_rect = egui::Rect::from_center_size(close_center, Vec2::splat(CLOSE_SIZE));
     let close = ui.interact(
         close_rect,
         ui.id().with("dialog-close"),
@@ -89,7 +94,7 @@ pub(super) fn dialog_close(ui: &mut Ui, close_center: egui::Pos2, palette: &Pale
     close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let active = close.hovered() || close.has_focus() || close.is_pointer_button_down_on();
     if active {
-        ui.painter().rect_filled(close_rect, 6, palette.rail_hover);
+        ui.painter().rect_filled(close_rect, 6, palette.rail);
     }
     let stroke = egui::Stroke::new(
         1.35,
@@ -111,16 +116,60 @@ pub(super) fn dialog_close(ui: &mut Ui, close_center: egui::Pos2, palette: &Pale
     close.on_hover_text(label).clicked()
 }
 
-pub(super) fn dialog_card(context: &egui::Context, id: &'static str) -> egui::Modal {
-    let palette = Palette::new(context);
-    let frame = Frame::popup(&context.style())
-        .fill(palette.paper)
-        .stroke(Stroke::new(0.5, palette.rule))
+pub(super) fn dialog_frame(context: &egui::Context) -> Frame {
+    let border = if context.style().visuals.dark_mode {
+        Stroke::NONE
+    } else {
+        Stroke::new(0.5, Color32::from_rgb(218, 215, 209))
+    };
+    Frame::popup(&context.style())
+        .fill(Palette::new(context).paper)
+        .stroke(border)
+        .shadow(egui::epaint::Shadow::NONE)
         .corner_radius(12)
-        .inner_margin(24);
-    egui::Modal::new(egui::Id::new(id))
+        .inner_margin(24)
+}
+
+pub(super) struct DialogResponse<T> {
+    pub inner: T,
+    pub dismissed: bool,
+    pub backdrop_clicked: bool,
+    pub is_top_modal: bool,
+}
+
+pub(super) fn show_dialog<T>(
+    context: &egui::Context,
+    id: &'static str,
+    content: impl FnOnce(&mut Ui) -> T,
+) -> DialogResponse<T> {
+    show_dialog_with_close(context, id, true, content)
+}
+
+pub(super) fn show_dialog_with_close<T>(
+    context: &egui::Context,
+    id: &'static str,
+    can_close: bool,
+    content: impl FnOnce(&mut Ui) -> T,
+) -> DialogResponse<T> {
+    let frame = dialog_frame(context);
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::new(id))
         .frame(frame)
         .backdrop_color(DIALOG_BACKDROP)
+        .show(context, |ui| {
+            let inner = content(ui);
+            // Auto-sized dialogs only know their actual right edge after layout.
+            if can_close {
+                close = dialog_close(ui, frame.fill_rect(ui.min_rect()));
+            }
+            inner
+        });
+    DialogResponse {
+        dismissed: can_close && (dialog_escape(&modal) || close),
+        backdrop_clicked: modal.backdrop_response.clicked(),
+        is_top_modal: modal.is_top_modal,
+        inner: modal.inner,
+    }
 }
 
 // Escape dismisses a dropdown first, matching egui's modal keyboard behavior.
@@ -172,12 +221,20 @@ pub(super) fn assert_modal_dismissal(mut show: impl FnMut(&egui::Context) -> boo
 }
 
 pub(super) fn dialog_heading(ui: &mut Ui, title: &str) {
-    ui.label(
-        RichText::new(title)
-            .size(18.0)
-            .family(egui::FontFamily::Name("ui-bold".into()))
-            .color(Palette::new(ui.ctx()).label),
-    );
+    // Leave room for the corner button even when a long title wraps.
+    Frame::new()
+        .inner_margin(Margin {
+            right: 20,
+            ..Default::default()
+        })
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(title)
+                    .size(18.0)
+                    .family(egui::FontFamily::Name("ui-bold".into()))
+                    .color(Palette::new(ui.ctx()).label),
+            );
+        });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -876,7 +933,7 @@ pub fn rail(ui: &mut Ui, palette: &Palette, active: Tool) -> (Option<Tool>, egui
     (clicked, brand)
 }
 
-pub fn welcome(ui: &mut Ui, palette: &Palette) -> (bool, Option<Tool>) {
+pub fn welcome(ui: &mut Ui, palette: &Palette, show_drop_frame: bool) -> (bool, Option<Tool>) {
     let mut open = false;
     let mut tool = None;
     let width = (ui.available_width() - 44.0).clamp(0.0, 790.0);
@@ -893,7 +950,11 @@ pub fn welcome(ui: &mut Ui, palette: &Palette) -> (bool, Option<Tool>) {
                     |ui| {
                         ui.set_width(width);
                         let card = Frame::new()
-                            .fill(palette.panel)
+                            .fill(if show_drop_frame {
+                                palette.panel
+                            } else {
+                                Color32::TRANSPARENT
+                            })
                             .corner_radius(15)
                             .inner_margin(Margin::same(18))
                             .show(ui, |ui| {
@@ -938,7 +999,9 @@ pub fn welcome(ui: &mut Ui, palette: &Palette) -> (bool, Option<Tool>) {
                                     );
                                 });
                             });
-                        dashed_border(ui, card.response.rect, palette.rule);
+                        if show_drop_frame {
+                            dashed_border(ui, card.response.rect, palette.rule);
+                        }
                         ui.add_space(16.0);
                         ui.label(
                             RichText::new(tr("Quick tools", "常用工具"))
@@ -1704,6 +1767,70 @@ pub fn segments<T: PartialEq + Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_corner_closes_only_cancellable_dialogs() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        for dark in [false, true] {
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let style = dialog_frame(&ctx);
+            assert_eq!(style.shadow, egui::epaint::Shadow::NONE);
+            assert_eq!(
+                style.stroke,
+                if dark {
+                    Stroke::NONE
+                } else {
+                    Stroke::new(0.5, Color32::from_rgb(218, 215, 209))
+                }
+            );
+            for can_close in [true, false] {
+                let draw = |events| {
+                    let mut dismissed = false;
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let response =
+                                show_dialog_with_close(ctx, "corner-test", can_close, |ui| {
+                                    dialog_heading(ui, "Dialog");
+                                    ui.allocate_space(Vec2::new(280., 60.));
+                                });
+                            dismissed = response.dismissed;
+                        },
+                    );
+                    dismissed
+                };
+                for _ in 0..3 {
+                    assert!(!draw(vec![]));
+                }
+                let corner = ctx
+                    .memory(|m| m.area_rect("corner-test").unwrap())
+                    .right_top();
+                let click = |inset: f32| {
+                    let pos = corner + egui::vec2(-inset, inset);
+                    let pointer = |pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    assert!(!draw(vec![egui::Event::PointerMoved(pos), pointer(true)]));
+                    draw(vec![pointer(false)])
+                };
+                assert!(!click(5.));
+                assert_eq!(click(9.), can_close);
+                assert_eq!(click(33.), can_close);
+                assert!(!click(37.));
+            }
+        }
+    }
 
     #[test]
     fn reader_fields_share_a_neutral_dark_surface_and_keep_the_light_style() {

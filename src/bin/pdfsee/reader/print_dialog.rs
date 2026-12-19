@@ -725,15 +725,9 @@ fn manual(
     let c = &mut dialog.print_controls;
     let front = c.output.pass == Pass::Front;
     let mut submit = false;
-    let mut close = false;
     let content = |ui: &mut Ui| {
         ui.set_width(438.);
         let palette = Palette::new(ctx);
-        close = workspace::dialog_close(
-            ui,
-            ui.max_rect().right_top() + egui::vec2(4., -4.),
-            &palette,
-        );
         workspace::outlined_field_style(ui);
         ui.spacing_mut().item_spacing.y = 12.;
         ui.spacing_mut().interact_size.y = 34.;
@@ -845,8 +839,8 @@ fn manual(
         })
         .inner
     };
-    let modal = workspace::dialog_card(ctx, "manual-print").show(ctx, content);
-    if close || workspace::dialog_escape(&modal) || modal.inner {
+    let modal = workspace::show_dialog(ctx, "manual-print", content);
+    if modal.dismissed || modal.inner {
         c.output.pass = Pass::Both;
         return (front, None);
     }
@@ -887,9 +881,8 @@ pub(super) fn show(
     let mut close = false;
     let modal = egui::Modal::new(egui::Id::new("print-preview"))
         .frame(
-            egui::Frame::popup(&context.style())
+            workspace::dialog_frame(context)
                 .fill(surface)
-                .corner_radius(10)
                 .inner_margin(0),
         )
         .backdrop_color(workspace::DIALOG_BACKDROP)
@@ -932,8 +925,8 @@ pub(super) fn show(
                     ui.painter().rect_filled(
                         header,
                         egui::CornerRadius {
-                            nw: 10,
-                            ne: 10,
+                            nw: 12,
+                            ne: 12,
                             ..Default::default()
                         },
                         bar,
@@ -941,8 +934,8 @@ pub(super) fn show(
                     ui.painter().rect_filled(
                         footer,
                         egui::CornerRadius {
-                            sw: 10,
-                            se: 10,
+                            sw: 12,
+                            se: 12,
                             ..Default::default()
                         },
                         bar,
@@ -956,7 +949,11 @@ pub(super) fn show(
                         .vline(left.right(), left.y_range(), egui::Stroke::new(1., p.rule));
                     let mut title = ui.new_child(
                         egui::UiBuilder::new()
-                            .max_rect(header.shrink2(egui::vec2(16., 10.)))
+                            .max_rect(
+                                header
+                                    .shrink2(egui::vec2(16., 10.))
+                                    .with_max_x(header.right() - 42.),
+                            )
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     title.add(workspace::image(ui.ctx(), workspace::LOGO, 21.));
@@ -972,11 +969,7 @@ pub(super) fn show(
                         )
                         .truncate(),
                     );
-                    close = workspace::dialog_close(
-                        ui,
-                        header.right_center() - egui::vec2(24., 0.),
-                        &p,
-                    );
+                    close = workspace::dialog_close(ui, bounds);
                     let area = left.shrink2(egui::vec2(12., 26.));
                     let mut stage_ui = ui.new_child(
                         egui::UiBuilder::new()

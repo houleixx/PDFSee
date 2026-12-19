@@ -134,7 +134,7 @@ impl About {
         }
         let mut check_again = false;
         let palette = workspace::Palette::new(context);
-        let card = workspace::dialog_card(context, "about-pdfsee").show(context, |ui| {
+        let card = workspace::show_dialog(context, "about-pdfsee", |ui| {
             ui.set_width(388.0);
             ui.horizontal(|ui| {
                 ui.add(workspace::image(ui.ctx(), workspace::LOGO, 44.0));
@@ -186,10 +186,9 @@ impl About {
             )
             .inner
         });
-        if card.inner || workspace::dialog_escape(&card) {
+        if card.inner || card.dismissed {
             self.visible = false;
-        }
-        if check_again {
+        } else if check_again {
             self.check_now(context);
         }
         None
@@ -250,7 +249,7 @@ fn update_prompt(
 ) -> UpdateAction {
     let palette = workspace::Palette::new(context);
     let mut action = UpdateAction::None;
-    let card = workspace::dialog_card(context, "update-available").show(context, |ui| {
+    let card = workspace::show_dialog(context, "update-available", |ui| {
         ui.set_width((context.screen_rect().width() - 80.0).clamp(280.0, 474.0));
         ui.horizontal_top(|ui| {
             ui.add(workspace::image(ui.ctx(), workspace::LOGO, 50.0));
@@ -262,20 +261,6 @@ fn update_prompt(
                         .size(14.0)
                         .color(palette.secondary_label),
                 );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui
-                    .add(workspace::button_surface(
-                        egui::Button::new(egui::RichText::new("×").size(21.0))
-                            .min_size(egui::vec2(26.0, 26.0)),
-                        egui::Color32::TRANSPARENT,
-                        egui::Stroke::NONE,
-                    ))
-                    .on_hover_text(tr("Close dialog", "关闭对话框"))
-                    .clicked()
-                {
-                    action = UpdateAction::Dismiss;
-                }
             });
         });
         ui.add_space(14.0);
@@ -376,7 +361,7 @@ fn update_prompt(
             });
         });
     });
-    if workspace::dialog_escape(&card) {
+    if card.dismissed {
         UpdateAction::Dismiss
     } else {
         action

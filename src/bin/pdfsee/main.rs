@@ -120,37 +120,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     let open_events = macos_open::Registration::start();
 
-    eframe::run_native(
-        "PDFSee",
-        options,
-        Box::new(|creation| {
-            #[cfg(windows)]
-            let startup_window =
-                windows_startup::StartupWindow::prepare(creation, restore_maximized.get());
-            localization::install_fonts(&creation.egui_ctx);
-            workspace::install_styles(&creation.egui_ctx);
-            #[cfg(target_os = "macos")]
-            macos_open::attach(&creation.egui_ctx);
-            let reader = Reader::new(
-                engine.as_ref().map_err(String::as_str),
-                arguments.map(PathBuf::from).collect(),
-                creation.storage,
-                &creation.egui_ctx,
-            );
-            #[cfg(target_os = "macos")]
-            let reader = {
-                let mut reader = reader;
-                reader.install_native_menu(open_events);
-                reader
-            };
-            #[cfg(windows)]
-            let reader = {
-                let mut reader = reader;
-                reader.startup_window = startup_window;
-                reader
-            };
-            Ok(Box::new(reader))
-        }),
-    )?;
+    std::thread::scope(|scope| {
+        eframe::run_native(
+            "PDFSee",
+            options,
+            Box::new(|creation| {
+                #[cfg(windows)]
+                let startup_window =
+                    windows_startup::StartupWindow::prepare(creation, restore_maximized.get());
+                localization::install_fonts(&creation.egui_ctx);
+                workspace::install_styles(&creation.egui_ctx);
+                #[cfg(target_os = "macos")]
+                macos_open::attach(&creation.egui_ctx);
+                let mut reader = Reader::new(
+                    engine.as_ref().map_err(String::as_str),
+                    arguments.map(PathBuf::from).collect(),
+                    creation.storage,
+                    &creation.egui_ctx,
+                );
+                reader.enable_background_open(scope);
+                #[cfg(target_os = "macos")]
+                let reader = {
+                    let mut reader = reader;
+                    reader.install_native_menu(open_events);
+                    reader
+                };
+                #[cfg(windows)]
+                let reader = {
+                    let mut reader = reader;
+                    reader.startup_window = startup_window;
+                    reader
+                };
+                Ok(Box::new(reader))
+            }),
+        )
+    })?;
     Ok(())
 }

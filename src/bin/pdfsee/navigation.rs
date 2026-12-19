@@ -17,56 +17,152 @@ pub enum Action {
     InsertFiles { gap: u16, paths: Vec<PathBuf> },
 }
 
+const LABEL_GAP: f32 = 6.0;
+const CARD_PADDING: f32 = 8.0;
+const CARD_INSET: f32 = 1.0;
+const ROW_PADDING: f32 = CARD_PADDING + CARD_INSET;
+const LABEL_HEIGHT: f32 = 11.0;
+const ROW_EXTRA: f32 = 2.0 * ROW_PADDING + LABEL_GAP + LABEL_HEIGHT;
+
+fn preview_limits(width: f32) -> egui::Vec2 {
+    // Fit the default 160-point sidebar without outgrowing the cached PDFium bitmap.
+    egui::vec2(
+        (width - 2.0 * ROW_PADDING).clamp(1.0, 156.0),
+        (width - 14.0).clamp(96.0, 144.0),
+    )
+}
+
+#[derive(Default)]
+struct ThumbnailLayout {
+    // Includes the end offset, so the last row uses the same arithmetic as the others.
+    offsets: Vec<f32>,
+    limits: egui::Vec2,
+    orientation: Orientation,
+    gap: f32,
+    scroll_y: f32,
+}
+
+impl ThumbnailLayout {
+    fn update(
+        &mut self,
+        pages: &[egui::Vec2],
+        width: f32,
+        orientation: Orientation,
+        gap: f32,
+    ) -> Option<f32> {
+        let limits = preview_limits(width.round());
+        // Page edits invalidate offsets in Navigation::clear_cache, even for same-length reorders.
+        if self.offsets.len() == pages.len() + 1
+            && self.limits == limits
+            && self.orientation == orientation
+            && self.gap == gap
+        {
+            return None;
+        }
+        let anchor = if self.offsets.len() == pages.len() + 1 && !pages.is_empty() {
+            let first = self.row_at(self.scroll_y);
+            let fraction = (self.scroll_y - self.offsets[first]) / self.stride(first);
+            Some((first, fraction))
+        } else {
+            None
+        };
+        self.limits = limits;
+        self.orientation = orientation;
+        self.gap = gap;
+        self.offsets.clear();
+        self.offsets.reserve(pages.len() + 1);
+        let mut y = 0.0;
+        self.offsets.push(y);
+        for &page in pages {
+            let size = orientation.displayed_size(page);
+            let height = (limits.x * size.y / size.x).min(limits.y);
+            y += height.ceil() + ROW_EXTRA + gap;
+            self.offsets.push(y);
+        }
+        anchor.map(|(first, fraction)| self.offsets[first] + fraction * self.stride(first))
+    }
+
+    fn stride(&self, index: usize) -> f32 {
+        self.offsets[index + 1] - self.offsets[index]
+    }
+
+    fn height(&self, index: usize) -> f32 {
+        self.stride(index) - self.gap
+    }
+
+    fn row_at(&self, y: f32) -> usize {
+        self.offsets[1..]
+            .partition_point(|&end| end <= y)
+            .min(self.offsets.len() - 2)
+    }
+
+    fn visible(&self, top: f32, bottom: f32) -> std::ops::Range<usize> {
+        let end = self.offsets[..self.offsets.len() - 1].partition_point(|&start| start < bottom);
+        self.row_at(top)..end
+    }
+}
+
 struct ThumbnailDrag {
     sidebar: egui::Id,
     page: u16,
     texture: Option<egui::TextureHandle>,
     size: egui::Vec2,
+    image: egui::Vec2,
     grab_offset: egui::Vec2,
+}
+
+struct ThumbnailBounds {
+    preview: egui::Rect,
+    label_pos: egui::Pos2,
+    card: egui::Rect,
+}
+
+impl ThumbnailBounds {
+    fn new(row: egui::Rect, image: egui::Vec2, digits: egui::Rect) -> Self {
+        let limits = preview_limits(row.width().round());
+        let scale = (limits.x / image.x).min(limits.y / image.y);
+        let size = image * scale;
+        let height = size.y + LABEL_GAP + digits.height();
+        let card = egui::Rect::from_center_size(
+            row.center(),
+            egui::vec2(row.width() - 2.0 * CARD_INSET, height + 2.0 * CARD_PADDING),
+        );
+        let preview = egui::Rect::from_center_size(
+            egui::pos2(row.center().x, card.top() + CARD_PADDING + size.y * 0.5),
+            size,
+        );
+        let label_pos = egui::pos2(
+            row.center().x - digits.center().x,
+            preview.bottom() + LABEL_GAP - digits.top(),
+        );
+        Self {
+            preview,
+            label_pos,
+            card,
+        }
+    }
 }
 
 fn paint_thumbnail(
     painter: &egui::Painter,
-    rect: egui::Rect,
-    page: u16,
+    bounds: ThumbnailBounds,
+    label: std::sync::Arc<egui::Galley>,
+    ink: egui::Color32,
     texture: Option<&egui::TextureHandle>,
     orientation: Orientation,
-    (font, ink): (egui::FontId, egui::Color32),
     page_shadow: bool,
 ) {
-    let label = painter.layout_no_wrap((u32::from(page) + 1).to_string(), font, ink);
-    // Center the visible glyphs rather than the line box, which includes space below the digits.
-    let label_bounds = label.mesh_bounds;
-    let mut label_top = rect.center().y - label_bounds.center().y;
     if let Some(texture) = texture {
-        let image = orientation.displayed_size(texture.size_vec2());
-        let limits = egui::vec2((rect.width() - 12.0).clamp(1.0, 84.0), 112.0);
-        let scale = (limits.x / image.x).min(limits.y / image.y).min(1.0);
-        let preview_size = image * scale;
-        let label_gap = 7.0;
-        let content_height = preview_size.y + label_gap + label_bounds.height();
-        let preview = egui::Rect::from_min_size(
-            egui::pos2(
-                rect.center().x - preview_size.x / 2.0,
-                rect.center().y - content_height / 2.0,
-            ),
-            preview_size,
-        );
         if page_shadow {
             painter.rect_filled(
-                preview.translate(egui::vec2(0.0, 1.0)).expand(1.0),
+                bounds.preview.translate(egui::vec2(0.0, 1.0)).expand(1.0),
                 1.0,
                 egui::Color32::from_black_alpha(30),
             );
         }
-        label_top = preview.bottom() + label_gap - label_bounds.top();
-        orientation.paint(painter, preview, texture.id());
+        orientation.paint(painter, bounds.preview, texture.id());
     }
-    painter.galley(
-        egui::pos2(rect.center().x - label.size().x / 2.0, label_top),
-        label,
-        ink,
-    );
+    painter.galley(bounds.label_pos, label, ink);
 }
 
 fn paint_drag_preview(
@@ -92,9 +188,15 @@ fn paint_drag_preview(
         sidebar.with("thumbnail-drag-preview"),
     ));
     painter.set_opacity(0.94);
-    let card = egui::Rect::from_center_size(pointer - drag.grab_offset, drag.size);
+    let row = egui::Rect::from_center_size(pointer - drag.grab_offset, drag.size);
+    let label = painter.layout_no_wrap(
+        (drag.page + 1).to_string(),
+        egui::FontId::proportional(11.0),
+        palette.accent,
+    );
+    let bounds = ThumbnailBounds::new(row, drag.image, label.mesh_bounds);
     painter.rect(
-        card,
+        bounds.card,
         7.0,
         palette.paper,
         egui::Stroke::new(1.0, palette.selected_border),
@@ -102,11 +204,11 @@ fn paint_drag_preview(
     );
     paint_thumbnail(
         &painter,
-        card,
-        drag.page,
+        bounds,
+        label,
+        palette.accent,
         drag.texture.as_ref(),
         orientation,
-        (egui::FontId::proportional(11.0), palette.accent),
         false,
     );
 }
@@ -124,6 +226,7 @@ pub struct Navigation {
     show_bookmarks: bool,
     bookmarks: Option<Vec<Bookmark>>,
     thumbnails: BTreeMap<usize, Option<egui::TextureHandle>>,
+    layout: ThumbnailLayout,
     visible_thumbnails: std::ops::Range<usize>,
     selected_thumbnail: Option<u16>,
 }
@@ -135,6 +238,7 @@ impl Default for Navigation {
             show_bookmarks: false,
             bookmarks: None,
             thumbnails: BTreeMap::new(),
+            layout: ThumbnailLayout::default(),
             visible_thumbnails: 0..0,
             selected_thumbnail: None,
         }
@@ -145,6 +249,9 @@ impl Navigation {
     pub fn clear_cache(&mut self) {
         self.bookmarks = None;
         self.thumbnails.clear();
+        self.layout.offsets.clear();
+        self.visible_thumbnails = 0..0;
+        self.selected_thumbnail = None;
     }
 
     pub fn missing_thumbnails(&self) -> impl Iterator<Item = u16> + '_ {
@@ -168,6 +275,7 @@ impl Navigation {
         &mut self,
         ui: &mut egui::Ui,
         document: &Document<'_>,
+        pages: &[egui::Vec2],
         page: u16,
         orientation: Orientation,
     ) -> Option<Action> {
@@ -181,7 +289,7 @@ impl Navigation {
         if self.show_bookmarks {
             self.show_bookmarks(ui, document, page).map(Action::Jump)
         } else {
-            self.show_thumbnails(ui, document.page_count(), page, orientation)
+            self.show_thumbnails(ui, pages, page, orientation)
         }
     }
 
@@ -226,28 +334,53 @@ impl Navigation {
     fn show_thumbnails(
         &mut self,
         ui: &mut egui::Ui,
-        page_count: u16,
+        pages: &[egui::Vec2],
         page: u16,
         orientation: Orientation,
     ) -> Option<Action> {
-        const ROW_HEIGHT: f32 = 146.0;
+        let selected = usize::from(page);
+        if selected >= pages.len() {
+            return None;
+        }
+        let anchored = self.layout.update(
+            pages,
+            ui.available_width(),
+            orientation,
+            ui.spacing().item_spacing.y,
+        );
         let mut destination = None;
         let sidebar = ui.id();
         let palette = super::workspace::Palette::new(ui.ctx());
-        let selected = usize::from(page);
+        // Only the inner scroll content is document-sized. The sidebar must never
+        // expand the reader, even when the last row is millions of points away.
+        let viewport_height = ui.available_height();
+        let content_height = self.layout.offsets[pages.len()] - self.layout.gap;
+        let max_scroll = (content_height - viewport_height).max(0.0);
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("thumbnails")
+            .max_height(viewport_height)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
             .drag_to_scroll(false);
+        let top = self.layout.offsets[selected];
+        let height = self.layout.height(selected);
+        let offset = anchored.unwrap_or(self.layout.scroll_y);
         if self.selected_thumbnail != Some(page)
-            && !self.visible_thumbnails.contains(&selected)
+            && (self.selected_thumbnail.is_none()
+                || top < offset
+                || top + height > offset + viewport_height)
             && egui::DragAndDrop::payload::<ThumbnailDrag>(ui.ctx()).is_none()
         {
-            let row = ROW_HEIGHT + ui.spacing().item_spacing.y;
-            let offset = selected as f32 * row - (ui.available_height() - ROW_HEIGHT) / 2.0;
-            scroll = scroll.vertical_scroll_offset(offset.max(0.0));
+            let centered = top - (viewport_height - height) / 2.0;
+            scroll = scroll.vertical_scroll_offset(centered.clamp(0.0, max_scroll));
+        } else if anchored.is_some() || offset > max_scroll {
+            scroll = scroll.vertical_scroll_offset(offset.clamp(0.0, max_scroll));
         }
         self.selected_thumbnail = Some(page);
-        scroll.show_rows(ui, ROW_HEIGHT, usize::from(page_count), |ui, visible| {
+        let output = scroll.show_viewport(ui, |ui, viewport| {
+            ui.set_min_width(ui.available_width());
+            ui.set_height(content_height);
+            let visible = self.layout.visible(viewport.top(), viewport.bottom());
             self.visible_thumbnails = visible.clone();
             let mut dragged_page = egui::DragAndDrop::payload::<ThumbnailDrag>(ui.ctx())
                 .filter(|drag| ui.is_enabled() && drag.sidebar == sidebar)
@@ -274,41 +407,15 @@ impl Navigation {
             self.thumbnails.retain(|index, _| keep.contains(index));
             for index in visible {
                 let thumbnail = self.thumbnail(index);
-                let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
-                let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                let size = egui::vec2(ui.available_width(), self.layout.height(index));
+                let origin = ui.max_rect().min + egui::vec2(0.0, self.layout.offsets[index]);
+                let rect = egui::Rect::from_min_size(origin, size);
+                let response =
+                    ui.interact(rect, ui.id().with(index), egui::Sense::click_and_drag());
+                let image = orientation.displayed_size(pages[index]);
                 let index = index as u16;
-                if ui.is_enabled() && response.drag_started() {
-                    let card_size = egui::vec2(rect.width().min(104.0), ROW_HEIGHT - 8.0);
-                    let grab_offset = ui.input(|input| {
-                        let origin = input.pointer.press_origin().unwrap_or(rect.center());
-                        let limit =
-                            (card_size * 0.5 - egui::Vec2::splat(4.0)).max(egui::Vec2::ZERO);
-                        (origin - rect.center()).clamp(-limit, limit)
-                    });
-                    response.dnd_set_drag_payload(ThumbnailDrag {
-                        sidebar,
-                        page: index,
-                        texture: thumbnail.cloned(),
-                        size: card_size,
-                        grab_offset,
-                    });
-                    dragged_page = Some(index);
-                }
-
                 let selected = index == page;
                 let mut painter = ui.painter().clone();
-                if dragged_page == Some(index) {
-                    painter.multiply_opacity(0.40);
-                }
-                if selected {
-                    painter.rect(
-                        rect.shrink(1.0),
-                        6.0,
-                        palette.selected,
-                        egui::Stroke::new(1.0, palette.selected_border),
-                        egui::StrokeKind::Inside,
-                    );
-                }
                 let (font, ink) = if selected {
                     (
                         egui::FontId::new(11.0, egui::FontFamily::Name("ui-bold".into())),
@@ -317,15 +424,39 @@ impl Navigation {
                 } else {
                     (egui::FontId::proportional(11.0), palette.secondary_label)
                 };
-                paint_thumbnail(
-                    &painter,
-                    rect,
-                    index,
-                    thumbnail,
-                    orientation,
-                    (font, ink),
-                    true,
-                );
+                let label = painter.layout_no_wrap((index + 1).to_string(), font, ink);
+                let bounds = ThumbnailBounds::new(rect, image, label.mesh_bounds);
+                if ui.is_enabled() && response.drag_started() {
+                    let grab_offset = ui.input(|input| {
+                        let origin = input.pointer.press_origin().unwrap_or(rect.center());
+                        let limit = (bounds.card.size() * 0.5 - egui::Vec2::splat(4.0))
+                            .max(egui::Vec2::ZERO);
+                        (origin - rect.center()).clamp(-limit, limit)
+                    });
+                    response.dnd_set_drag_payload(ThumbnailDrag {
+                        sidebar,
+                        page: index,
+                        texture: thumbnail.cloned(),
+                        size: rect.size(),
+                        image,
+                        grab_offset,
+                    });
+                    dragged_page = Some(index);
+                }
+
+                if dragged_page == Some(index) {
+                    painter.multiply_opacity(0.40);
+                }
+                if selected {
+                    painter.rect(
+                        bounds.card,
+                        6.0,
+                        palette.selected,
+                        egui::Stroke::new(1.0, palette.selected_border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                paint_thumbnail(&painter, bounds, label, ink, thumbnail, orientation, true);
                 if response.clicked() {
                     destination = Some(Action::Jump(index));
                 }
@@ -346,7 +477,7 @@ impl Navigation {
                         for (label, enabled, action) in [
                             (
                                 tr("Delete this page", "删除此页"),
-                                page_count > 1,
+                                pages.len() > 1,
                                 Action::Delete(index),
                             ),
                             (
@@ -425,6 +556,7 @@ impl Navigation {
                 }
             }
         });
+        self.layout.scroll_y = output.state.offset.y;
         paint_drag_preview(ui, sidebar, orientation, &palette);
         destination
     }
@@ -433,6 +565,129 @@ impl Navigation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_width_tracks_sidebar_and_height_tracks_page() {
+        let digits = egui::Rect::from_min_size(egui::pos2(1., 2.), egui::vec2(12., 8.));
+        for width in [96., 144., 224.] {
+            let row = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 180.));
+            let landscape = ThumbnailBounds::new(row, egui::vec2(1600., 900.), digits);
+            let portrait = ThumbnailBounds::new(row, egui::vec2(595., 842.), digits);
+            assert_eq!(landscape.card.x_range(), portrait.card.x_range());
+            assert_eq!(landscape.card.width(), width - 2.);
+            assert!(landscape.card.height() < portrait.card.height());
+            if width == 144. {
+                assert_eq!(landscape.preview.left() - landscape.card.left(), 8.);
+            }
+            for bounds in [landscape, portrait] {
+                let label = digits.translate(bounds.label_pos.to_vec2());
+                assert!((bounds.preview.center().x - row.center().x).abs() < 0.001);
+                assert!((bounds.preview.top() - bounds.card.top() - 8.).abs() < 0.001);
+                assert!((bounds.card.bottom() - label.bottom() - 8.).abs() < 0.001);
+                assert!((label.top() - bounds.preview.bottom() - 6.).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_page_layout_preserves_scroll_anchor_and_invalidates_after_reorder() {
+        let mut nav = Navigation::default();
+        let mut pages = [
+            egui::vec2(1600., 900.),
+            egui::vec2(595., 842.),
+            egui::Vec2::splat(600.),
+        ];
+        let layout = &mut nav.layout;
+        layout.update(&pages, 144., Orientation::Original, 4.);
+        assert_eq!(layout.height(0), 71. + ROW_EXTRA);
+        assert_eq!(layout.height(1), 130. + ROW_EXTRA);
+        assert_eq!(layout.height(2), 126. + ROW_EXTRA);
+        assert_eq!(layout.visible(110., 277.), 1..2);
+        layout.scroll_y = layout.offsets[1] + layout.stride(1) * 0.5;
+        let resized = layout
+            .update(&pages, 180., Orientation::Original, 4.)
+            .unwrap();
+        assert_eq!(resized, layout.offsets[1] + layout.stride(1) * 0.5);
+        layout.scroll_y = resized;
+        let rotated = layout.update(&pages, 144., Orientation::Right, 4.).unwrap();
+        assert_eq!(layout.height(0), 130. + ROW_EXTRA);
+        assert_eq!(rotated, layout.offsets[1] + layout.stride(1) * 0.5);
+        pages.swap(0, 1);
+        nav.clear_cache();
+        nav.layout.update(&pages, 144., Orientation::Right, 4.);
+        assert_eq!(nav.layout.height(0), 90. + ROW_EXTRA);
+    }
+
+    #[test]
+    fn long_document_jumps_only_request_visible_thumbnails() {
+        let ctx = egui::Context::default();
+        super::super::localization::install_fonts(&ctx);
+        let mut nav = Navigation::default();
+        let pages = [egui::vec2(1600., 900.), egui::vec2(595., 842.)].repeat(5000);
+        for page in [0, 8751, 9999, 3] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(160., 600.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        nav.show_thumbnails(ui, &pages, page, Orientation::Original);
+                    });
+                },
+            );
+            assert!(nav.visible_thumbnails.contains(&usize::from(page)));
+            assert!(nav.missing_thumbnails().count() <= 6);
+            assert_eq!(nav.layout.offsets.len(), 10_001);
+        }
+    }
+
+    #[test]
+    fn longest_sidebar_stays_inside_window_and_follows_last_page() {
+        let ctx = egui::Context::default();
+        super::super::localization::install_fonts(&ctx);
+        let mut nav = Navigation::default();
+        let pages = vec![egui::vec2(595., 842.); usize::from(u16::MAX)];
+        let last = u16::MAX - 1;
+        for (page, width, height) in [
+            (0, 160., 600.),
+            (last, 160., 600.),
+            (last, 112., 800.),
+            (last - 10, 240., 320.),
+            (last, 240., 320.),
+            (1, 160., 600.),
+        ] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., height));
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let side = egui::SidePanel::left("long-sidebar")
+                        .exact_width(width)
+                        .show(ctx, |ui| {
+                            ui.add_space(38.);
+                            nav.show_thumbnails(ui, &pages, page, Orientation::Original);
+                            assert!(ui.min_rect().bottom() <= screen.bottom());
+                        });
+                    assert_eq!(side.response.rect.height(), height);
+                    assert_eq!(ctx.available_rect().height(), height);
+                    assert_eq!(ctx.available_rect().width(), screen.width() - width);
+                },
+            );
+            let selected = usize::from(page);
+            assert!(nav.visible_thumbnails.contains(&selected));
+            assert!(nav.visible_thumbnails.len() <= 8);
+            assert!(nav.layout.offsets[selected] >= nav.layout.scroll_y);
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == (selected + 1).to_string()
+                    && shape.clip_rect.contains(text.pos))));
+        }
+    }
 
     #[test]
     fn long_bookmark_keeps_the_reader_next_to_the_sidebar() {
@@ -493,7 +748,12 @@ mod tests {
                     },
                     |context| {
                         egui::CentralPanel::default().show(context, |ui| {
-                            navigation.show_thumbnails(ui, 2, 0, Orientation::Original);
+                            navigation.show_thumbnails(
+                                ui,
+                                &[egui::vec2(960., 540.), egui::vec2(595., 842.)],
+                                0,
+                                Orientation::Original,
+                            );
                         });
                     },
                 )
@@ -533,7 +793,12 @@ mod tests {
                     egui::SidePanel::left("test-thumbnails")
                         .exact_width(180.0)
                         .show(context, |ui| {
-                            action = navigation.show_thumbnails(ui, 2, 0, Orientation::Original);
+                            action = navigation.show_thumbnails(
+                                ui,
+                                &[egui::vec2(960., 540.), egui::vec2(595., 842.)],
+                                0,
+                                Orientation::Original,
+                            );
                         });
                 },
             );

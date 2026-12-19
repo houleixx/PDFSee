@@ -1,4 +1,5 @@
 mod file_picker;
+mod opening;
 use file_picker::Dialog as FileDialog;
 mod text_edit;
 use super::text_box;
@@ -571,6 +572,8 @@ pub(super) struct Reader<'engine> {
     ocr_engine: Option<Arc<ocr::Engine>>,
     ocr_worker: Option<ocr::Worker>,
     picker: Option<file_picker::Picker>,
+    opener: Option<std::sync::mpsc::Sender<opening::Task<'engine>>>,
+    opening: Option<opening::Pending<'engine>>,
     cancel_picker: bool,
     pending_inputs: VecDeque<PathBuf>,
     presentation: presentation::Presentation,
@@ -639,6 +642,8 @@ impl<'engine> Reader<'engine> {
             #[cfg(windows)]
             startup_window: None,
             picker: None,
+            opener: None,
+            opening: None,
             cancel_picker: false,
             pending_inputs,
             presentation: presentation::Presentation::load(storage),
@@ -751,85 +756,6 @@ impl<'engine> Reader<'engine> {
         });
     }
 
-    fn open(&mut self, context: &egui::Context, path: PathBuf, password: Option<&str>) {
-        let Ok(engine) = self.engine else { return };
-        let path = path.canonicalize().unwrap_or(path);
-        if let Some(index) = self.documents.iter().position(|open| open.path == path) {
-            self.activate_opened_pdf(context, index);
-            self.notify_success(tr("File already open", "文件已打开"));
-            return;
-        }
-        let (document, source_version) = match pdf::Document::open_tracked(engine, &path, password)
-        {
-            Ok(document) => document,
-            Err(PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError)) => {
-                self.error = None;
-                self.password_prompt = Some(PasswordPrompt {
-                    path,
-                    password: String::new(),
-                    incorrect: password.is_some(),
-                });
-                return;
-            }
-            Err(error) => {
-                let reason = match error {
-                    PdfiumError::IoError(error) => error.to_string(),
-                    PdfiumError::PdfiumLibraryInternalError(error) => format!("{error:?}"),
-                    error => error.to_string(),
-                };
-                self.error = Some(format!(
-                    "{} {}: {reason}",
-                    tr("Could not open", "无法打开"),
-                    path.display(),
-                ));
-                return;
-            }
-        };
-
-        match load_texture_and_image(context, &document, 0) {
-            Ok((texture, page_image)) => {
-                let page_sizes = document.reader_page_sizes();
-                self.documents.push(OpenDocument {
-                    document,
-                    path,
-                    page: 0,
-                    texture: Some(texture),
-                    page_image: Some(page_image),
-                    selection_bounds: None,
-                    page_sizes,
-                    adjacent_pages: HashMap::new(),
-                    screen_pages: HashMap::new(),
-                    nearby_pages: 0..0,
-                    renderer: None,
-                    full_render_failed: false,
-                    last_scroll_time: f64::NEG_INFINITY,
-                    scroll_forward: true,
-                    scroll_to_page: true,
-                    scroll_position: None,
-                    scroll_anchor: None,
-                    scroll_layout: None,
-                    zoom: Zoom::default(),
-                    orientation: Orientation::default(),
-                    search: Search::default(),
-                    navigation: Navigation::default(),
-                    selection: Selection::default(),
-                    ocr: ocr::Cache::default(),
-                    password: password.map(str::to_owned),
-                    source_version,
-                    revision: 0,
-                    saved_revision: 0,
-                    next_revision: 1,
-                    undo: VecDeque::new(),
-                    page_tool: None,
-                    note_hits: HashMap::new(),
-                    note_drag: editing::NoteDrag::default(),
-                });
-                self.activate_opened_pdf(context, self.documents.len() - 1);
-            }
-            Err(error) => self.error = Some(format!("Could not render the first page: {error}")),
-        }
-    }
-
     fn activate_opened_pdf(&mut self, context: &egui::Context, index: usize) {
         if self.workspace == Tool::Watermark {
             self.watermark_source_closed = false;
@@ -868,6 +794,7 @@ impl<'engine> Reader<'engine> {
 
     fn workspace_can_switch(&self) -> bool {
         self.picker.is_none()
+            && self.opening.is_none()
             && self.engine.is_ok()
             && self.password_prompt.is_none()
             && self.password_save.is_none()
@@ -960,6 +887,7 @@ impl<'engine> Reader<'engine> {
 
     fn modal_allowed(&self) -> bool {
         self.picker.is_none()
+            && self.opening.is_none()
             && self.password_prompt.is_none()
             && self.password_save.is_none()
             && self.error_notice.is_none()
@@ -1338,110 +1266,105 @@ impl<'engine> Reader<'engine> {
             .into()
         };
         let palette = workspace::Palette::new(context);
-        let modal =
-            workspace::dialog_card(context, "save-close-confirmation").show(context, |ui| {
-                let width = (context.screen_rect().width() - 64.0).clamp(270.0, 472.0);
-                ui.set_width(width);
-                ui.set_min_height(128.0);
-                let close_center = ui.max_rect().right_top() + egui::vec2(4.0, -4.0);
-                let close = workspace::dialog_close(ui, close_center, &palette);
-                ui.horizontal_top(|ui| {
-                    egui::Frame::new()
-                        .fill(palette.selected)
-                        .corner_radius(8)
-                        .inner_margin(10)
-                        .show(ui, |ui| {
-                            ui.add(
-                                workspace::image(ui.ctx(), workspace::Tool::Word.icon(), 20.0)
-                                    .tint(palette.icon_accent),
-                            );
-                        });
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(tr("Save changes?", "要保存更改吗？"))
-                                .size(18.0)
-                                .family(egui::FontFamily::Name("ui-bold".into()))
-                                .color(palette.label),
-                        );
-                        ui.add_space(1.0);
+        let modal = workspace::show_dialog(context, "save-close-confirmation", |ui| {
+            let width = (context.screen_rect().width() - 64.0).clamp(270.0, 472.0);
+            ui.set_width(width);
+            ui.set_min_height(128.0);
+            ui.horizontal_top(|ui| {
+                egui::Frame::new()
+                    .fill(palette.selected)
+                    .corner_radius(8)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(name.as_ref())
-                                    .size(14.0)
-                                    .color(palette.label),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(name.as_ref());
+                            workspace::image(ui.ctx(), workspace::Tool::Word.icon(), 20.0)
+                                .tint(palette.icon_accent),
+                        );
                     });
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr("Save changes?", "要保存更改吗？"))
+                            .size(18.0)
+                            .family(egui::FontFamily::Name("ui-bold".into()))
+                            .color(palette.label),
+                    );
+                    ui.add_space(1.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(name.as_ref())
+                                .size(14.0)
+                                .color(palette.label),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(name.as_ref());
                 });
-                let button_height = 32.0;
-                let space_to_bottom = ui.min_rect().bottom() - ui.cursor().top();
-                ui.add_space((space_to_bottom - button_height).max(22.0));
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
-                    |ui| {
-                        let save = ui
-                            .add_sized(
-                                [76.0, button_height],
-                                workspace::button_surface(
-                                    egui::Button::new(
-                                        egui::RichText::new(tr("Save", "保存"))
-                                            .color(egui::Color32::WHITE)
-                                            .family(egui::FontFamily::Name("ui-bold".into())),
-                                    ),
-                                    palette.primary,
-                                    egui::Stroke::NONE,
-                                ),
-                            )
-                            .clicked();
-                        let border = egui::Stroke::new(1.0, palette.rule);
-                        let copy = ui
-                            .add_sized(
-                                [88.0, button_height],
-                                workspace::button_surface(
-                                    egui::Button::new(tr("Save As…", "另存为…")),
-                                    palette.action_background,
-                                    border,
-                                ),
-                            )
-                            .clicked();
-                        let cancel = ui
-                            .add_sized(
-                                [64.0, button_height],
-                                workspace::button_surface(
-                                    egui::Button::new(tr("Cancel", "取消")),
-                                    palette.action_background,
-                                    border,
-                                ),
-                            )
-                            .clicked();
-                        let discard = ui
-                            .add_sized(
-                                [112.0, button_height],
-                                workspace::button_surface(
-                                    egui::Button::new(
-                                        egui::RichText::new(tr("Discard changes", "放弃改动"))
-                                            .color(palette.icon_accent),
-                                    ),
-                                    palette.action_background,
-                                    border,
-                                ),
-                            )
-                            .clicked();
-                        (discard, save, copy, cancel || close)
-                    },
-                )
-                .inner
             });
+            let button_height = 32.0;
+            let space_to_bottom = ui.min_rect().bottom() - ui.cursor().top();
+            ui.add_space((space_to_bottom - button_height).max(22.0));
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    let save = ui
+                        .add_sized(
+                            [76.0, button_height],
+                            workspace::button_surface(
+                                egui::Button::new(
+                                    egui::RichText::new(tr("Save", "保存"))
+                                        .color(egui::Color32::WHITE)
+                                        .family(egui::FontFamily::Name("ui-bold".into())),
+                                ),
+                                palette.primary,
+                                egui::Stroke::NONE,
+                            ),
+                        )
+                        .clicked();
+                    let border = egui::Stroke::new(1.0, palette.rule);
+                    let copy = ui
+                        .add_sized(
+                            [88.0, button_height],
+                            workspace::button_surface(
+                                egui::Button::new(tr("Save As…", "另存为…")),
+                                palette.action_background,
+                                border,
+                            ),
+                        )
+                        .clicked();
+                    let cancel = ui
+                        .add_sized(
+                            [64.0, button_height],
+                            workspace::button_surface(
+                                egui::Button::new(tr("Cancel", "取消")),
+                                palette.action_background,
+                                border,
+                            ),
+                        )
+                        .clicked();
+                    let discard = ui
+                        .add_sized(
+                            [112.0, button_height],
+                            workspace::button_surface(
+                                egui::Button::new(
+                                    egui::RichText::new(tr("Discard changes", "放弃改动"))
+                                        .color(palette.icon_accent),
+                                ),
+                                palette.action_background,
+                                border,
+                            ),
+                        )
+                        .clicked();
+                    (discard, save, copy, cancel)
+                },
+            )
+            .inner
+        });
         let (discard, save, copy, cancel) = modal.inner;
-        let escape = modal.is_top_modal
-            && context.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let enter = modal.is_top_modal
             && context.memory(|m| m.focused().is_none())
             && context.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        if cancel || escape {
+        if cancel || modal.dismissed {
             self.close_request = None;
         } else if discard {
             self.finish_close(context, request);
@@ -2238,7 +2161,7 @@ impl<'engine> Reader<'engine> {
         let Some(index) = self.active else { return };
         let open = &self.documents[index];
         let palette = Palette::new(context);
-        let card = workspace::dialog_card(context, "password-save").show(context, |ui| {
+        let card = workspace::show_dialog(context, "password-save", |ui| {
             ui.set_width(if dialog.save_as { 326.0 } else { 306.0 });
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 5.0);
             let title = if dialog.save_as {
@@ -2442,7 +2365,7 @@ impl<'engine> Reader<'engine> {
             .inner
         });
         let (submit, cancel) = card.inner;
-        if cancel || workspace::dialog_escape(&card) {
+        if cancel || card.dismissed {
             return;
         }
         if submit && dialog.in_place {
@@ -2689,25 +2612,24 @@ impl<'engine> Reader<'engine> {
         let Some(error) = &self.error_notice else {
             return;
         };
-        let dialog =
-            workspace::dialog_card(context, "operation-error-notice").show(context, |ui| {
-                ui.set_width(360.0);
-                workspace::dialog_heading(ui, tr("Operation failed", "操作失败"));
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        ui.add(egui::Label::new(error).wrap().selectable(true));
-                    });
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 30.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| workspace::form_button(ui, tr("OK", "确定"), 76.0, true),
-                )
-                .inner
-            });
-        if dialog.inner || dialog.should_close() {
+        let dialog = workspace::show_dialog(context, "operation-error-notice", |ui| {
+            ui.set_width(360.0);
+            workspace::dialog_heading(ui, tr("Operation failed", "操作失败"));
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(error).wrap().selectable(true));
+                });
+            ui.add_space(10.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 30.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| workspace::form_button(ui, tr("OK", "确定"), 76.0, true),
+            )
+            .inner
+        });
+        if dialog.inner || dialog.dismissed || dialog.backdrop_clicked {
             self.error_notice = None;
         }
     }
@@ -2716,7 +2638,7 @@ impl<'engine> Reader<'engine> {
         let Some(mut prompt) = self.password_prompt.take() else {
             return;
         };
-        let card = workspace::dialog_card(context, "pdf-password").show(context, |ui| {
+        let card = workspace::show_dialog(context, "pdf-password", |ui| {
             ui.set_width(350.0);
             workspace::dialog_heading(ui, tr("Unlock PDF", "解锁 PDF"));
             let name = prompt
@@ -2763,8 +2685,8 @@ impl<'engine> Reader<'engine> {
             .inner
         });
         let (submit, cancel) = card.inner;
-        let open = !cancel && !workspace::dialog_escape(&card);
-        if submit {
+        let open = !cancel && !card.dismissed;
+        if submit && open {
             self.open(context, prompt.path, Some(&prompt.password));
         } else if open {
             self.password_prompt = Some(prompt);
@@ -2795,6 +2717,7 @@ impl<'engine> Reader<'engine> {
                             destination = open.navigation.show(
                                 ui,
                                 &open.document,
+                                &open.page_sizes,
                                 open.page,
                                 open.orientation,
                             );
@@ -2981,7 +2904,7 @@ impl<'engine> Reader<'engine> {
             } else {
                 tr("Print PDF", "打印 PDF")
             };
-            let card = workspace::dialog_card(context, "print-layout").show(context, |ui| {
+            let card = workspace::show_dialog(context, "print-layout", |ui| {
                 workspace::dialog_heading(ui, title);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Pages", "页码"));
@@ -3053,8 +2976,12 @@ impl<'engine> Reader<'engine> {
                 })
                 .inner
             });
-            (!card.inner && !workspace::dialog_escape(&card), action)
+            (!card.inner && !card.dismissed, action)
         };
+        if !visible {
+            self.error = None;
+            return;
+        }
         if action == Some(true) {
             if let Some(index) = self.active {
                 self.choose_file(self.copy_dialog(index, "print"), |reader, ctx, path| {
@@ -3082,11 +3009,7 @@ impl<'engine> Reader<'engine> {
                 Err(error) => self.error = Some(error),
             }
         }
-        if visible {
-            self.print_options = Some(dialog);
-        } else {
-            self.error = None;
-        }
+        self.print_options = Some(dialog);
     }
 
     fn start_print(
@@ -3324,29 +3247,37 @@ impl<'engine> Reader<'engine> {
                 context.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
-            workspace::dialog_card(context, "reader-background-job").show(context, |ui| {
-                ui.set_width(345.0);
-                workspace::dialog_heading(ui, job.title);
-                ui.add_space(8.0);
-                if let Some(total) = job.total.filter(|total| *total > 0) {
-                    let done = job.completed();
-                    ui.add(
-                        egui::ProgressBar::new(done as f32 / total as f32)
-                            .text(format!("{done} / {total}")),
-                    );
-                } else {
-                    ui.spinner();
-                }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if workspace::form_button(ui, tr("Cancel", "取消"), 72.0, job.can_cancel())
-                        {
-                            job.cancel();
-                        }
-                    });
-                });
-            });
+            let can_cancel = job.can_cancel();
+            let progress = workspace::show_dialog_with_close(
+                context,
+                "reader-background-job",
+                can_cancel,
+                |ui| {
+                    ui.set_width(345.0);
+                    workspace::dialog_heading(ui, job.title);
+                    ui.add_space(8.0);
+                    if let Some(total) = job.total.filter(|total| *total > 0) {
+                        let done = job.completed();
+                        ui.add(
+                            egui::ProgressBar::new(done as f32 / total as f32)
+                                .text(format!("{done} / {total}")),
+                        );
+                    } else {
+                        ui.spinner();
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            workspace::form_button(ui, tr("Cancel", "取消"), 72.0, can_cancel)
+                        })
+                        .inner
+                    })
+                    .inner
+                },
+            );
+            if progress.dismissed || progress.inner {
+                job.cancel();
+            }
             context.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -3498,7 +3429,7 @@ impl<'engine> Reader<'engine> {
         if context.input(|input| input.key_pressed(egui::Key::Escape)) {
             return;
         }
-        let card = workspace::dialog_card(context, "office-install").show(context, |ui| {
+        let card = workspace::show_dialog(context, "office-install", |ui| {
             ui.set_width(390.0);
             workspace::dialog_heading(ui, tr("LibreOffice required", "需要 LibreOffice"));
             ui.label(tr(
@@ -3535,7 +3466,7 @@ impl<'engine> Reader<'engine> {
             .inner
         });
         let (retry, cancel) = card.inner;
-        let visible = !workspace::dialog_escape(&card);
+        let visible = !card.dismissed;
         if visible && !cancel {
             if retry {
                 self.convert_office_document(context, input);
@@ -4558,7 +4489,7 @@ impl<'engine> Reader<'engine> {
             PageNumberAction::Jump => (tr("Go to page", "跳转到页面"), tr("Go", "跳转")),
             PageNumberAction::Move => (tr("Move current page", "移动当前页"), tr("Move", "移动")),
         };
-        let card = workspace::dialog_card(context, "reader-page-number").show(context, |ui| {
+        let card = workspace::show_dialog(context, "reader-page-number", |ui| {
             ui.set_width(318.0);
             workspace::dialog_heading(ui, title);
             ui.add_space(6.0);
@@ -4592,7 +4523,7 @@ impl<'engine> Reader<'engine> {
             .inner
         });
         let (submitted, cancel) = card.inner;
-        let visible = !cancel && !workspace::dialog_escape(&card);
+        let visible = !cancel && !card.dismissed;
         if submitted && visible {
             let target = dialog
                 .input
@@ -4659,7 +4590,7 @@ impl eframe::App for Reader<'_> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         #[cfg(target_os = "linux")]
         self.desktop_theme.fill_missing(ctx, input);
-        if self.picker.is_some() {
+        if self.picker.is_some() || self.opening.is_some() {
             input.dropped_files.clear();
             // Keep releases so egui does not classify the next Ctrl+O as a repeat.
             input.events.retain(|event| {
@@ -4731,7 +4662,7 @@ impl eframe::App for Reader<'_> {
             self.show_edit_dialog(context);
         }
         #[cfg(target_os = "macos")]
-        if self.picker.is_none() {
+        if self.picker.is_none() && self.opening.is_none() {
             self.handle_native_menu(context);
         }
         if self.text_editor.is_none() {
@@ -5705,7 +5636,8 @@ impl eframe::App for Reader<'_> {
                         }
                     });
                 } else {
-                    let (open, tool) = workspace::welcome(ui, &palette);
+                    let show_drop_frame = self.modal_allowed() && !self.about.visible;
+                    let (open, tool) = workspace::welcome(ui, &palette, show_drop_frame);
                     if open && self.editing_allowed() {
                         self.choose_document();
                     } else if let Some(tool) = tool.filter(|_| self.workspace_can_switch()) {
@@ -5852,6 +5784,7 @@ impl eframe::App for Reader<'_> {
                 }
             }
         }
+        self.poll_open(context);
         self.show_error_notice(context);
         self.show_success_notice(context);
         self.show_picker(context, frame);
@@ -5949,16 +5882,6 @@ fn load_texture(
     index: u16,
 ) -> Result<egui::TextureHandle, PdfiumError> {
     Ok(page_texture(context, document.render_reader(index)?))
-}
-
-fn load_texture_and_image(
-    context: &egui::Context,
-    document: &pdf::Document<'_>,
-    index: u16,
-) -> Result<(egui::TextureHandle, egui::ColorImage), PdfiumError> {
-    let image = reader_render::texture_image(document.render_reader(index)?);
-    let texture = texture_from_image(context, image.clone());
-    Ok((texture, image))
 }
 
 fn texture_from_image(context: &egui::Context, image: egui::ColorImage) -> egui::TextureHandle {

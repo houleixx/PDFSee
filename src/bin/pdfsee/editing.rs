@@ -59,7 +59,7 @@ pub fn show(
     open: &mut bool,
 ) -> Option<EditAction> {
     if let Dialog::DeletePage(page) = *dialog {
-        let card = super::workspace::dialog_card(context, "delete-pdf-page").show(context, |ui| {
+        let card = super::workspace::show_dialog(context, "delete-pdf-page", |ui| {
             ui.set_width(350.0);
             super::workspace::dialog_heading(
                 ui,
@@ -87,7 +87,7 @@ pub fn show(
             .inner
         });
         let (delete, cancel) = card.inner;
-        *open = !cancel && !super::workspace::dialog_escape(&card);
+        *open = !cancel && !card.dismissed;
         return (delete && *open).then_some(EditAction::DeletePage(page));
     }
     let mut action = None;
@@ -316,13 +316,13 @@ pub fn show(
         }
     };
     if anchor.is_none() {
-        let card = super::workspace::dialog_card(context, "page-annotations").show(context, |ui| {
+        let card = super::workspace::show_dialog(context, "page-annotations", |ui| {
             super::workspace::dialog_heading(ui, &title);
             content(ui);
             ui.button(tr("Close", "关闭")).clicked()
         });
-        *open = !card.inner && !super::workspace::dialog_escape(&card);
-        return action;
+        *open = !card.inner && !card.dismissed;
+        return if *open { action } else { None };
     }
     if let Some(panel) = window.show(context, content) {
         match dialog {

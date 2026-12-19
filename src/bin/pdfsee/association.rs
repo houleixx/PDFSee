@@ -225,8 +225,7 @@ impl Dialog {
             *self = Self::begin(context, Action::Verify);
         }
         let mut start = false;
-        let modal = workspace::dialog_card(context, "default-pdf-reader");
-        let card = modal.show(context, |ui| {
+        let card = workspace::show_dialog(context, "default-pdf-reader", |ui| {
             ui.set_width(390.0);
             workspace::dialog_heading(ui, tr("Default PDF reader", "默认 PDF 阅读器"));
             ui.add_space(5.0);
@@ -294,8 +293,8 @@ impl Dialog {
             })
             .inner
         });
-        let open = !card.inner && !workspace::dialog_escape(&card);
-        if start {
+        let open = !card.inner && !card.dismissed;
+        if start && open {
             *self = Self::start(context);
         }
         open

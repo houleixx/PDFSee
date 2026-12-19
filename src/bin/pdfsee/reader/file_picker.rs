@@ -1,4 +1,4 @@
-use super::{tr, Reader};
+use super::{tr, workspace, Reader};
 use eframe::egui;
 use std::{
     future::Future,
@@ -6,6 +6,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, Wake, Waker},
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
@@ -95,6 +96,7 @@ impl Wake for Repaint {
 }
 
 pub(super) struct Picker {
+    started: Instant,
     dialog: Option<Dialog>,
     response: Option<Response>,
     selected: OnSelect,
@@ -107,8 +109,9 @@ impl Reader<'_> {
         selected: impl FnOnce(&mut Reader<'_>, &egui::Context, Vec<PathBuf>) -> Result<(), String>
             + 'static,
     ) {
-        if self.picker.is_none() {
+        if self.picker.is_none() && self.opening.is_none() {
             self.picker = Some(Picker {
+                started: Instant::now(),
                 dialog: Some(dialog),
                 response: None,
                 selected: Box::new(selected),
@@ -136,17 +139,12 @@ impl Reader<'_> {
         if let Some(dialog) = picker.dialog.take() {
             picker.response = Some(dialog.start(frame));
         }
-        let cancel = egui::Modal::new("file-picker".into())
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(tr("Waiting for the file dialog…", "正在等待系统文件窗口…"));
-                });
-                ui.button(tr("Cancel", "取消")).clicked()
-            })
-            .inner;
-        self.poll_picker(ctx, cancel || self.cancel_picker);
-        self.cancel_picker = false;
+        let started = picker.started;
+        let cancel = std::mem::take(&mut self.cancel_picker);
+        self.poll_picker(ctx, cancel);
+        if self.picker.is_some() && waiting(ctx, started, None, None) {
+            self.poll_picker(ctx, true);
+        }
     }
 
     fn poll_picker(&mut self, ctx: &egui::Context, cancel: bool) {
@@ -174,9 +172,94 @@ impl Reader<'_> {
     }
 }
 
+const WAIT_DELAY: Duration = Duration::from_millis(500);
+
+pub(super) fn waiting(
+    ctx: &egui::Context,
+    started: Instant,
+    name: Option<&str>,
+    preview: Option<&egui::TextureHandle>,
+) -> bool {
+    // Windows and macOS own the modal chooser. Painting behind it leaves a
+    // stale frame when the OS dismisses it. Linux uses a non-modal portal
+    // and relies on our dialog for cancellation and input protection.
+    if name.is_none() && !cfg!(target_os = "linux") {
+        return false;
+    }
+    if let Some(remaining) = WAIT_DELAY.checked_sub(started.elapsed()) {
+        ctx.request_repaint_after(remaining);
+        return false;
+    }
+    let palette = workspace::Palette::new(ctx);
+    let id = if name.is_some() {
+        "opening-pdf"
+    } else {
+        "file-picker"
+    };
+    let dialog = workspace::show_dialog(ctx, id, |ui| {
+        ui.set_width(300.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(18.0).color(palette.icon_accent));
+            ui.add_space(4.0);
+            workspace::dialog_heading(
+                ui,
+                if name.is_some() {
+                    tr("Opening PDF", "正在打开 PDF")
+                } else {
+                    tr("Waiting for file dialog", "等待系统文件窗口")
+                },
+            );
+        });
+        ui.add_space(8.0);
+        let detail = name.unwrap_or_else(|| {
+            tr(
+                "Complete your selection in the system dialog.",
+                "请在系统窗口中完成选择。",
+            )
+        });
+        ui.add(
+            egui::Label::new(egui::RichText::new(detail).color(palette.secondary_label)).truncate(),
+        )
+        .on_hover_text(detail);
+        if let Some(texture) = preview {
+            ui.add_space(10.0);
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new(texture).max_size(egui::vec2(280., 160.)));
+            });
+        }
+        ui.add_space(16.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            workspace::form_button(ui, tr("Cancel", "取消"), 72.0, true)
+        })
+        .inner
+    });
+    dialog.inner || dialog.dismissed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pdf_loading_timer_is_independent_of_time_in_native_picker() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        let frame = |elapsed, name| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                assert!(!waiting(ctx, Instant::now() - elapsed, name, None));
+            })
+        };
+        let long_wait = Duration::from_secs(5);
+        frame(long_wait, None);
+        assert_eq!(
+            frame(long_wait, None).shapes.is_empty(),
+            !cfg!(target_os = "linux")
+        );
+        let pdf = Some("sample.pdf");
+        assert!(frame(Duration::ZERO, pdf).shapes.is_empty());
+        frame(WAIT_DELAY, pdf);
+        assert!(!frame(WAIT_DELAY, pdf).shapes.is_empty());
+    }
+
     #[test]
     fn picker_consumes_escape_but_keeps_open_key_release() {
         let ctx = egui::Context::default();

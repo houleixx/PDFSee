@@ -131,13 +131,19 @@ impl<'engine> Document<'engine> {
         engine.load_pdf_from_byte_vec(bytes, password).map(Self)
     }
 
+    pub(super) fn read_tracked(path: &Path) -> Result<(Vec<u8>, SourceVersion), PdfiumError> {
+        let bytes = std::fs::read(path).map_err(PdfiumError::IoError)?;
+        let version = SourceVersion(Sha256::digest(&bytes).into());
+        Ok((bytes, version))
+    }
+
+    #[cfg(test)]
     pub fn open_tracked(
         engine: &'engine Pdfium,
         path: &Path,
         password: Option<&str>,
     ) -> Result<(Self, SourceVersion), PdfiumError> {
-        let bytes = std::fs::read(path).map_err(PdfiumError::IoError)?;
-        let version = SourceVersion(Sha256::digest(&bytes).into());
+        let (bytes, version) = Self::read_tracked(path)?;
         let document = engine.load_pdf_from_byte_vec(bytes, password)?;
         Ok((Self(document), version))
     }
@@ -399,8 +405,17 @@ impl<'engine> Document<'engine> {
     }
 
     pub(super) fn reader_page_sizes(&self) -> Vec<eframe::egui::Vec2> {
+        self.reader_sizes_until(|| false)
+    }
+
+    pub(super) fn reader_sizes_until(
+        &self,
+        cancelled: impl Fn() -> bool,
+    ) -> Vec<eframe::egui::Vec2> {
         let pages = self.0.pages();
-        (0..pages.len())
+        // Keep layout indices within the same range as page_count and navigation.
+        (0..i32::from(self.page_count()))
+            .take_while(|index| index % 64 != 0 || !cancelled())
             .map(|index| {
                 pages
                     .page_size(index)
