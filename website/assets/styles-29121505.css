@@ -87,6 +87,10 @@ a {
   white-space: nowrap;
 }
 
+html[lang="zh-CN"] .hero-badge {
+  transform: translateY(2px);
+}
+
 .section-title {
   font-size: clamp(26px, 3.2vw, 44px);
   font-weight: 600;
@@ -211,6 +215,20 @@ a {
   font-weight: 600;
 }
 
+html[lang="zh-CN"] .hero-tagline {
+  max-width: none;
+  font-size: clamp(16px, 3.9cqi, 22px);
+}
+
+html[lang="zh-CN"] .hero-tagline strong {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.hero-tagline > span {
+  display: inline-block;
+}
+
 .hero-features {
   list-style: none;
   margin-top: 32px;
@@ -220,7 +238,9 @@ a {
 }
 
 .hero-features li {
-  font-size: 14px;
+  font-size: 15px;
+  text-wrap: balance;
+  word-break: keep-all;
   color: var(--muted);
   padding-left: 16px;
   position: relative;
@@ -372,13 +392,6 @@ a {
   box-shadow: 0 8px 24px rgba(23, 23, 22, 0.09);
 }
 
-/* Keep the captured window edge below the visible merge panel. */
-.story-image .merge-preview {
-  aspect-ratio: 1088 / 1012;
-  object-fit: cover;
-  object-position: top;
-}
-
 /* ========== Story Sections ========== */
 .story {
   display: grid;
@@ -416,6 +429,7 @@ a {
 }
 
 .story-title {
+  text-wrap: balance;
   font-size: clamp(1.75rem, 3vw, 2.5rem);
   line-height: 1.3;
   margin-bottom: 1rem;
@@ -429,15 +443,6 @@ a {
   font-size: 16px;
   line-height: 1.75;
   color: var(--muted);
-}
-
-.story-desc code {
-  font-family: "SF Mono", "Menlo", "Consolas", monospace;
-  font-size: 0.9em;
-  padding: 2px 6px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 4px;
 }
 
 /* ========== Format Strip ========== */

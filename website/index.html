@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <script src="assets/language-d8e2f1a3.js"></script>
+  <script src="assets/language-064eb197.js"></script>
   <script>
     (() => {
       const platform = navigator.userAgentData?.platform || navigator.platform || '';
@@ -15,8 +15,8 @@
   <script defer src="assets/download-343726d3.js"></script>
   <script defer src="assets/motion-cc4a19d8.js"></script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>PDFSee — 免费开源的桌面 PDF 阅读器与页面工具</title>
-  <meta name="description" content="PDFSee 是免费的开源桌面 PDF 工具，适用于 macOS、Windows 和 Linux。支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。文件在本机处理。">
+  <title>PDFSee 免费开源 PDF 阅读器｜批注、合并、转换、压缩与水印</title>
+  <meta name="description" content="用 PDFSee 在本机阅读和批注 PDF，添加文字，合并、拆分或压缩文件，转换为图片、Word 或 PPT，还能添加水印和设置打开密码。支持 macOS、Windows、Linux 和统信 UOS，免费无广告，无需上传文档。">
   <meta name="robots" content="index, follow, max-image-preview:large">
   <meta name="theme-color" content="#F7F7F4">
   <link rel="canonical" href="https://pdfsee.pages.dev/">
@@ -29,16 +29,16 @@
   <meta property="og:locale:alternate" content="en_US">
   <meta property="og:site_name" content="PDFSee">
   <meta property="og:url" content="https://pdfsee.pages.dev/">
-  <meta property="og:title" content="PDFSee — 免费开源的桌面 PDF 阅读器与页面工具">
-  <meta property="og:description" content="PDFSee 是免费的开源桌面 PDF 工具，适用于 macOS、Windows 和 Linux。支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。文件在本机处理。">
+  <meta property="og:title" content="PDFSee 免费开源 PDF 阅读器｜批注、合并、转换、压缩与水印">
+  <meta property="og:description" content="用 PDFSee 在本机阅读和批注 PDF，添加文字，合并、拆分或压缩文件，转换为图片、Word 或 PPT，还能添加水印和设置打开密码。支持 macOS、Windows、Linux 和统信 UOS，免费无广告，无需上传文档。">
   <meta property="og:image" content="https://pdfsee.pages.dev/assets/social-preview-zh-12076747.jpg">
   <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="PDFSee 桌面 PDF 阅读器的产品展示">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="PDFSee — 免费开源的桌面 PDF 阅读器与页面工具">
-  <meta name="twitter:description" content="PDFSee 是免费的开源桌面 PDF 工具，适用于 macOS、Windows 和 Linux。支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。文件在本机处理。">
+  <meta name="twitter:title" content="PDFSee 免费开源 PDF 阅读器｜批注、合并、转换、压缩与水印">
+  <meta name="twitter:description" content="用 PDFSee 在本机阅读和批注 PDF，添加文字，合并、拆分或压缩文件，转换为图片、Word 或 PPT，还能添加水印和设置打开密码。支持 macOS、Windows、Linux 和统信 UOS，免费无广告，无需上传文档。">
   <meta name="twitter:image" content="https://pdfsee.pages.dev/assets/social-preview-zh-12076747.jpg">
   <meta name="twitter:image:alt" content="PDFSee 桌面 PDF 阅读器的产品展示">
   <script type="application/ld+json">
@@ -50,33 +50,74 @@
         "@id": "https://pdfsee.pages.dev/#website",
         "url": "https://pdfsee.pages.dev/",
         "name": "PDFSee",
-        "inLanguage": "zh-CN"
+        "inLanguage": [
+          "zh-CN",
+          "en"
+        ]
       },
       {
         "@type": "SoftwareApplication",
         "@id": "https://pdfsee.pages.dev/#app",
         "name": "PDFSee",
         "url": "https://pdfsee.pages.dev/",
-        "description": "支持多标签阅读、彩色高亮、便签批注、页面整理与格式转换。",
+        "description": "用 PDFSee 在本机阅读和批注 PDF，添加文字，合并、拆分或压缩文件，转换为图片、Word 或 PPT，还能添加水印和设置打开密码。支持 macOS、Windows、Linux 和统信 UOS，免费无广告，无需上传文档。",
         "applicationCategory": "DocumentApplication",
-        "operatingSystem": "macOS, Windows, Linux",
+        "operatingSystem": [
+          "macOS",
+          "Windows",
+          "Linux",
+          "UnionTech UOS"
+        ],
         "isAccessibleForFree": true,
         "license": "https://github.com/houleixx/PDFSee/blob/main/LICENSE",
         "downloadUrl": "https://github.com/houleixx/PDFSee/releases/latest",
         "image": "https://pdfsee.pages.dev/assets/social-preview-zh-12076747.jpg",
         "sameAs": "https://github.com/houleixx/PDFSee",
-        "featureList": ["阅读 PDF", "合并 PDF", "拆分 PDF", "提取和整理页面", "PDF 打印", "PDF 转 PNG、长图和纯图 PDF", "PDF 转 Word 和 PPT"],
+        "featureList": [
+          "多标签阅读、双页阅读与全屏放映",
+          "添加文字、彩色高亮与便签批注",
+          "合并、拆分、提取、重排和旋转 PDF 页面",
+          "PDF 转图片、Word 和 PPT，图片转 PDF",
+          "三种 PDF 压缩模式",
+          "文字水印、图片水印与打开密码"
+        ],
         "offers": {
           "@type": "Offer",
           "price": "0",
           "priceCurrency": "USD",
           "url": "https://pdfsee.pages.dev/"
+        },
+        "inLanguage": [
+          "zh-CN",
+          "en"
+        ],
+        "screenshot": [
+          "https://pdfsee.pages.dev/assets/feature-read-pdf-zh-64a7a7da.webp",
+          "https://pdfsee.pages.dev/assets/feature-annotate-pdf-zh-c5dc0c18.webp",
+          "https://pdfsee.pages.dev/assets/feature-merge-pdf-zh-1cb68559.webp",
+          "https://pdfsee.pages.dev/assets/feature-export-pdf-zh-a2aaf08e.webp",
+          "https://pdfsee.pages.dev/assets/feature-compress-pdf-zh-1f154276.webp",
+          "https://pdfsee.pages.dev/assets/feature-watermark-pdf-zh-0f64b277.webp"
+        ]
+      },
+      {
+        "@type": "WebPage",
+        "@id": "https://pdfsee.pages.dev/#page",
+        "url": "https://pdfsee.pages.dev/",
+        "name": "PDFSee 免费开源 PDF 阅读器｜批注、合并、转换、压缩与水印",
+        "description": "用 PDFSee 在本机阅读和批注 PDF，添加文字，合并、拆分或压缩文件，转换为图片、Word 或 PPT，还能添加水印和设置打开密码。支持 macOS、Windows、Linux 和统信 UOS，免费无广告，无需上传文档。",
+        "inLanguage": "zh-CN",
+        "isPartOf": {
+          "@id": "https://pdfsee.pages.dev/#website"
+        },
+        "mainEntity": {
+          "@id": "https://pdfsee.pages.dev/#app"
         }
       }
     ]
   }
   </script>
-  <link rel="stylesheet" href="assets/styles-0cfa9e95.css">
+  <link rel="stylesheet" href="assets/styles-29121505.css">
 </head>
 <body>
   <!-- ========== Navigation ========== -->
@@ -109,13 +150,14 @@
             <h1 class="display-title" id="hero-title">PDFSee</h1>
             <span class="hero-badge">免费开源 · 无广告</span>
           </div>
-          <p class="hero-tagline"><strong>本地处理，文档留在本机。</strong>在一个窗口里打开多份 PDF，给重点加高亮和便签，也能整理页面和转换格式。</p>
+          <p class="hero-tagline"><strong><span>Rust 原生构建，轻量高效。</span><span>文档本地处理，无需上传。</span></strong><span>阅读、批注、整理与转换，</span><span>一个 PDFSee 就够了。</span></p>
           <ul class="hero-features">
-            <li>多标签阅读 · 全文搜索 · 目录</li>
-            <li>彩色高亮 · 便签批注 · 撤销</li>
-            <li>合并 · 拆分 · 提取页面</li>
-            <li>PDF 转图片 · 长图 · 纯图 PDF · Word · PPT</li>
-            <li>macOS、Windows 与 Linux</li>
+            <li>多标签阅读&nbsp;· 双页阅读&nbsp;· 全文搜索&nbsp;· 全屏放映</li>
+            <li>添加文字&nbsp;· 彩色高亮&nbsp;· 便签批注&nbsp;· OCR 识别</li>
+            <li>合并&nbsp;· 拆分&nbsp;· 提取页面&nbsp;· 拖动排序&nbsp;· 压缩 PDF</li>
+            <li>文字水印&nbsp;· 图片水印&nbsp;· 密码保护</li>
+            <li>PDF 转图片&nbsp;· 长图&nbsp;· 纯图 PDF&nbsp;· Word&nbsp;· PPT</li>
+            <li>macOS&nbsp;· Windows&nbsp;· Linux&nbsp;· 统信&nbsp;UOS</li>
           </ul>
           <div class="hero-actions" id="downloads">
             <div class="hero-ctas">
@@ -137,87 +179,81 @@
   <section class="stories" aria-label="PDFSee 功能介绍">
     <div class="container">
 
-      <!-- Story 01: Tabbed PDF Reading -->
-      <article class="story">
+      <article class="story" id="read-pdf" aria-labelledby="read-pdf-title">
         <div class="story-text">
-          <span class="story-number">01</span>
-          <h2 class="section-title story-title"><span>多标签阅读</span></h2>
+          <span class="story-number" aria-hidden="true">01</span>
+          <h2 class="section-title story-title" id="read-pdf-title"><span>多标签阅读</span> <span>轻松查阅</span></h2>
           <p class="story-desc">
-            在同一个窗口里打开多份 PDF，切换标签时保留各自的阅读位置。通过全文搜索定位内容，用缩略图或目录跳转页面，也可以直接打印。
+            同时打开多份 PDF，切换标签时保留各自的阅读位置。用全文搜索定位关键词，切换双页布局对照阅读，或开启全屏放映，按设定的间隔自动翻页。
           </p>
         </div>
         <div class="story-image">
-          <img src="assets/feature-read-pdf-zh-f33bd37b.webp" alt="PDFSee 中的 PDF 阅读器，显示页面缩略图和文字搜索结果" width="1188" height="792" loading="lazy">
+          <img src="assets/feature-read-pdf-zh-64a7a7da.webp" alt="PDFSee 在两个标签页中打开文档，左侧显示缩略图，正文标出了搜索结果" width="1188" height="792" loading="lazy" decoding="async">
         </div>
       </article>
 
-      <!-- Story 02: Annotate PDF -->
-      <article class="story">
+      <article class="story" id="annotate-pdf" aria-labelledby="annotate-pdf-title">
         <div class="story-text">
-          <span class="story-number">02</span>
-          <h2 class="section-title story-title"><span>彩色高亮</span> <span>与便签批注</span></h2>
+          <span class="story-number" aria-hidden="true">02</span>
+          <h2 class="section-title story-title" id="annotate-pdf-title"><span>添加文字</span> <span>随手批注</span></h2>
           <p class="story-desc">
-            用五种颜色标记重点，PDFSee 会记住上次使用的颜色。便签可以直接在页面上添加、编辑、拖动和删除。批注支持撤销，也可以保存到当前 PDF 或另存为副本。
+            在 PDF 上填写日期、补充说明，用彩色高亮标出重点，贴上便签记录修改意见。保存后再打开，双击就能继续编辑用 PDFSee 添加的文字。
           </p>
         </div>
         <div class="story-image">
-          <img src="assets/feature-annotate-pdf-zh-5250e2a0.webp" alt="浅色模式下的 PDFSee，页面显示文字高亮和已展开的便签，便签上有编辑和删除按钮" width="1188" height="792" loading="lazy">
+          <img src="assets/feature-annotate-pdf-zh-c5dc0c18.webp" alt="PDF 页面上的黄色高亮和展开的便签，右下角有编辑和删除按钮" width="1188" height="792" loading="lazy" decoding="async">
         </div>
       </article>
 
-      <!-- Story 03: Merge PDF -->
-      <article class="story">
+      <article class="story" id="organize-pdf" aria-labelledby="organize-pdf-title">
         <div class="story-text">
-          <span class="story-number">03</span>
-          <h2 class="section-title story-title"><span>合并 PDF</span> <span>多份合一</span></h2>
+          <span class="story-number" aria-hidden="true">03</span>
+          <h2 class="section-title story-title" id="organize-pdf-title"><span>合并与拆分 PDF</span> <span>灵活整理页面</span></h2>
           <p class="story-desc">
-            添加多份 PDF 文件，拖动调整顺序，一键导出为合并后的新文件。整理合同、报告或学习资料，无需在线服务。
+            把合同和附件按顺序合并，或将长文档按页数拆分。只想保留其中几页？输入页码提取所需内容，也可以拖动缩略图调整顺序、旋转页面。
           </p>
         </div>
         <div class="story-image">
-          <img class="merge-preview" src="assets/feature-merge-pdf-zh-ab66787f.webp" alt="PDFSee 合并多份 PDF 文件" width="1088" height="1024" loading="lazy">
+          <img src="assets/feature-merge-pdf-zh-1cb68559.webp" alt="合并 PDF 界面列出两份文档，可调整文件顺序并设置书签和目录" width="1188" height="792" loading="lazy" decoding="async">
         </div>
       </article>
 
-      <!-- Story 04: Split PDF -->
-      <article class="story">
+      <article class="story" id="convert-pdf" aria-labelledby="convert-pdf-title">
         <div class="story-text">
-          <span class="story-number">04</span>
-          <h2 class="section-title story-title"><span>拆分 PDF</span> <span>按页数分割</span></h2>
+          <span class="story-number" aria-hidden="true">04</span>
+          <h2 class="section-title story-title" id="convert-pdf-title"><span>PDF 格式转换</span> <span>按需导出</span></h2>
           <p class="story-desc">
-            设置每份文件的页数，将长文档拆分为多个小文件。支持指定页码范围，输出到所选目录下的新文件夹。
+            将 PDF 逐页导出为 PNG、拼成长图，或转为图片版 PPT。转 Word 时只提取可编辑的文字，不保留原排版、图片和表格。也可以把多张图片合成一份 PDF。
           </p>
         </div>
         <div class="story-image">
-          <img src="assets/feature-split-pdf-zh-9bad0505.webp" alt="PDFSee 按页数拆分 PDF" width="1088" height="896" loading="lazy">
+          <img src="assets/feature-export-pdf-zh-a2aaf08e.webp" alt="PDF 转 PPT 界面可选择导出页码，侧栏列出图片、长图和 Word 等转换工具" width="1188" height="792" loading="lazy" decoding="async">
         </div>
       </article>
 
-      <!-- Story 05: Extract Pages -->
-      <article class="story">
+      <article class="story" id="compress-pdf" aria-labelledby="compress-pdf-title">
         <div class="story-text">
-          <span class="story-number">05</span>
-          <h2 class="section-title story-title"><span>提取页面</span> <span>重排与旋转</span></h2>
+          <span class="story-number" aria-hidden="true">05</span>
+          <h2 class="section-title story-title" id="compress-pdf-title"><span>压缩 PDF</span> <span>减小文件体积</span></h2>
           <p class="story-desc">
-            输入 <code>1-3, 5, 8-6</code> 可选择正序和倒序范围，输入 <code>3,1,2</code> 可以重排页面。省略页码可删除相应页面，还能旋转导出的页面。
+            发送附件前，按需要选择压缩方式。选「保留原图」可保留图片细节，「均衡」适合日常阅读，「更小文件」可进一步降低图片分辨率。压缩结果另存为副本，原件保留。
           </p>
         </div>
         <div class="story-image">
-          <img src="assets/feature-extract-pages-zh-f9f3ec2a.webp" alt="PDFSee 提取和重排 PDF 页面" width="1088" height="736" loading="lazy">
+          <img src="assets/feature-compress-pdf-zh-1f154276.webp" alt="压缩 PDF 的三种模式可选保留原图、均衡或更小文件" width="1188" height="792" loading="lazy" decoding="async">
         </div>
       </article>
 
-      <!-- Story 06: Export from PDF -->
-      <article class="story">
+      <article class="story" id="watermark-pdf" aria-labelledby="watermark-pdf-title">
         <div class="story-text">
-          <span class="story-number">06</span>
-          <h2 class="section-title story-title"><span>PDF 转换</span> <span>图片、Word 与 PPT</span></h2>
+          <span class="story-number" aria-hidden="true">06</span>
+          <h2 class="section-title story-title" id="watermark-pdf-title"><span>添加水印</span> <span>保护文档</span></h2>
           <p class="story-desc">
-            从左侧选转换工具，可导出全部或指定页面为逐页 PNG、长图或纯图 PDF。PPT 每页是一张图片。Word 提取可编辑文字，复杂排版、图片和表格结构不会保留，扫描件需先做 OCR。这些导出都在本机完成。
+            分享证件或合同前，给指定页面加上用途说明或公司标志。文字和图片水印都能调整角度、透明度并实时预览。还可以设置 PDF 打开密码，限制文档访问。
           </p>
         </div>
         <div class="story-image">
-          <img src="assets/feature-export-pdf-zh-5683e7f3.webp" alt="PDFSee 的 PDF 转 PPT 工具与左侧转换选项" width="1188" height="792" loading="lazy">
+          <img src="assets/feature-watermark-pdf-zh-0f64b277.webp" alt="PDFSee 在样本文档上预览倾斜的「仅供审阅」水印，左侧可调整字号、透明度和角度" width="1188" height="792" loading="lazy" decoding="async">
         </div>
       </article>
 
@@ -230,7 +266,7 @@
       <div class="system-grid">
         <div class="system-item">
           <div class="label">系统要求</div>
-          <div class="value">macOS、Windows 与 Linux</div>
+          <div class="value">macOS、Windows、Linux 和统信 UOS</div>
         </div>
         <div class="system-item">
           <div class="label">Rust 版技术栈</div>

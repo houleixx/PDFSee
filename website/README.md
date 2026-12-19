@@ -22,7 +22,7 @@ website/
   404.html                      # 404 页面（双语）
   assets/
     styles-*.css         # 样式表
-    language-d8e2f1a3.js        # 语言检测脚本
+    language-064eb197.js        # 语言检测脚本
     brand-mark-e2934915.png     # 品牌图标（导航和页脚）
     related-picsee-702c6ce4.png  # 相关产品图标
     favicon-4236d9f1.png        # 96x96 图标
@@ -30,7 +30,7 @@ website/
     motion-cc4a19d8.js          # 功能区首次进入视口时渐显
     social-preview-*.jpg        # 中英文社交分享图（1200×630）
     hero-app-preview-*.webp     # 中英文首页阅读器截图（1296×996）
-    feature-*.webp              # 阅读、批注、合并、拆分、提取、转换截图
+    feature-*.webp              # 阅读、文字与批注、页面整理、转换、压缩和水印截图（1188×792）
   robots.txt
   sitemap.xml
   _headers                      # Cloudflare 缓存头
@@ -40,6 +40,10 @@ website/
 ## 产品截图
 
 首屏和功能图来自 PDFSee 的实际浅色界面，使用专为网站生成的样本文档。中英文页面各自使用对应语言的截图和社交分享图。文件名以语言代码和 SHA-256 摘要的前八位结尾。更新图片或样式时，请更换文件名中的内容哈希，并同步更新中英文首页的引用，避免 CDN 继续提供旧资源。
+
+## 搜索与分享
+
+修改功能介绍时，同步检查两种语言的标题、摘要、分享标签和 JSON-LD 中的 featureList、screenshot。页面的 canonical 和 hreflang 应与 sitemap.xml 中的网址一致。
 
 ## 本地预览
 

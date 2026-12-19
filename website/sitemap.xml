@@ -1,13 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<urlset xmlns:xhtml="http://www.w3.org/1999/xhtml" xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
     <loc>https://pdfsee.pages.dev/</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://pdfsee.pages.dev/" xmlns:xhtml="http://www.w3.org/1999/xhtml"/>
-    <xhtml:link rel="alternate" hreflang="en" href="https://pdfsee.pages.dev/en/" xmlns:xhtml="http://www.w3.org/1999/xhtml"/>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://pdfsee.pages.dev/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://pdfsee.pages.dev/en/"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://pdfsee.pages.dev/"/>
   </url>
   <url>
     <loc>https://pdfsee.pages.dev/en/</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://pdfsee.pages.dev/" xmlns:xhtml="http://www.w3.org/1999/xhtml"/>
-    <xhtml:link rel="alternate" hreflang="en" href="https://pdfsee.pages.dev/en/" xmlns:xhtml="http://www.w3.org/1999/xhtml"/>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://pdfsee.pages.dev/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://pdfsee.pages.dev/en/"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://pdfsee.pages.dev/"/>
   </url>
 </urlset>

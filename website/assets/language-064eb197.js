@@ -41,10 +41,9 @@
     : /^zh(?:-|$)/i.test(browserLanguage) ? 'zh-CN' : 'en';
 
   if (language === 'en') {
-    // Determine if we're at root or in a subdirectory
-    if (pathname === '/' || pathname === '/index.html') {
-      url.pathname = '/en/';
-    }
-    window.location.replace(url.href);
+    const destination = new URL(url.protocol === 'file:' ? 'en/index.html' : 'en/', url);
+    destination.search = url.search;
+    destination.hash = url.hash;
+    window.location.replace(destination.href);
   }
 })();
