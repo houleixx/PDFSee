@@ -403,10 +403,10 @@ jobs:
             git checkout --detach FETCH_HEAD
             gh api -H 'Cache-Control: no-cache' "repos/$GITHUB_REPOSITORY/releases/latest" |
               node "$GITHUB_WORKSPACE/scripts/update-website-downloads.cjs" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
-            if git diff --quiet -- website/index.html website/en/index.html; then
+            git add -- website/index.html website/en/index.html website/updates/latest.json
+            if git diff --cached --quiet; then
               exit 0
             fi
-            git add -- website/index.html website/en/index.html
             git commit -m "同步官网 PDFSee ${GITHUB_REF_NAME#v} 下载链接"
             if git push origin "HEAD:refs/heads/$WEBSITE_BRANCH"; then
               exit 0

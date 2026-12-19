@@ -6,17 +6,17 @@
 
 网站目录 `website/` 直接作为 Cloudflare Pages 的构建输出目录。无需构建步骤。
 
-GitHub Actions 发布后，`scripts/update-website-downloads.cjs` 自动同步中英文首页中 8 个安装包的代理链接、文件大小和 SHA-256。Cloudflare Pages 会自动部署该提交。
+GitHub Actions 发布后，`scripts/update-website-downloads.cjs` 自动同步中英文首页中 8 个安装包的代理链接、文件大小和 SHA-256，并在同一提交生成 `website/updates/latest.json`。Cloudflare Pages 会自动部署该提交。
 
 ## 版本检查
 
-PDFSee 优先请求 `GET /updates/latest`。函数仅从 PDFSee 仓库的 GitHub 公开发布页跳转地址提取稳定版标签，成功结果在边缘节点缓存 5 分钟。发布后可能需要等待缓存刷新。
+PDFSee 优先请求静态文件 `GET /updates/latest.json`，缓存有效期为 5 分钟。清单包含正式版本号、各平台安装包文件名、上传状态、大小和 SHA-256。客户端按平台和架构选包，自行构造官网和 GitHub 下载地址，不接受清单指定的任意 URL。发布清单和安装包均通过官网分发，需保护官网部署权限。
 
-PDFSee 版本相同时无需访问 GitHub API。版本不同、查询失败或响应异常时，应用直接向 GitHub API 查询。只有 GitHub 提供安装包信息和 SHA-256 后才能自动安装。如果已发现新版本但 GitHub API 不可用，应用提供官方发布页链接。自定义仓库始终直接查询 GitHub API。
+清单请求失败、数据无效或缺少匹配的安装包时，客户端回退到 GitHub API。若已识别新版但无法取得可校验的安装包，则仍提供官方发布页。自定义仓库直接查询 GitHub。旧版客户端继续使用 `/updates/latest` 查询版本号。
 
 ## 下载代理
 
-`_routes.json` 只将`/updates/latest`和 `/download/*` 发往 `_worker.js`。该函数仅接受 `GET` 和 `HEAD`，PDFSee 安装包使用 `/download/<含版本号的文件名>`，例如 `/download/PDFSee-macos-1.1.16.dmg`。代理从文件名解析版本，映射到 GitHub 的对应标签。不接受其他仓库、额外路径或查询参数。完整下载的边缘缓存有效期设为 30 天，实际保留时间取决于边缘节点。请勿替换已发布的同名文件。分段请求直接转发，不写入整包缓存。
+`_routes.json` 只将 `/updates/latest` 和 `/download/*` 发往 `_worker.js`。该函数仅接受 `GET` 和 `HEAD`，PDFSee 安装包使用 `/download/<含版本号的文件名>`，例如 `/download/PDFSee-macos-1.1.16.dmg`。代理从文件名解析版本，映射到 GitHub 的对应标签。不接受其他仓库、额外路径或查询参数。完整下载的边缘缓存有效期设为 30 天，实际保留时间取决于边缘节点。请勿替换已发布的同名文件。分段请求直接转发，不写入整包缓存。
 
 官网普通点击优先下载代理文件，检查大小和 SHA-256 后再保存。代理连接超过 12 秒、传输超过 90 秒或校验失败时，浏览器转到原始 GitHub 链接，直连由浏览器接管。复制链接和禁用 JavaScript 时直接访问代理地址，自动回退需要 JavaScript。Linux 和统信 UOS 用户可在页面上选择架构和安装包格式。桌面端的两条下载线路都校验大小和 SHA-256。
 

@@ -1,4 +1,4 @@
-const { readFileSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 
 const [repo, tag] = process.argv.slice(2);
@@ -14,7 +14,7 @@ function isNewer(match) {
 }
 
 const release = JSON.parse(readFileSync(0, 'utf8'));
-if (release.draft || release.prerelease) {
+if (release.draft !== false || release.prerelease !== false) {
   throw new Error(`${tag} 尚未公开为正式版本。`);
 }
 if (release.tag_name !== tag) {
@@ -38,13 +38,15 @@ const packages = {
   'x86_64.rpm': `PDFSee-linux-${version}-x86_64.rpm`,
   'aarch64.rpm': `PDFSee-linux-${version}-aarch64.rpm`,
 };
+const assets = [];
 const targets = new Map([['linux', `href="${base}/tag/${tag}"`]]);
 for (const [platform, name] of Object.entries(packages)) {
   const asset = release.assets.find(a => a.name === name && a.state === 'uploaded');
   const sha = /^sha256:([0-9a-f]{64})$/.exec(asset?.digest ?? '');
-  if (!sha || !Number.isSafeInteger(asset.size) || asset.size <= 0) {
+  if (!sha || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > 256 * 1024 * 1024) {
     throw new Error(`正式版本缺少安装包或校验信息：${name}`);
   }
+  assets.push({ name, state: asset.state, size: asset.size, digest: asset.digest });
   targets.set(platform, `href="${downloadBase}/${name}" data-bytes="${asset.size}" data-sha256="${sha[1]}"`);
 }
 
@@ -72,6 +74,10 @@ const pages = ['index.html', 'en/index.html'].map(name => {
 if (pages.some(page => page.newerLink)) {
   console.log(`官网已有更新的下载版本，跳过 ${tag}。`);
 } else {
+  const manifest = { tag_name: tag, draft: false, prerelease: false, assets };
+  const directory = join(process.cwd(), 'website', 'updates');
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, 'latest.json'), JSON.stringify(manifest, null, 2) + '\n');
   for (const { path, html, updated } of pages) {
     if (updated !== html) writeFileSync(path, updated);
   }
