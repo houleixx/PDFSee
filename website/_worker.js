@@ -2,6 +2,8 @@
 // cookies, authentication headers or arbitrary URLs. Resolve the one stable
 // PicSee alias before looking up the versioned cache key.
 const release = /^\/download\/(?:([A-Za-z0-9_-][A-Za-z0-9_.-]{0,99})\/)?([A-Za-z0-9_-][A-Za-z0-9_.+-]{0,127})\/([A-Za-z0-9_-][A-Za-z0-9_.+-]{0,254})$/;
+// Derive the GitHub release tag from the package name, not a second URL segment.
+const packageName = /^\/download\/((PDFSee|PicSee)-(?:macos-|windows-|linux-)?([0-9]+\.[0-9]+\.[0-9]+)(?:-[a-z0-9_-]+)?\.(?:dmg|exe|AppImage|rpm|deb|tar\.gz))$/;
 const assetHosts = new Set(['release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
 const unavailable = () => new Response('Download unavailable', {
   status: 502, headers: { 'Cache-Control': 'no-store' },
@@ -61,10 +63,12 @@ async function latestPicSee(request, url, ctx) {
   const match = /^https:\/\/github\.com\/houleixx\/PicSee\/releases\/download\/(v[0-9]+\.[0-9]+\.[0-9]+)\/PicSee\.dmg$/
     .exec(redirect.headers.get('Location'));
   if (redirect.status !== 302 || !match) return unavailable();
-  url.pathname = '/download/PicSee/' + match[1] + '/PicSee.dmg';
-  const asset = await download(request, url, 'PicSee', match[1], 'PicSee.dmg', ctx);
+  const filename = 'PicSee-' + match[1].slice(1) + '.dmg';
+  url.pathname = '/download/' + filename;
+  const asset = await download(request, url, 'PicSee', match[1], filename, ctx);
   const headers = new Headers(asset.headers);
   headers.set('Cache-Control', 'no-store');
+  headers.set('Access-Control-Expose-Headers', 'Content-Disposition');
   headers.set('Access-Control-Allow-Origin', 'https://picsee.pages.dev');
   return new Response(asset.body, { status: asset.status, headers });
 }
@@ -79,6 +83,11 @@ export default {
     if (url.search) return new Response('Not found', { status: 404 });
     try {
       if (url.pathname === picSeeLatest) return await latestPicSee(request, url, ctx);
+      const pkg = packageName.exec(url.pathname);
+      if (pkg) {
+        const [, filename, repo, version] = pkg;
+        return await download(request, url, repo, 'v' + version, filename, ctx);
+      }
       const match = release.exec(url.pathname);
       if (!match) return new Response('Not found', { status: 404 });
       const [, repo = 'PDFSee', tag, filename] = match;

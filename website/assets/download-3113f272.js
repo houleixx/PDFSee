@@ -53,7 +53,10 @@
         status.textContent = '';
       } catch {
         status.textContent = zh ? '已切换至 GitHub 直接下载。' : 'Switched to GitHub for download.';
-        location.assign('https://github.com/houleixx/PDFSee/releases' + link.pathname);
+        const filename = link.pathname.split('/').pop();
+        const version = /^PDFSee-(?:macos|windows|linux)-(\d+\.\d+\.\d+)[.-]/.exec(filename);
+        const base = 'https://github.com/houleixx/PDFSee/releases';
+        location.assign(version ? `${base}/download/v${version[1]}/${filename}` : base + '/latest');
       } finally {
         clearTimeout(timeout);
         busy = false;

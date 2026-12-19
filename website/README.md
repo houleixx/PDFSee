@@ -10,7 +10,7 @@ GitHub Actions 发布后，`scripts/update-website-downloads.cjs` 自动同步�
 
 ## 下载代理
 
-`_routes.json` 只将 `/download/*` 发往 `_worker.js`。该函数仅接受 `GET` 和 `HEAD`，路径为 `/download/<标签>/<文件名>`（PDFSee）或 `/download/<仓库>/<标签>/<文件名>`，不接受查询参数。使用固定版本标签，文件名和标签仅支持常见 ASCII 字符。PicSee 官网专用的固定地址 `/download/PicSee/latest/PicSee.dmg` 先解析版本再查缓存，固定地址本身不缓存。完整下载的边缘缓存有效期设为 30 天，实际保留时间取决于边缘节点。请勿替换已发布的同名文件。分段请求直接转发，不写入整包缓存。
+`_routes.json` 只将 `/download/*` 发往 `_worker.js`。该函数仅接受 `GET` 和 `HEAD`，PDFSee 和 PicSee 安装包使用 `/download/<含版本号的文件名>`，例如 `/download/PDFSee-macos-1.1.16.dmg`。代理从文件名解析版本，映射到 GitHub 的对应标签。其他仓库可使用 `/download/<仓库>/<标签>/<文件名>`，不接受查询参数。使用固定版本标签，文件名和标签仅支持常见 ASCII 字符。PicSee 官网专用的固定地址 `/download/PicSee/latest/PicSee.dmg` 先解析版本再查缓存，固定地址本身不缓存。完整下载的边缘缓存有效期设为 30 天，实际保留时间取决于边缘节点。请勿替换已发布的同名文件。分段请求直接转发，不写入整包缓存。
 
 官网普通点击优先下载代理文件，检查大小和 SHA-256 后再保存。代理连接超过 12 秒、传输超过 90 秒或校验失败时，浏览器转到原始 GitHub 链接，直连由浏览器接管。复制链接和禁用 JavaScript 时直接访问代理地址，自动回退需要 JavaScript。Linux 和统信 UOS 用户可在页面上选择架构和安装包格式。桌面端仍直接向 GitHub 查询版本，两条下载线路都校验大小和 SHA-256。
 
@@ -34,7 +34,7 @@ website/
     brand-mark-e2934915.png     # 品牌图标（导航和页脚）
     related-picsee-702c6ce4.png  # 相关产品图标
     favicon-4236d9f1.png        # 96x96 图标
-    download-cc357c15.js        # 下载按钮排序
+    download-3113f272.js        # 下载按钮排序
     motion-cc4a19d8.js          # 功能区首次进入视口时渐显
     social-preview-*.jpg        # 中英文社交分享图（1200×630）
     hero-app-preview-*.webp     # 中英文首页阅读器截图（1296×996）
