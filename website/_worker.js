@@ -1,15 +1,11 @@
-// Only versioned GitHub release assets may use this origin. Never proxy HTML,
-// cookies, authentication headers or arbitrary URLs. Resolve the one stable
-// PicSee alias before looking up the versioned cache key.
-const release = /^\/download\/(?:([A-Za-z0-9_-][A-Za-z0-9_.-]{0,99})\/)?([A-Za-z0-9_-][A-Za-z0-9_.+-]{0,127})\/([A-Za-z0-9_-][A-Za-z0-9_.+-]{0,254})$/;
-// Derive the GitHub release tag from the package name, not a second URL segment.
-const packageName = /^\/download\/((PDFSee|PicSee)-(?:macos-|windows-|linux-)?([0-9]+\.[0-9]+\.[0-9]+)(?:-[a-z0-9_-]+)?\.(?:dmg|exe|AppImage|rpm|deb|tar\.gz))$/;
+// Only serve this app’s release packages and stable version hint.
+const packageName = /^\/download\/(PDFSee-(?:macos|windows|linux)-([0-9]+\.[0-9]+\.[0-9]+)(?:-[a-z0-9_-]+)?\.(?:dmg|exe|AppImage|rpm|deb|tar\.gz))$/;
 const assetHosts = new Set(['release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
 const unavailable = () => new Response('Download unavailable', {
   status: 502, headers: { 'Cache-Control': 'no-store' },
 });
 
-async function download(request, url, repo, tag, filename, ctx) {
+async function download(request, url, tag, filename, ctx) {
   const headers = new Headers({ 'User-Agent': 'PDFSee-Downloads' });
   for (const key of ['Range', 'If-Range']) {
     if (request.headers.has(key)) headers.set(key, request.headers.get(key));
@@ -26,7 +22,7 @@ async function download(request, url, repo, tag, filename, ctx) {
   }
 
   const options = { method: request.method, redirect: 'manual', headers };
-  const origin = `https://github.com/houleixx/${repo}/releases/download/${tag}/${filename}`;
+  const origin = `https://github.com/houleixx/PDFSee/releases/download/${tag}/${filename}`;
   const redirect = await fetch(origin, options);
   if (redirect.status === 404) return new Response('Not found', { status: 404 });
   if (![301, 302, 303, 307, 308].includes(redirect.status)) return unavailable();
@@ -53,45 +49,50 @@ async function download(request, url, repo, tag, filename, ctx) {
   return response;
 }
 
-const picSeeLatest = '/download/PicSee/latest/PicSee.dmg';
-
-async function latestPicSee(request, url, ctx) {
-  const redirect = await fetch('https://github.com/houleixx/PicSee/releases/latest/download/PicSee.dmg', {
-    method: request.method, redirect: 'manual', headers: { 'User-Agent': 'PDFSee-Downloads' },
-    cf: { cacheTtl: 0 },
+async function latestVersion(url, ctx) {
+  const cache = caches.default;
+  const hit = await cache.match(url.href).catch(() => null);
+  if (hit) return hit;
+  const releases = `https://github.com/houleixx/PDFSee/releases`;
+  const response = await fetch(releases + '/latest', {
+    redirect: 'manual', headers: { 'User-Agent': 'PDFSee-Updates' }, cf: { cacheTtl: 0 },
   });
-  const match = /^https:\/\/github\.com\/houleixx\/PicSee\/releases\/download\/(v[0-9]+\.[0-9]+\.[0-9]+)\/PicSee\.dmg$/
-    .exec(redirect.headers.get('Location'));
-  if (redirect.status !== 302 || !match) return unavailable();
-  const filename = 'PicSee-' + match[1].slice(1) + '.dmg';
-  url.pathname = '/download/' + filename;
-  const asset = await download(request, url, 'PicSee', match[1], filename, ctx);
-  const headers = new Headers(asset.headers);
-  headers.set('Cache-Control', 'no-store');
-  headers.set('Access-Control-Expose-Headers', 'Content-Disposition');
-  headers.set('Access-Control-Allow-Origin', 'https://picsee.pages.dev');
-  return new Response(asset.body, { status: asset.status, headers });
+  const location = response.headers.get('Location') || '';
+  const prefix = releases + '/tag/';
+  const tag = location.slice(prefix.length);
+  if (response.status !== 302 || !location.startsWith(prefix) ||
+      !/^v(?:0|[1-9]\d{0,9})(?:\.(?:0|[1-9]\d{0,9})){2}$/.test(tag)) {
+    return new Response(null, { status: 502, headers: { 'Cache-Control': 'no-store' } });
+  }
+  const result = Response.json({ tag_name: tag }, {
+    headers: { 'Cache-Control': 'public, max-age=300' },
+  });
+  ctx.waitUntil(cache.put(url.href, result.clone()).catch(() => {}));
+  return result;
 }
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname === '/updates/latest') {
+      if (request.method !== 'GET') return new Response(null, { status: 405, headers: { Allow: 'GET' } });
+      if (url.search) return new Response(null, { status: 404 });
+      try {
+        return await latestVersion(url, ctx);
+      } catch {
+        return new Response(null, { status: 502, headers: { 'Cache-Control': 'no-store' } });
+      }
+    }
     if (!url.pathname.startsWith('/download/')) return env.ASSETS.fetch(request);
     if (!['GET', 'HEAD'].includes(request.method)) {
       return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });
     }
     if (url.search) return new Response('Not found', { status: 404 });
     try {
-      if (url.pathname === picSeeLatest) return await latestPicSee(request, url, ctx);
       const pkg = packageName.exec(url.pathname);
-      if (pkg) {
-        const [, filename, repo, version] = pkg;
-        return await download(request, url, repo, 'v' + version, filename, ctx);
-      }
-      const match = release.exec(url.pathname);
-      if (!match) return new Response('Not found', { status: 404 });
-      const [, repo = 'PDFSee', tag, filename] = match;
-      return await download(request, url, repo, tag, filename, ctx);
+      if (!pkg) return new Response('Not found', { status: 404 });
+      const [, filename, version] = pkg;
+      return await download(request, url, 'v' + version, filename, ctx);
     } catch {
       return unavailable();
     }
