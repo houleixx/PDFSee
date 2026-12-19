@@ -6,7 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::Read,
+    io::{Read, Seek},
     path::Path,
     process::{Command, Stdio},
     time::Duration,
@@ -160,16 +160,51 @@ impl Package {
             .create_new(true)
             .open(destination)
             .map_err(message)?;
-        let status = self.fetch_to(file.try_clone().map_err(message)?, progress, false)?;
-        let status = if cfg!(target_os = "linux")
-            && status.code() == Some(28)
-            && file.metadata().map_err(message)?.len() == 0
+        self.download_with(file, progress, |url, file, proxy| {
+            let status = self.fetch_to(url, file, progress, false, proxy)?;
+            let status = if !proxy
+                && cfg!(target_os = "linux")
+                && status.code() == Some(28)
+                && file.metadata().map_err(message)?.len() == 0
+            {
+                // Keep the direct IPv4 retry for Linux networks without working IPv6.
+                self.fetch_to(url, file, progress, true, false)?
+            } else {
+                status
+            };
+            Self::check_status(status)
+        })
+    }
+
+    fn download_with(
+        &self,
+        mut file: File,
+        progress: &Progress,
+        mut fetch: impl FnMut(&str, &File, bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        progress.check()?;
+        if self
+            .url
+            .starts_with("https://github.com/houleixx/PDFSee/releases/download/")
         {
-            // Retry on IPv4 when the first connection timed out before receiving data.
-            self.fetch_to(file, progress, true)?
-        } else {
-            status
-        };
+            let proxy = format!("https://pdfsee.pages.dev/download/{}", self.name);
+            if fetch(&proxy, &file, true)
+                .and_then(|_| self.verify(&mut file, progress))
+                .is_ok()
+            {
+                return Ok(());
+            }
+            // Never append to an incomplete or untrusted response, or retry a cancellation.
+            progress.check()?;
+            file.set_len(0).map_err(message)?;
+            file.rewind().map_err(message)?;
+            progress.set_completed(0);
+        }
+        fetch(&self.url, &file, false)?;
+        self.verify(&mut file, progress)
+    }
+
+    fn check_status(status: std::process::ExitStatus) -> Result<(), String> {
         if !status.success() {
             if status.code() == Some(28) {
                 return Err(tr(
@@ -183,17 +218,30 @@ impl Package {
                 tr("Update download failed", "更新下载失败")
             ));
         }
-        self.verify(File::open(destination).map_err(message)?, progress)
+        Ok(())
     }
 
     fn fetch_to(
         &self,
-        file: File,
+        url: &str,
+        file: &File,
         progress: &Progress,
         ipv4: bool,
+        proxy: bool,
     ) -> Result<std::process::ExitStatus, String> {
         let size = self.size.to_string();
         let mut command = curl();
+        if proxy {
+            // A stalled edge connection should not consume the full ten-minute timeout.
+            command.args([
+                "--connect-timeout",
+                "8",
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "15",
+            ]);
+        }
         if ipv4 {
             command.arg("--ipv4");
         }
@@ -209,7 +257,7 @@ impl Package {
                 "--max-filesize",
                 &size,
             ])
-            .arg(&self.url)
+            .arg(url)
             .stdout(Stdio::from(file.try_clone().map_err(message)?))
             .stderr(Stdio::null());
         progress.check()?;
@@ -232,7 +280,7 @@ impl Package {
         }
     }
 
-    fn verify(&self, mut file: File, progress: &Progress) -> Result<(), String> {
+    fn verify(&self, file: &mut File, progress: &Progress) -> Result<(), String> {
         if file.metadata().map_err(message)?.len() != self.size {
             return Err(tr(
                 "The download size did not match the release.",
@@ -241,6 +289,7 @@ impl Package {
             .into());
         }
         progress.set_completed(self.size as usize);
+        file.rewind().map_err(message)?;
         let mut hash = Sha256::new();
         let mut buffer = [0; 64 * 1024];
         loop {
@@ -295,6 +344,77 @@ fn message(error: impl std::fmt::Display) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn fallback_verifies_both_sources_and_respects_cancellation() {
+        let package = Package {
+            url:
+                "https://github.com/houleixx/PDFSee/releases/download/v1.2.3/PDFSee-macos-1.2.3.dmg"
+                    .into(),
+            name: "PDFSee-macos-1.2.3.dmg".into(),
+            version: "1.2.3".into(),
+            size: 4,
+            sha256: format!("{:x}", Sha256::digest(b"good")),
+        };
+        for mode in [
+            "success",
+            "timeout",
+            "partial",
+            "corrupt",
+            "both corrupt",
+            "cancel",
+        ] {
+            let staged = tempfile::NamedTempFile::new().unwrap();
+            let progress = Progress::default();
+            let mut requests = Vec::new();
+            let result = package.download_with(
+                staged.reopen().unwrap(),
+                &progress,
+                |url, mut file, proxy| {
+                    requests.push(url.to_string());
+                    if proxy {
+                        assert_eq!(
+                            url,
+                            "https://pdfsee.pages.dev/download/PDFSee-macos-1.2.3.dmg"
+                        );
+                        match mode {
+                            "timeout" => return Err("timeout".into()),
+                            "cancel" => {
+                                progress.cancel();
+                                return progress.check();
+                            }
+                            "partial" => file.write_all(b"go"),
+                            "success" => file.write_all(b"good"),
+                            _ => file.write_all(b"evil"),
+                        }
+                        .unwrap();
+                    } else {
+                        assert_eq!(url, package.url);
+                        assert_eq!(file.metadata().unwrap().len(), 0);
+                        file.write_all(if mode == "both corrupt" {
+                            b"evil"
+                        } else {
+                            b"good"
+                        })
+                        .unwrap();
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                requests.len(),
+                if matches!(mode, "success" | "cancel") {
+                    1
+                } else {
+                    2
+                }
+            );
+            assert_eq!(result.is_ok(), !matches!(mode, "both corrupt" | "cancel"));
+            if result.is_ok() {
+                assert_eq!(std::fs::read(staged.path()).unwrap(), b"good");
+            }
+        }
+    }
 
     #[test]
     fn selects_verified_package_for_architecture_and_checks_the_bytes() {
@@ -352,18 +472,18 @@ mod tests {
         let mut staged = tempfile::NamedTempFile::new().unwrap();
         staged.write_all(content).unwrap();
         package
-            .verify(staged.reopen().unwrap(), &Progress::default())
+            .verify(staged.as_file_mut(), &Progress::default())
             .unwrap();
         let canceled = Progress::default();
         canceled.cancel();
-        assert!(package.verify(staged.reopen().unwrap(), &canceled).is_err());
+        assert!(package.verify(staged.as_file_mut(), &canceled).is_err());
         staged.as_file().set_len(0).unwrap();
         assert!(package
-            .verify(staged.reopen().unwrap(), &Progress::default())
+            .verify(staged.as_file_mut(), &Progress::default())
             .is_err());
         std::fs::write(staged.path(), vec![0; content.len()]).unwrap();
         assert!(package
-            .verify(staged.reopen().unwrap(), &Progress::default())
+            .verify(staged.as_file_mut(), &Progress::default())
             .is_err());
     }
 }

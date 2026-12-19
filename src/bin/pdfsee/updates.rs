@@ -8,6 +8,7 @@ use semver::Version;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 const DEFAULT_REPOSITORY: &str = "houleixx/PDFSee";
+const VERSION_HINT: &str = "https://pdfsee.pages.dev/updates/latest";
 const IGNORE_KEY: &str = "pdfsee.ignored_update_version";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
@@ -396,6 +397,44 @@ fn repository_slug(value: &str) -> bool {
 }
 
 fn fetch(repository: &str) -> Result<Release, String> {
+    check_release(
+        repository,
+        &Version::parse(VERSION).expect("Cargo package version"),
+        request,
+    )
+}
+
+fn check_release(
+    repository: &str,
+    current: &Version,
+    mut get: impl FnMut(&str, &str) -> Result<Vec<u8>, String>,
+) -> Result<Release, String> {
+    // A cached tag can skip the API call, but never supplies an installer or digest.
+    let hint = (repository == DEFAULT_REPOSITORY)
+        .then(|| get(VERSION_HINT, "5"))
+        .and_then(Result::ok)
+        .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+        .and_then(|json| stable_version(json.get("tag_name")?.as_str()?));
+    if hint.as_ref() == Some(current) {
+        return Ok(Release::Current);
+    }
+    let api = format!("https://api.github.com/repos/{repository}/releases/latest");
+    get(&api, "15")
+        .and_then(|body| {
+            parse_release(repository, &body, current)
+                .ok_or_else(|| update_check_error(None).to_owned())
+        })
+        .or_else(|error| {
+            let version = hint.filter(|v| v > current).ok_or(error)?;
+            Ok(Release::Available {
+                url: format!("https://github.com/{repository}/releases/tag/v{version}"),
+                version,
+                package: None,
+            })
+        })
+}
+
+fn request(url: &str, timeout: &str) -> Result<Vec<u8>, String> {
     let mut command = curl();
     #[cfg(windows)]
     {
@@ -406,26 +445,29 @@ fn fetch(repository: &str) -> Result<Release, String> {
     let output = command
         .args([
             "--max-time",
-            "15",
+            timeout,
+            "--write-out",
+            "%{http_code}",
             "--max-filesize",
             "2097152",
             "--header",
             "Accept: application/vnd.github+json",
         ])
-        .arg(format!(
-            "https://api.github.com/repos/{repository}/releases/latest"
-        ))
+        .arg(url)
         .output()
         .map_err(|_| update_check_error(None).to_owned())?;
-    if !output.status.success() {
-        return Err(update_check_error(output.status.code()).into());
+    // curl versions differ on the exit code for a rejected HTTP request.
+    let mut body = output.stdout;
+    let status = body.split_off(body.len().saturating_sub(3));
+    match status.as_slice() {
+        b"403" | b"429" => Err(tr(
+            "Update requests are restricted. Please try again later.",
+            "更新请求受限，请稍后重试。",
+        )
+        .into()),
+        b"200" if output.status.success() => Ok(body),
+        _ => Err(update_check_error(output.status.code()).into()),
     }
-    parse_release(
-        repository,
-        &output.stdout,
-        &Version::parse(VERSION).expect("Cargo package version"),
-    )
-    .ok_or_else(|| update_check_error(None).into())
 }
 
 fn update_check_error(exit_code: Option<i32>) -> &'static str {
@@ -449,6 +491,11 @@ fn update_check_error(exit_code: Option<i32>) -> &'static str {
     }
 }
 
+fn stable_version(tag: &str) -> Option<Version> {
+    let version = Version::parse(tag.strip_prefix('v')?).ok()?;
+    (version.pre.is_empty() && version.build.is_empty()).then_some(version)
+}
+
 fn parse_release(repository: &str, response: &[u8], current: &Version) -> Option<Release> {
     if response.len() > MAX_RESPONSE {
         return None;
@@ -458,10 +505,7 @@ fn parse_release(repository: &str, response: &[u8], current: &Version) -> Option
         return None;
     }
     let tag = json.get("tag_name")?.as_str()?;
-    let version = Version::parse(tag.strip_prefix('v')?).ok()?;
-    if !version.pre.is_empty() || !version.build.is_empty() {
-        return None;
-    }
+    let version = stable_version(tag)?;
     Some(if version > *current {
         Release::Available {
             version,
@@ -476,6 +520,56 @@ fn parse_release(repository: &str, response: &[u8], current: &Version) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_hint_avoids_github_and_new_hint_cannot_supply_a_package() {
+        let current = Version::new(1, 1, 16);
+        let result = check_release(DEFAULT_REPOSITORY, &current, |url, _| {
+            assert_eq!(url, VERSION_HINT);
+            Ok(br#"{"tag_name":"v1.1.16"}"#.to_vec())
+        });
+        assert_eq!(result, Ok(Release::Current));
+        let result = check_release(DEFAULT_REPOSITORY, &current, |url, _| {
+            if url == VERSION_HINT {
+                Ok(br#"{"tag_name":"v1.1.17"}"#.to_vec())
+            } else {
+                Err("rate limited".into())
+            }
+        });
+        assert_eq!(
+            result,
+            Ok(Release::Available {
+                version: Version::new(1, 1, 17),
+                url: "https://github.com/houleixx/PDFSee/releases/tag/v1.1.17".into(),
+                package: None,
+            })
+        );
+    }
+
+    #[test]
+    fn github_handles_unavailable_or_invalid_hints_and_custom_repositories() {
+        for repo in [DEFAULT_REPOSITORY, "other/example"] {
+            for hint in [
+                Err("offline".to_owned()),
+                Ok(b"html".to_vec()),
+                Ok(br#"{"tag_name":"v1.2.0-beta"}"#.to_vec()),
+                Ok(br#"{"tag_name":"v1.2.0"}"#.to_vec()),
+            ] {
+                let result = check_release(repo, &Version::new(1, 1, 16), |url, _| {
+                    if url == VERSION_HINT {
+                        assert_eq!(repo, DEFAULT_REPOSITORY);
+                        return hint.clone();
+                    }
+                    assert_eq!(
+                        url,
+                        format!("https://api.github.com/repos/{repo}/releases/latest")
+                    );
+                    Ok(br#"{"tag_name":"v1.1.16","draft":false,"prerelease":false}"#.to_vec())
+                });
+                assert_eq!(result, Ok(Release::Current));
+            }
+        }
+    }
 
     #[test]
     fn update_dialogs_ignore_backdrop_clicks_but_accept_escape() {
