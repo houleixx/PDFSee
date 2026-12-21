@@ -15,6 +15,7 @@ pub(super) struct Task<'a> {
 }
 
 pub(super) struct Pending<'a> {
+    target: OpenTarget,
     started: Instant,
     name: String,
     cancelled: Arc<AtomicBool>,
@@ -32,7 +33,7 @@ enum Event<'a> {
     Preview(egui::TextureHandle),
     Ready(Box<OpenDocument<'a>>),
     Existing(PathBuf),
-    Password(PasswordPrompt),
+    Password(PathBuf, bool),
     Failed(PathBuf, String),
 }
 
@@ -120,11 +121,7 @@ impl<'a> Task<'a> {
             Ok(Some(result)) => result,
             Ok(None) => return,
             Err(PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError)) => {
-                Event::Password(PasswordPrompt {
-                    path,
-                    password: String::new(),
-                    incorrect: password.is_some(),
-                })
+                Event::Password(path, password.is_some())
             }
             Err(error) => {
                 let reason = match error {
@@ -156,6 +153,16 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn open(&mut self, context: &egui::Context, path: PathBuf, password: Option<&str>) {
+        self.open_for(context, path, password, OpenTarget::CurrentWorkspace);
+    }
+
+    pub(super) fn open_for(
+        &mut self,
+        context: &egui::Context,
+        path: PathBuf,
+        password: Option<&str>,
+        target: OpenTarget,
+    ) {
         let Ok(engine) = self.engine else { return };
         if self.opening.is_some() {
             return;
@@ -163,6 +170,7 @@ impl<'a> Reader<'a> {
         let (reply, events) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.opening = Some(Pending {
+            target,
             started: Instant::now(),
             name: path
                 .file_name()
@@ -206,17 +214,22 @@ impl<'a> Reader<'a> {
                 }
                 Ok(Event::Ready(document)) => {
                     self.documents.push(*document);
-                    self.activate_opened_pdf(context, self.documents.len() - 1);
+                    self.activate_opened_pdf(context, self.documents.len() - 1, pending.target);
                 }
                 Ok(Event::Existing(path)) => {
                     if let Some(index) = self.documents.iter().position(|d| d.path == path) {
-                        self.activate_opened_pdf(context, index);
+                        self.activate_opened_pdf(context, index, pending.target);
                         self.notify_success(tr("File already open", "文件已打开"));
                     }
                 }
-                Ok(Event::Password(prompt)) => {
+                Ok(Event::Password(path, incorrect)) => {
                     self.error = None;
-                    self.password_prompt = Some(prompt);
+                    self.password_prompt = Some(PasswordPrompt {
+                        path,
+                        incorrect,
+                        password: String::new(),
+                        target: pending.target,
+                    });
                 }
                 Ok(Event::Failed(path, reason)) => {
                     self.error = Some(format!(

@@ -237,7 +237,7 @@ pub(super) fn dialog_heading(ui: &mut Ui, title: &str) {
         });
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tool {
     Reader,
     Merge,

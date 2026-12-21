@@ -502,7 +502,14 @@ enum CloseRequest {
     InstallUpdate,
 }
 
+#[derive(Clone, Copy)]
+enum OpenTarget {
+    Reader,
+    CurrentWorkspace,
+}
+
 struct PasswordPrompt {
+    target: OpenTarget,
     path: PathBuf,
     password: String,
     incorrect: bool,
@@ -527,6 +534,20 @@ enum PdfTool {
         inputs: Vec<PathBuf>,
         paper: super::image_convert::Paper,
     },
+}
+
+impl Tool {
+    fn uses_pdf_source(self) -> bool {
+        !matches!(
+            self,
+            Tool::Reader | Tool::Merge | Tool::Images | Tool::Office
+        )
+    }
+}
+
+enum ToolDraft {
+    Pdf(PdfTool),
+    Batch(BatchOptions),
 }
 
 struct BatchOptions {
@@ -608,13 +629,15 @@ pub(super) struct Reader<'engine> {
     password_save: Option<PasswordSaveDialog>,
     pdf_tool: Option<PdfTool>,
     watermark: Option<super::watermark::Form>,
-    watermark_source_closed: bool,
+    // Session-only drafts, including protected input passwords, never enter egui storage.
+    drafts: HashMap<Tool, ToolDraft>,
+    tool_sources: HashMap<Tool, Option<usize>>,
     batch_options: Option<BatchOptions>,
     job: Option<super::background::Job>,
     print_options: Option<PrintOptions>,
     #[cfg(target_os = "macos")]
     native_print: Option<std::sync::mpsc::Receiver<bool>>,
-    retry_tool: Option<PdfTool>,
+    retry_tool: Option<Tool>,
     text_editor: Option<text_box::Editor>,
     text_style: text_box::Style,
     edit_dialog: Option<editing::Dialog>,
@@ -694,7 +717,8 @@ impl<'engine> Reader<'engine> {
             password_save: None,
             pdf_tool: None,
             watermark: None,
-            watermark_source_closed: false,
+            drafts: HashMap::new(),
+            tool_sources: HashMap::new(),
             batch_options: None,
             job: None,
             print_options: None,
@@ -713,20 +737,31 @@ impl<'engine> Reader<'engine> {
         }
     }
 
-    fn open_pending_inputs(&mut self, context: &egui::Context) {
-        if self.text_editor.is_some()
-            || self.pending_inputs.is_empty()
-            || !self.editing_allowed()
+    fn next_input_index(&self) -> Option<usize> {
+        if self.pending_inputs.is_empty()
+            || self.text_editor.is_some()
             || self.edit_dialog.is_some()
+            || !self.modal_allowed()
         {
-            return;
+            return None;
         }
+        if self.pdf_tool.is_none() && self.batch_options.is_none() {
+            return Some(0);
+        }
+        // A deferred conversion must not block a PDF opened from the file manager.
+        self.pending_inputs.iter().position(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        })
+    }
+
+    fn open_pending_inputs(&mut self, context: &egui::Context) {
         let mut errors = Vec::new();
-        self.error = None;
-        while self.editing_allowed() && self.edit_dialog.is_none() {
-            let Some(path) = self.pending_inputs.pop_front() else {
+        while let Some(index) = self.next_input_index() {
+            let Some(path) = self.pending_inputs.remove(index) else {
                 break;
             };
+            self.error = None;
             self.open_input(context, path);
             if let Some(error) = self.error.take() {
                 errors.push(error);
@@ -743,22 +778,26 @@ impl<'engine> Reader<'engine> {
         } else if pdfsee::office::supports(&path) {
             self.convert_office_document(context, path);
         } else {
-            self.open(context, path, None);
+            self.open_for(context, path, None, OpenTarget::Reader);
         }
     }
 
     fn open_images_tool(&mut self, inputs: Vec<PathBuf>) {
-        self.error = None;
-        self.workspace = Tool::Images;
-        self.pdf_tool = Some(PdfTool::Images {
-            inputs,
-            paper: super::image_convert::Paper::Original,
-        });
+        self.choose_workspace(Tool::Images);
+        if let Some(PdfTool::Images {
+            inputs: existing, ..
+        }) = &mut self.pdf_tool
+        {
+            existing.extend(inputs);
+        }
     }
 
-    fn activate_opened_pdf(&mut self, context: &egui::Context, index: usize) {
-        if self.workspace == Tool::Watermark {
-            self.watermark_source_closed = false;
+    fn activate_opened_pdf(&mut self, context: &egui::Context, index: usize, target: OpenTarget) {
+        if matches!(target, OpenTarget::Reader) && self.workspace != Tool::Reader {
+            self.choose_workspace(Tool::Reader);
+        }
+        if self.workspace.uses_pdf_source() {
+            self.tool_sources.insert(self.workspace, Some(index));
         }
         self.activate(context, Some(index));
     }
@@ -812,12 +851,53 @@ impl<'engine> Reader<'engine> {
                 .is_some_and(super::watermark::Form::confirming)
     }
 
+    fn source_index(&self) -> Option<usize> {
+        self.tool_sources
+            .get(&self.workspace)
+            .copied()
+            .unwrap_or(self.active)
+    }
+
+    fn source_document(&self) -> Option<&OpenDocument<'engine>> {
+        self.source_index().and_then(|i| self.documents.get(i))
+    }
+
     fn choose_workspace(&mut self, tool: Tool) {
-        self.workspace = tool;
         self.error = None;
-        self.pdf_tool = None;
-        self.batch_options = None;
-        self.office_source = None;
+        if self.workspace == tool {
+            return;
+        }
+        if let Some(form) = self.pdf_tool.take() {
+            self.drafts.insert(self.workspace, ToolDraft::Pdf(form));
+        } else if let Some(form) = self.batch_options.take() {
+            self.drafts.insert(self.workspace, ToolDraft::Batch(form));
+        }
+        self.workspace = tool;
+        if tool.uses_pdf_source() {
+            self.tool_sources.entry(tool).or_insert(self.active);
+        }
+        match self.drafts.remove(&tool) {
+            Some(ToolDraft::Pdf(form)) => self.pdf_tool = Some(form),
+            Some(ToolDraft::Batch(form)) => self.batch_options = Some(form),
+            None => self.init_workspace(),
+        }
+    }
+
+    fn reset_workspace(&mut self) {
+        if self.workspace.uses_pdf_source() {
+            self.tool_sources.insert(self.workspace, None);
+        }
+        match self.workspace {
+            Tool::Office => self.office_source = None,
+            Tool::Watermark => self.watermark = None,
+            _ => {}
+        }
+        self.error = None;
+        self.init_workspace();
+    }
+
+    fn init_workspace(&mut self) {
+        let tool = self.workspace;
         match tool {
             Tool::Reader | Tool::Office => {}
             Tool::Watermark => {
@@ -833,7 +913,12 @@ impl<'engine> Reader<'engine> {
                     },
                 });
             }
-            Tool::Images => self.open_images_tool(Vec::new()),
+            Tool::Images => {
+                self.pdf_tool = Some(PdfTool::Images {
+                    inputs: Vec::new(),
+                    paper: super::image_convert::Paper::Original,
+                })
+            }
             Tool::Compress => {
                 self.pdf_tool = Some(PdfTool::Compress(super::compress_pdf::Level::Balanced))
             }
@@ -1188,9 +1273,13 @@ impl<'engine> Reader<'engine> {
     }
 
     fn close_tab(&mut self, context: &egui::Context, index: usize) {
-        if self.workspace == Tool::Watermark && self.active == Some(index) {
-            self.watermark_source_closed = true;
-            self.watermark = Some(Default::default());
+        // Closing a source must not silently redirect a pending export to its neighbour.
+        for source in self.tool_sources.values_mut() {
+            *source = match *source {
+                Some(i) if i == index => None,
+                Some(i) if i > index => Some(i - 1),
+                other => other,
+            };
         }
         self.documents.remove(index);
         let active = self.active.and_then(|active| {
@@ -1467,7 +1556,7 @@ impl<'engine> Reader<'engine> {
             ))
             .clicked()
         {
-            self.watermark_source_closed = false;
+            self.tool_sources.insert(Tool::Watermark, self.active);
             self.choose_workspace(Tool::Watermark);
             ui.close_menu();
             return;
@@ -1722,6 +1811,29 @@ impl<'engine> Reader<'engine> {
                         };
                         if feedback.clicked() {
                             Self::open_feedback(context);
+                        }
+                        if self.workspace != Tool::Reader {
+                            ui.add_enabled_ui(self.workspace_can_switch(), |ui| {
+                                if ui
+                                    .button(tr("Clear", "清空"))
+                                    .on_hover_text(tr(
+                                        "Clear this tool’s files and settings",
+                                        "清空当前工具的文件和设置",
+                                    ))
+                                    .clicked()
+                                {
+                                    self.reset_workspace();
+                                }
+                                if self.workspace.uses_pdf_source()
+                                    && self.active.is_some()
+                                    && self.source_index() != self.active
+                                    && ui
+                                        .button(tr("Use Current PDF", "使用正在阅读的 PDF"))
+                                        .clicked()
+                                {
+                                    self.tool_sources.insert(self.workspace, self.active);
+                                }
+                            });
                         }
                         if self.workspace == Tool::Reader {
                             let open = ui
@@ -2687,7 +2799,7 @@ impl<'engine> Reader<'engine> {
         let (submit, cancel) = card.inner;
         let open = !cancel && !card.dismissed;
         if submit && open {
-            self.open(context, prompt.path, Some(&prompt.password));
+            self.open_for(context, prompt.path, Some(&prompt.password), prompt.target);
         } else if open {
             self.password_prompt = Some(prompt);
         }
@@ -3230,12 +3342,7 @@ impl<'engine> Reader<'engine> {
                             self.error = Some(error);
                         }
                         if let Some(tool) = previous_tool {
-                            self.workspace = if matches!(tool, PdfTool::Compress(_)) {
-                                Tool::Compress
-                            } else {
-                                Tool::Merge
-                            };
-                            self.pdf_tool = Some(tool);
+                            self.choose_workspace(tool);
                         }
                     }
                 }
@@ -3320,7 +3427,7 @@ impl<'engine> Reader<'engine> {
             );
         });
         if submit {
-            if let Some(index) = self.active {
+            if let Some(index) = self.source_index() {
                 let name = &self.documents[index].path;
                 let stem = name
                     .file_stem()
@@ -3334,11 +3441,10 @@ impl<'engine> Reader<'engine> {
                 };
                 self.choose_file(dialog, |reader, ctx, path| {
                     if let Some(options) = reader.batch_options.take() {
-                        if let Err(error) = reader.start_batch_export(ctx, &options, path) {
-                            reader.batch_options = Some(options);
-                            return Err(error);
-                        }
-                        reader.workspace = Tool::Reader;
+                        let result = reader.start_batch_export(ctx, &options, path);
+                        reader.batch_options = Some(options);
+                        result?;
+                        reader.choose_workspace(Tool::Reader);
                     }
                     Ok(())
                 });
@@ -3519,7 +3625,7 @@ impl<'engine> Reader<'engine> {
         options: &BatchOptions,
         destination: PathBuf,
     ) -> Result<(), String> {
-        let open = self.active_document().ok_or("Open a PDF first.")?;
+        let open = self.source_document().ok_or("Open a PDF first.")?;
         let engine = self.engine.map_err(str::to_owned)?;
         let stem = open
             .path
@@ -3586,22 +3692,22 @@ impl<'engine> Reader<'engine> {
             self.choose_document();
         }
         let name = self
-            .active_document()
+            .source_document()
             .and_then(|open| open.path.file_name())
             .map(|name| name.to_string_lossy().into_owned());
         if let Some(name) = name {
             ui.horizontal(|ui| {
-                ui.label(tr("Open PDF:", "正在阅读的 PDF："));
+                ui.label(tr("Source PDF:", "源 PDF："));
                 ui.add(egui::Label::new(name).truncate());
             });
             ui.separator();
             ui.add_space(12.0);
         }
-        self.active.is_some()
+        self.source_index().is_some()
     }
 
     fn show_watermark_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
-        let Some(index) = self.active.filter(|_| !self.watermark_source_closed) else {
+        let Some(index) = self.source_index() else {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(32.0);
                 ui.vertical_centered(|ui| {
@@ -3633,7 +3739,7 @@ impl<'engine> Reader<'engine> {
         let (replace, close) = super::watermark::document_bar(ui, &name);
         if close {
             self.request_close_tab(context, index);
-            if self.watermark_source_closed {
+            if self.source_index().is_none() {
                 context.request_repaint();
                 return;
             }
@@ -3645,7 +3751,7 @@ impl<'engine> Reader<'engine> {
         let Some(mut form) = self.watermark.take() else {
             return;
         };
-        let index = self.active.unwrap_or(index);
+
         let open = &self.documents[index];
         form.set_source(&open.path, open.page);
         use super::watermark::Action;
@@ -3667,18 +3773,16 @@ impl<'engine> Reader<'engine> {
                     move |reader, ctx, path| {
                         reader.validate_copy_path(&path)?;
                         if let Some(form) = reader.watermark.take() {
-                            if let Err(error) = reader.save_watermark(ctx, &form, index, Some(path))
-                            {
-                                reader.watermark = Some(form);
-                                return Err(error);
-                            }
+                            let result = reader.save_watermark(ctx, &form, index, Some(path));
+                            reader.watermark = Some(form);
+                            result?;
                         }
                         Ok(())
                     },
                 );
             }
             Some(Action::SaveCurrent) => match self.save_watermark(context, &form, index, None) {
-                Ok(()) => return,
+                Ok(()) => {}
                 Err(error) => self.error = Some(error),
             },
             None => {}
@@ -3816,7 +3920,11 @@ impl<'engine> Reader<'engine> {
                             paths.push(path);
                         }
                     }
+                    let count = paths.len();
                     file_order(ui, paths);
+                    if paths.len() != count {
+                        passwords.retain(|path, _| paths.contains(path));
+                    }
                     ui.add_space(12.0);
                     workspace::form_label(ui, tr("Bookmarks", "书签管理"));
                     workspace::form_combo(ui, "merge-bookmarks", options.bookmarks.label(), |ui| {
@@ -3915,7 +4023,7 @@ impl<'engine> Reader<'engine> {
                 PdfTool::Merge { .. } => FileDialog::pdf().save("merged.pdf"),
                 PdfTool::Images { .. } => FileDialog::pdf().save("images.pdf"),
                 PdfTool::Compress(_) => {
-                    let Some(open) = self.active_document() else {
+                    let Some(open) = self.source_document() else {
                         self.pdf_tool = Some(tool);
                         return;
                     };
@@ -3930,12 +4038,13 @@ impl<'engine> Reader<'engine> {
                     reader.pdf_tool = Some(tool);
                     return Err(error);
                 }
-                reader.workspace = Tool::Reader;
                 if matches!(tool, PdfTool::Merge { .. } | PdfTool::Compress(_))
                     && reader.job.is_some()
                 {
-                    reader.retry_tool = Some(tool);
+                    reader.retry_tool = Some(reader.workspace);
                 }
+                reader.pdf_tool = Some(tool);
+                reader.choose_workspace(Tool::Reader);
                 Ok(())
             });
         }
@@ -3949,7 +4058,7 @@ impl<'engine> Reader<'engine> {
         output: PathBuf,
     ) -> Result<(), String> {
         if let PdfTool::Split { range, size } = tool {
-            let open = self.active_document().ok_or("Open a PDF first.")?;
+            let open = self.source_document().ok_or("Open a PDF first.")?;
             let pages = pdfsee::pages::parse(range, usize::from(open.document.page_count()))?;
             let size = size
                 .trim()
@@ -4016,7 +4125,7 @@ impl<'engine> Reader<'engine> {
         let engine = self.engine.map_err(str::to_owned)?;
         match tool {
             PdfTool::Compress(level) => {
-                let open = self.active_document().ok_or("Open a PDF first.")?;
+                let open = self.source_document().ok_or("Open a PDF first.")?;
                 if open.dirty() {
                     return Err(
                         tr("Save changes before compressing.", "请先保存改动再压缩。").into(),
@@ -4035,7 +4144,7 @@ impl<'engine> Reader<'engine> {
             }
             PdfTool::Split { .. } => unreachable!(),
             PdfTool::ExportPages { range, rotation } => {
-                let open = self.active_document().ok_or("Open a PDF first.")?;
+                let open = self.source_document().ok_or("Open a PDF first.")?;
                 let pages = pdfsee::pages::parse(range, usize::from(open.document.page_count()))?;
                 self.job = Some(batch_export::start_page_export(
                     Arc::clone(engine),
@@ -4152,7 +4261,7 @@ impl<'engine> Reader<'engine> {
             MenuCommand::Reader(action) => self.run_reader_action(context, action),
             MenuCommand::AddWatermark => {
                 if self.active.is_some() {
-                    self.watermark_source_closed = false;
+                    self.tool_sources.insert(Tool::Watermark, self.active);
                     self.choose_workspace(Tool::Watermark);
                 }
             }
@@ -5103,9 +5212,7 @@ impl eframe::App for Reader<'_> {
                 if self.show_update_status(ui, &palette) {
                     return;
                 }
-                if self.workspace == Tool::Watermark
-                    && (self.watermark_source_closed || self.active.is_none())
-                {
+                if self.workspace == Tool::Watermark && self.source_index().is_none() {
                     ui.label(tr("No PDF selected.", "尚未选择 PDF。"));
                     return;
                 }
@@ -5115,7 +5222,7 @@ impl eframe::App for Reader<'_> {
                     _ if self.workspace == Tool::Office => {
                         Some(usize::from(self.office_source.is_some()))
                     }
-                    _ if self.workspace != Tool::Reader && self.active.is_none() => Some(0),
+                    _ if self.workspace != Tool::Reader && self.source_index().is_none() => Some(0),
                     _ => None,
                 };
                 if let Some(count) = inputs {
@@ -5124,7 +5231,7 @@ impl eframe::App for Reader<'_> {
                     } else {
                         ui.label(format!("{} · {count}", tr("Files added", "已添加文件")));
                     }
-                } else if let Some(open) = self.active_document() {
+                } else if let Some(open) = self.source_document() {
                     if matches!(open.page_tool, Some(editing::PageTool::AddText)) {
                         ui.label(tr(
                             "Click the page to add or edit text. Press Esc to cancel.",
@@ -5177,8 +5284,8 @@ impl eframe::App for Reader<'_> {
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
                 });
                 if let Some(path) = pdf {
-                    self.pending_inputs.push_back(path.clone());
-                } else if self.active.is_some() && !self.watermark_source_closed {
+                    self.open(context, path.clone(), None);
+                } else if self.source_index().is_some() {
                     if let Some(form) = &mut self.watermark {
                         form.accept_dropped_picture(&dropped);
                     }
@@ -5226,36 +5333,38 @@ impl eframe::App for Reader<'_> {
                     return;
                 }
                 if self.workspace != Tool::Reader && self.job.is_none() {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.add_space(26.0);
-                        ui.vertical_centered(|ui| {
-                            let width = (ui.available_width() - 38.0).clamp(0.0, 610.0);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(width, 200.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(width);
-                                    ui.spacing_mut().interact_size.y = 27.0;
-                                    let field = &mut ui.visuals_mut().widgets.inactive;
-                                    field.weak_bg_fill = palette.paper;
-                                    field.bg_fill = palette.paper;
-                                    field.bg_stroke = egui::Stroke::new(1.0, palette.rule);
-                                    field.corner_radius = 5.into();
+                    egui::ScrollArea::vertical()
+                        .id_salt(self.workspace)
+                        .show(ui, |ui| {
+                            ui.add_space(26.0);
+                            ui.vertical_centered(|ui| {
+                                let width = (ui.available_width() - 38.0).clamp(0.0, 610.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(width, 200.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(width);
+                                        ui.spacing_mut().interact_size.y = 27.0;
+                                        let field = &mut ui.visuals_mut().widgets.inactive;
+                                        field.weak_bg_fill = palette.paper;
+                                        field.bg_fill = palette.paper;
+                                        field.bg_stroke = egui::Stroke::new(1.0, palette.rule);
+                                        field.corner_radius = 5.into();
 
-                                    if self.pdf_tool.is_some() {
-                                        self.show_pdf_tool(ui, context);
-                                    } else if self.batch_options.is_some() {
-                                        self.show_batch_export(ui, context);
-                                    } else {
-                                        workspace::tool_intro(ui, self.workspace);
-                                        if self.workspace == Tool::Office {
-                                            self.show_office_tool(ui, context);
+                                        if self.pdf_tool.is_some() {
+                                            self.show_pdf_tool(ui, context);
+                                        } else if self.batch_options.is_some() {
+                                            self.show_batch_export(ui, context);
+                                        } else {
+                                            workspace::tool_intro(ui, self.workspace);
+                                            if self.workspace == Tool::Office {
+                                                self.show_office_tool(ui, context);
+                                            }
                                         }
-                                    }
-                                },
-                            );
+                                    },
+                                );
+                            });
                         });
-                    });
                     return;
                 }
                 if let Some(index) = self.active {
@@ -5808,12 +5917,7 @@ impl eframe::App for Reader<'_> {
         if let Some(language) = language {
             self.select_language(context, language);
         }
-        if !self.allow_close
-            && self.editing_allowed()
-            && self.edit_dialog.is_none()
-            && self.text_editor.is_none()
-            && !self.pending_inputs.is_empty()
-        {
+        if !self.allow_close && self.next_input_index().is_some() {
             context.request_repaint();
         }
     }
@@ -6294,6 +6398,77 @@ fn native_appearance_menu_switches_theme_while_annotation_is_open() {
 
 #[cfg(test)]
 #[test]
+fn tool_drafts_survive_switching_and_clear_independently() {
+    use super::merge_pdf::{Bookmarks, Contents};
+    let context = egui::Context::default();
+    let mut reader = Reader::new(Err("test"), VecDeque::new(), None, &context);
+    reader.choose_workspace(Tool::Merge);
+    let files = vec![PathBuf::from("b.pdf"), PathBuf::from("a.pdf")];
+    if let Some(PdfTool::Merge {
+        paths,
+        passwords,
+        options,
+    }) = &mut reader.pdf_tool
+    {
+        *paths = files.clone();
+        passwords.insert(files[0].clone(), "test".into());
+        options.bookmarks = Bookmarks::Group;
+        options.contents = Contents::Title;
+    }
+    reader.choose_workspace(Tool::Office);
+    reader.office_source = Some("sample.docx".into());
+    reader.open_images_tool(vec!["b.png".into()]);
+    reader.choose_workspace(Tool::Split);
+    if let Some(PdfTool::Split { range, size }) = &mut reader.pdf_tool {
+        *range = "1-4,8".into();
+        *size = "2".into();
+    }
+    let exports = [
+        Tool::Pages,
+        Tool::LongImage,
+        Tool::Slides,
+        Tool::Word,
+        Tool::ImagePdf,
+    ];
+    for (i, tool) in exports.into_iter().enumerate() {
+        reader.choose_workspace(tool);
+        let form = reader.batch_options.as_mut().unwrap();
+        form.custom_range = true;
+        form.range = (i + 1).to_string();
+    }
+    reader.choose_workspace(Tool::Reader);
+    assert!(reader.pdf_tool.is_none() && reader.batch_options.is_none());
+    reader.choose_workspace(Tool::Merge);
+    reader.choose_workspace(Tool::Merge);
+    assert!(
+        matches!(&reader.pdf_tool, Some(PdfTool::Merge { paths, passwords, options })
+        if *paths == files && passwords[&files[0]] == "test" && options.bookmarks == Bookmarks::Group && options.contents == Contents::Title)
+    );
+    reader.reset_workspace();
+    reader.open_images_tool(vec!["a.png".into()]);
+    assert!(
+        matches!(&reader.pdf_tool, Some(PdfTool::Images {inputs, ..}) if *inputs == [PathBuf::from("b.png"), PathBuf::from("a.png")])
+    );
+    reader.choose_workspace(Tool::Merge);
+    assert!(
+        matches!(&reader.pdf_tool, Some(PdfTool::Merge {paths, passwords, ..}) if paths.is_empty() && passwords.is_empty())
+    );
+    reader.choose_workspace(Tool::Office);
+    assert_eq!(reader.office_source, Some("sample.docx".into()));
+    reader.choose_workspace(Tool::Split);
+    assert!(
+        matches!(&reader.pdf_tool, Some(PdfTool::Split {range, size}) if range == "1-4,8" && size == "2")
+    );
+    for (i, tool) in exports.into_iter().enumerate() {
+        reader.choose_workspace(tool);
+        let form = reader.batch_options.as_ref().unwrap();
+        assert!(form.custom_range);
+        assert_eq!(form.range, (i + 1).to_string());
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn keeps_the_watermark_form_between_workspace_switches() {
     let context = egui::Context::default();
     let mut reader = Reader::new(Err("test"), VecDeque::new(), None, &context);
@@ -6382,10 +6557,11 @@ fn watermark_document_tab_closes_to_the_empty_state_and_accepts_another_pdf() {
     assert!(empty.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text == empty_label
     )));
-    assert!(reader.watermark_source_closed);
+    assert!(reader.source_index().is_none());
     assert_eq!(reader.documents.len(), 1);
     reader.open(&context, second.clone(), None);
-    assert!(!reader.watermark_source_closed);
+    assert!(reader.workspace == Tool::Watermark);
+    assert!(reader.source_index().is_some());
     assert_eq!(
         reader.active_document().unwrap().path,
         second.canonicalize().unwrap()
@@ -6422,13 +6598,23 @@ fn reopening_a_pdf_shows_a_toast_and_preserves_the_edited_tab() {
     let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &context);
     reader.open(&context, first.clone(), None);
     reader.apply_edit(&context, pdf::Edit::RotatePage).unwrap();
-    reader.open(&context, second, None);
+    reader.choose_workspace(Tool::Merge);
+    reader.pending_inputs.push_back(second);
+    reader.open_pending_inputs(&context);
+    assert!(reader.workspace == Tool::Reader);
+    assert!(reader.pdf_tool.is_none());
     assert_eq!(reader.active, Some(1));
     assert!(reader.success_notice.is_none());
 
-    for path in [other.join("../sample.pdf"), first] {
+    for (tool, path) in [
+        (Tool::Pages, other.join("../sample.pdf")),
+        (Tool::Watermark, first),
+    ] {
+        reader.choose_workspace(tool);
         reader.pending_inputs.push_back(path);
         reader.open_pending_inputs(&context);
+        assert!(reader.workspace == Tool::Reader);
+        assert!(reader.batch_options.is_none());
         assert_eq!(reader.documents.len(), 2);
         assert_eq!(reader.active, Some(0));
         assert!(reader.active_document().unwrap().dirty());
@@ -6437,8 +6623,23 @@ fn reopening_a_pdf_shows_a_toast_and_preserves_the_edited_tab() {
             tr("File already open", "文件已打开")
         );
     }
+    reader.choose_workspace(Tool::Pages);
+    assert_eq!(reader.source_index(), Some(1));
+    assert_eq!(reader.active, Some(0));
+    reader.choose_workspace(Tool::Watermark);
+    assert_eq!(reader.source_index(), Some(0));
+    reader.choose_workspace(Tool::Reader);
     reader.undo_edit(&context);
     assert!(!reader.active_document().unwrap().dirty());
+    reader.close_tab(&context, 0);
+    reader.choose_workspace(Tool::Watermark);
+    assert!(reader.source_document().is_none());
+    reader.choose_workspace(Tool::Pages);
+    assert_eq!(reader.source_index(), Some(0));
+    assert_eq!(
+        reader.source_document().unwrap().path,
+        other.join("sample.pdf").canonicalize().unwrap()
+    );
 }
 
 #[cfg(test)]
