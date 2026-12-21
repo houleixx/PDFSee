@@ -9,7 +9,7 @@ use std::{
     io::{Read, Seek},
     path::Path,
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct Download {
@@ -154,54 +154,141 @@ impl Package {
     }
 
     fn download(&self, destination: &Path, progress: &Progress) -> Result<(), String> {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(destination)
-            .map_err(message)?;
-        self.download_with(file, progress, |url, file, proxy| {
-            let status = self.fetch_to(url, file, progress, false, proxy)?;
-            let status = if !proxy
-                && cfg!(target_os = "linux")
-                && status.code() == Some(28)
-                && file.metadata().map_err(message)?.len() == 0
-            {
-                // Keep the direct IPv4 retry for Linux networks without working IPv6.
-                self.fetch_to(url, file, progress, true, false)?
-            } else {
-                status
-            };
-            Self::check_status(status)
+        self.download_with(destination, progress, Instant::now, |url, file, proxy| {
+            let mut command = curl();
+            command.args([
+                "--location",
+                "--max-redirs",
+                "5",
+                "--proto-redir",
+                "=https",
+                "--max-time",
+                "600",
+                "--max-filesize",
+                &self.size.to_string(),
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "15",
+            ]);
+            if proxy {
+                command.args(["--connect-timeout", "8"]);
+            }
+            command
+                .arg(url)
+                .stdout(Stdio::from(file.try_clone().map_err(message)?))
+                .stderr(Stdio::null());
+            let mut child = Process::start(&mut command).map_err(message)?;
+            let mut retry_ipv4 = cfg!(target_os = "linux") && !proxy;
+            Ok(move |received| {
+                let Some(status) = child.try_wait().map_err(message)? else {
+                    return Ok(false);
+                };
+                if retry_ipv4 && status.code() == Some(28) && received == 0 {
+                    retry_ipv4 = false;
+                    child = Process::start(command.arg("--ipv4")).map_err(message)?;
+                    return Ok(false);
+                }
+                Self::check_status(status)?;
+                Ok(true)
+            })
         })
     }
 
-    fn download_with(
+    fn download_with<P: FnMut(u64) -> Result<bool, String>>(
         &self,
-        mut file: File,
+        destination: &Path,
         progress: &Progress,
-        mut fetch: impl FnMut(&str, &File, bool) -> Result<(), String>,
+        mut now: impl FnMut() -> Instant,
+        mut start: impl FnMut(&str, &File, bool) -> Result<P, String>,
     ) -> Result<(), String> {
-        progress.check()?;
-        if self
+        let proxy = format!("https://pdfsee.pages.dev/download/{}", self.name);
+        let official = self
             .url
-            .starts_with("https://github.com/houleixx/PDFSee/releases/download/")
-        {
-            let proxy = format!("https://pdfsee.pages.dev/download/{}", self.name);
-            if fetch(&proxy, &file, true)
-                .and_then(|_| self.verify(&mut file, progress))
-                .is_ok()
-            {
-                return Ok(());
-            }
-            // Never append to an incomplete or untrusted response, or retry a cancellation.
+            .starts_with("https://github.com/houleixx/PDFSee/releases/download/");
+        let urls = [self.url.as_str(), proxy.as_str()];
+        // Only a deliberately stopped transfer may be restarted. HTTP errors
+        // (including 403/429), invalid payloads and timeouts retire that route.
+        let mut pending = [true, official];
+        let mut active: [Option<(P, tempfile::NamedTempFile)>; 2] = [None, None];
+        let mut standby = None;
+        let mut sample = (now(), 0);
+        let mut racing = official;
+        let mut last_error = String::new();
+        loop {
             progress.check()?;
-            file.set_len(0).map_err(message)?;
-            file.rewind().map_err(message)?;
-            progress.set_completed(0);
+            let mut sizes = [0; 2];
+            for i in 0..2 {
+                if std::mem::take(&mut pending[i]) {
+                    let temp = tempfile::NamedTempFile::new_in(destination.parent().unwrap())
+                        .map_err(message)?;
+                    match start(urls[i], temp.as_file(), i == 1) {
+                        Ok(poll) => active[i] = Some((poll, temp)),
+                        Err(err) => last_error = err,
+                    }
+                }
+                let Some((poll, temp)) = &mut active[i] else {
+                    continue;
+                };
+                let size = temp.as_file().metadata().map_err(message)?.len();
+                sizes[i] = size;
+                let result = if size > self.size {
+                    Err(tr(
+                        "The download exceeded the published size.",
+                        "下载大小超过发布记录。",
+                    )
+                    .into())
+                } else {
+                    poll(size)
+                };
+                match result {
+                    Ok(false) => continue,
+                    Ok(true) => match self.verify(temp.as_file_mut(), progress) {
+                        Ok(()) => {
+                            progress.check()?;
+                            #[cfg(test)]
+                            eprintln!("Verified package from {}", urls[i]);
+                            let (poll, file) = active[i].take().unwrap();
+                            drop(poll);
+                            file.persist_noclobber(destination).map_err(message)?;
+                            return Ok(());
+                        }
+                        Err(err) => last_error = err,
+                    },
+                    Err(err) => last_error = err,
+                }
+                active[i] = None;
+                sizes[i] = 0;
+                progress.check()?;
+            }
+            let leader = usize::from(sizes[1] > sizes[0]);
+            let best = sizes[leader];
+            progress.set_completed(best.min(self.size) as usize);
+            if racing && best >= 512 * 1024 && active.iter().all(Option::is_some) {
+                // Drop kills and reaps the trailing curl, then deletes its scratch file.
+                racing = false;
+                active[1 - leader] = None;
+                standby = Some(1 - leader);
+                sample = (now(), best);
+            }
+            if let Some(index) = standby {
+                let elapsed = now().duration_since(sample.0);
+                if active[1 - index].is_none() || elapsed >= Duration::from_secs(8) {
+                    if active[1 - index].is_none()
+                        || best.saturating_sub(sample.1) < elapsed.as_secs() * 128 * 1024
+                    {
+                        // Keep the original transfer alive. First verified file wins.
+                        pending[index] = true;
+                        standby = None;
+                    }
+                    sample = (now(), best);
+                }
+            }
+            if active.iter().all(Option::is_none) && !pending.contains(&true) {
+                return Err(last_error);
+            }
+            std::thread::sleep(Duration::from_millis(80));
         }
-        fetch(&self.url, &file, false)?;
-        self.verify(&mut file, progress)
     }
 
     fn check_status(status: std::process::ExitStatus) -> Result<(), String> {
@@ -219,65 +306,6 @@ impl Package {
             ));
         }
         Ok(())
-    }
-
-    fn fetch_to(
-        &self,
-        url: &str,
-        file: &File,
-        progress: &Progress,
-        ipv4: bool,
-        proxy: bool,
-    ) -> Result<std::process::ExitStatus, String> {
-        let size = self.size.to_string();
-        let mut command = curl();
-        if proxy {
-            // A stalled edge connection should not consume the full ten-minute timeout.
-            command.args([
-                "--connect-timeout",
-                "8",
-                "--speed-limit",
-                "1024",
-                "--speed-time",
-                "15",
-            ]);
-        }
-        if ipv4 {
-            command.arg("--ipv4");
-        }
-        command
-            .args([
-                "--location",
-                "--max-redirs",
-                "5",
-                "--proto-redir",
-                "=https",
-                "--max-time",
-                "600",
-                "--max-filesize",
-                &size,
-            ])
-            .arg(url)
-            .stdout(Stdio::from(file.try_clone().map_err(message)?))
-            .stderr(Stdio::null());
-        progress.check()?;
-        let mut curl = Process::start(&mut command).map_err(message)?;
-        loop {
-            progress.check()?;
-            let received = file.metadata().map_err(message)?.len();
-            if received > self.size {
-                return Err(tr(
-                    "The download exceeded the published size.",
-                    "下载大小超过发布记录。",
-                )
-                .into());
-            }
-            progress.set_completed(received as usize);
-            if let Some(status) = curl.try_wait().map_err(message)? {
-                return Ok(status);
-            }
-            std::thread::sleep(Duration::from_millis(80));
-        }
     }
 
     fn verify(&self, file: &mut File, progress: &Progress) -> Result<(), String> {
@@ -346,6 +374,26 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    #[ignore = "downloads a published package without installing it"]
+    fn download_published_package() {
+        let release: Value =
+            serde_json::from_slice(include_bytes!("../../../website/updates/latest.json")).unwrap();
+        let package = Package::for_current_platform(
+            &release,
+            "houleixx/PDFSee",
+            release["tag_name"].as_str().unwrap(),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join(&package.name);
+        package
+            .download(&destination, &Progress::default())
+            .unwrap();
+        assert_eq!(std::fs::metadata(destination).unwrap().len(), package.size);
+        assert_eq!(directory.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
     fn fallback_verifies_both_sources_and_respects_cancellation() {
         let package = Package {
             url:
@@ -357,62 +405,108 @@ mod tests {
             sha256: format!("{:x}", Sha256::digest(b"good")),
         };
         for mode in [
-            "success",
-            "timeout",
-            "partial",
+            "github",
+            "proxy",
+            "403",
             "corrupt",
             "both corrupt",
             "cancel",
         ] {
-            let staged = tempfile::NamedTempFile::new().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test");
             let progress = Progress::default();
             let mut requests = Vec::new();
-            let result = package.download_with(
-                staged.reopen().unwrap(),
-                &progress,
-                |url, mut file, proxy| {
-                    requests.push(url.to_string());
-                    if proxy {
-                        assert_eq!(
-                            url,
-                            "https://pdfsee.pages.dev/download/PDFSee-macos-1.2.3.dmg"
-                        );
-                        match mode {
-                            "timeout" => return Err("timeout".into()),
-                            "cancel" => {
-                                progress.cancel();
-                                return progress.check();
-                            }
-                            "partial" => file.write_all(b"go"),
-                            "success" => file.write_all(b"good"),
-                            _ => file.write_all(b"evil"),
+            let result =
+                package.download_with(&path, &progress, Instant::now, |url, file, proxy| {
+                    requests.push(url.to_owned());
+                    let mut output = file.try_clone().unwrap();
+                    let state = &progress;
+                    Ok(move |_| {
+                        if mode == "cancel" {
+                            state.cancel();
+                            return Err("cancelled".into());
                         }
-                        .unwrap();
-                    } else {
-                        assert_eq!(url, package.url);
-                        assert_eq!(file.metadata().unwrap().len(), 0);
-                        file.write_all(if mode == "both corrupt" {
-                            b"evil"
-                        } else {
-                            b"good"
-                        })
-                        .unwrap();
-                    }
-                    Ok(())
+                        if mode == "403" && !proxy {
+                            return Err("403".into());
+                        }
+                        if mode == "proxy" && !proxy {
+                            return Ok(false);
+                        }
+                        let corrupt = mode == "both corrupt" || mode == "corrupt" && !proxy;
+                        output
+                            .write_all(if corrupt { b"evil" } else { b"good" })
+                            .unwrap();
+                        Ok(true)
+                    })
+                });
+            assert_eq!(result.is_ok(), !matches!(mode, "cancel" | "both corrupt"));
+            assert_eq!(requests[0], package.url);
+            if !matches!(mode, "github" | "cancel") {
+                assert_eq!(
+                    requests[1],
+                    "https://pdfsee.pages.dev/download/PDFSee-macos-1.2.3.dmg"
+                );
+            }
+            assert_eq!(
+                dir.path().read_dir().unwrap().count(),
+                usize::from(result.is_ok())
+            );
+            if result.is_ok() {
+                assert_eq!(std::fs::read(path).unwrap(), b"good");
+            }
+        }
+    }
+
+    #[test]
+    fn slow_winner_keeps_its_bytes_and_only_standby_can_restart() {
+        let payload = vec![7; 1024 * 1024];
+        let package = Package {
+            url: "https://github.com/houleixx/PDFSee/releases/download/v1.2.3/test".into(),
+            name: "test".into(),
+            version: "1.2.3".into(),
+            size: payload.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(&payload)),
+        };
+        for limited in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut calls = [0, 0];
+            let mut time = Instant::now();
+            let result = package.download_with(
+                &dir.path().join("dmg"),
+                &Progress::default(),
+                || {
+                    time += Duration::from_secs(9);
+                    time
+                },
+                |_, file, proxy| {
+                    calls[proxy as usize] += 1;
+                    let attempt = calls[proxy as usize];
+                    let mut output = file.try_clone().unwrap();
+                    let mut ticks = 0;
+                    let bytes = &payload;
+                    Ok(move |size| {
+                        ticks += 1;
+                        if !proxy && limited {
+                            return Err("429".into());
+                        }
+                        if !proxy && attempt == 2 {
+                            output.write_all(bytes).unwrap();
+                            return Ok(true);
+                        }
+                        if proxy && ticks == 1 {
+                            output.write_all(&bytes[..524288]).unwrap();
+                        }
+                        if ticks >= 5 {
+                            assert_eq!(size, 524288);
+                            output.write_all(&bytes[524288..]).unwrap();
+                            return Ok(true);
+                        }
+                        Ok(false)
+                    })
                 },
             );
-            assert_eq!(
-                requests.len(),
-                if matches!(mode, "success" | "cancel") {
-                    1
-                } else {
-                    2
-                }
-            );
-            assert_eq!(result.is_ok(), !matches!(mode, "both corrupt" | "cancel"));
-            if result.is_ok() {
-                assert_eq!(std::fs::read(staged.path()).unwrap(), b"good");
-            }
+            result.unwrap();
+            assert_eq!(calls, if limited { [1, 1] } else { [2, 1] });
         }
     }
 
