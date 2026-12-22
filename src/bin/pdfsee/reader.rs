@@ -2941,7 +2941,7 @@ impl<'engine> Reader<'engine> {
     }
 
     fn show_search(&mut self, context: &egui::Context) {
-        if self.job.is_some() {
+        if self.workspace != Tool::Reader || self.job.is_some() {
             return;
         }
         let Some(index) = self.active else { return };
@@ -2951,11 +2951,14 @@ impl<'engine> Reader<'engine> {
             return;
         }
         let mut destination = None;
-        egui::TopBottomPanel::top("document-search").show(context, |ui| {
-            ui.add_enabled_ui(enabled, |ui| {
-                destination = open.search.show(ui, &open.document, &open.ocr, open.page);
+        let palette = Palette::new(context);
+        egui::TopBottomPanel::top("document-search")
+            .frame(palette.frame(palette.paper, 10, 6))
+            .show(context, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    destination = open.search.show(ui, &open.document, &open.ocr, open.page);
+                });
             });
-        });
         if let Some(page) = destination {
             self.change_page(context, page);
         }

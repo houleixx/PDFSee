@@ -2,6 +2,7 @@ use super::localization::tr;
 use super::{
     ocr,
     pdf::{Document, SearchRect},
+    workspace,
 };
 use eframe::egui;
 
@@ -34,19 +35,50 @@ impl Search {
         page: u16,
     ) -> Option<u16> {
         let mut destination = None;
+        let palette = workspace::Palette::new(ui.ctx());
+        ui.spacing_mut().item_spacing.x = 6.;
+        let available = ui.available_width();
+        let stacked = available < 280.;
+        let inline_status = available >= 440.;
+        let width = if stacked {
+            available - 62.
+        } else if inline_status {
+            (available - 320.).min(320.)
+        } else {
+            available - 170.
+        };
+        let count = document.page_count();
         ui.horizontal_wrapped(|ui| {
-            let field = ui.add(egui::TextEdit::singleline(&mut self.input).hint_text(
-                crate::workspace::field_hint(ui, tr("Find in PDF", "在 PDF 中查找")),
-            ));
+            let field = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(width, 28.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        workspace::form_text(
+                            ui,
+                            &mut self.input,
+                            tr("Find in PDF", "在 PDF 中查找"),
+                        )
+                    },
+                )
+                .inner;
             if std::mem::take(&mut self.focus) {
                 field.request_focus();
             }
-            let submit = ui.button(tr("Find", "查找")).clicked()
-                || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-            if submit {
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let submit = ui
+                .add_enabled(
+                    !self.input.trim().is_empty(),
+                    workspace::outline_button(tr("Find", "查找"), &palette, egui::vec2(56., 28.)),
+                )
+                .clicked();
+            if submit || enter || (field.changed() && self.input.trim().is_empty()) {
                 self.start();
             }
-            let scan_in_progress = !self.query.is_empty() && self.next_page < document.page_count();
+            if stacked {
+                ui.end_row();
+            }
+            let scan_in_progress = !self.query.is_empty() && self.next_page < count;
             if scan_in_progress {
                 let was_empty = self.matches.is_empty();
                 self.scan(document, cache);
@@ -56,45 +88,77 @@ impl Search {
                         destination = Some(first);
                     }
                 }
-                ui.label(format!(
-                    "Searching {}/{}",
-                    self.next_page,
-                    document.page_count()
-                ));
                 ui.ctx().request_repaint();
-            } else if !self.query.is_empty() {
-                ui.label(format!("{} matching pages", self.matches.len()));
             }
-            if ui
-                .add_enabled(
-                    !self.matches.is_empty(),
-                    egui::Button::new(tr("Previous match", "上一处匹配")),
+            for (previous, icon, label) in [
+                (
+                    true,
+                    workspace::toolbar_icon!("chevron-up").as_slice(),
+                    tr("Previous match", "上一处匹配"),
+                ),
+                (
+                    false,
+                    workspace::toolbar_icon!("chevron-down").as_slice(),
+                    tr("Next match", "下一处匹配"),
+                ),
+            ] {
+                if ui
+                    .add_enabled_ui(!self.matches.is_empty(), |ui| {
+                        workspace::control(ui, icon, label)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.update_highlights(document, cache, page);
+                    destination = self.navigate(page, previous);
+                }
+            }
+            if inline_status {
+                self.show_status(ui, count, &palette);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if workspace::control(
+                    ui,
+                    workspace::toolbar_icon!("close"),
+                    tr("Close search", "关闭查找"),
                 )
                 .clicked()
-            {
-                self.update_highlights(document, cache, page);
-                destination = self.navigate(page, true);
-            }
-            if ui
-                .add_enabled(
-                    !self.matches.is_empty(),
-                    egui::Button::new(tr("Next match", "下一处匹配")),
-                )
-                .clicked()
-            {
-                self.update_highlights(document, cache, page);
-                destination = self.navigate(page, false);
-            }
-
-            if ui.button(tr("Close search", "关闭查找")).clicked() {
-                *self = Self::default();
-                destination = None;
-            }
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
+                {
+                    *self = Self::default();
+                    destination = None;
+                }
+            });
         });
+        if !inline_status {
+            self.show_status(ui, count, &palette);
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
         destination
+    }
+
+    fn show_status(&self, ui: &mut egui::Ui, count: u16, palette: &workspace::Palette) {
+        if self.query.is_empty() || self.error.is_some() {
+            return;
+        }
+        ui.label(
+            egui::RichText::new(self.status(count))
+                .size(12.)
+                .color(palette.secondary_label),
+        );
+    }
+
+    fn status(&self, count: u16) -> String {
+        if self.next_page < count {
+            return format!("{} {}/{count}", tr("Searching", "查找中"), self.next_page);
+        }
+        match self.matches.len() {
+            0 => tr("No matches", "未找到匹配项").into(),
+            n if super::localization::chinese_ui() => format!("{n} 页匹配"),
+            1 => "1 matching page".into(),
+            n => format!("{n} matching pages"),
+        }
     }
 
     fn start(&mut self) {
@@ -242,6 +306,46 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn search_bar_fits_between_expanded_sidebars() {
+        let engine = crate::pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.pdf");
+        let mut pdf = engine.create_new_pdf().unwrap();
+        pdf.pages_mut()
+            .create_page_at_end(pdfium_render::prelude::PdfPagePaperSize::a4())
+            .unwrap();
+        pdf.save_to_file(&path).unwrap();
+        let doc = Document::open(engine, &path, None).unwrap();
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        workspace::install_styles(&ctx);
+        for width in [120., 275., 280., 300., 440., 700.] {
+            let mut search = Search {
+                input: "absent".into(),
+                ..Default::default()
+            };
+            search.open();
+            search.start();
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.scope(|ui| {
+                        ui.set_width(width);
+                        search.show(ui, &doc, &ocr::Cache::default(), 0);
+                        assert!(
+                            ui.min_rect().width() <= width + 1.,
+                            "width {width} got {:?}",
+                            ui.min_rect()
+                        );
+                        assert!(search.matches.is_empty());
+                        assert_eq!(search.status(1), tr("No matches", "未找到匹配项"));
+                    })
+                });
+            });
+        }
+    }
 
     #[test]
     fn match_navigation_visits_occurrences_before_wrapping_to_another_page() {
