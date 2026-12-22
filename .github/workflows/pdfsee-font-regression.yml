@@ -1,0 +1,60 @@
+name: PDFSee 1.1.26 font regression preflight
+on:
+  push:
+    branches: ['dot/pdfsee-fontfix-check-1126']
+permissions:
+  contents: read
+env:
+  RUST_VERSION: '1.89.0'
+jobs:
+  desktop:
+    name: ${{ matrix.runner }} desktop tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: 1.89.0-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '4c08cd6a0075ab87c4dadbf98d1f2cc17d917f5e'
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal
+      - name: Run desktop and font regression tests
+        run: python3 scripts/desktop-smoke.py smoke
+  linux:
+    name: ${{ matrix.runner }} glibc 2.28 regression tests
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '4c08cd6a0075ab87c4dadbf98d1f2cc17d917f5e'
+          persist-credentials: false
+      - name: Build and test on Debian 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist "$RUNNER_TEMP/pdfsee-smoke"
+          docker run --rm --env RUST_VERSION --env GITHUB_REF_TYPE --env GITHUB_REF_NAME \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/dist,dst=/out" \
+            --mount "type=bind,src=$RUNNER_TEMP/pdfsee-smoke,dst=/smoke" \
+            debian:10.13-slim bash /src/scripts/build-linux-release.sh
