@@ -1612,9 +1612,26 @@ mod interaction_tests {
                             _ => None,
                         })
                         .unwrap_or_else(|| panic!("missing {label} at {size:?}"));
+                    // The footer uses different horizontal and vertical insets.
+                    // Check the button itself, independently of font bearings.
+                    let button = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(r)
+                                if r.rect.height() == 34. && r.rect.contains(text.center()) =>
+                            {
+                                Some(r.rect)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing footer button for {label} at {size:?}"));
+                    assert_eq!(button.right(), screen.right() - inset);
+                    assert_eq!(button.bottom(), screen.bottom() - 10.);
+                    assert!(button.left() >= screen.left() + inset);
                     assert!(
-                        screen.shrink(inset).contains_rect(text),
-                        "{label} {text:?} outside {screen:?}"
+                        button.contains_rect(text),
+                        "{label} {text:?} outside {button:?}"
                     );
                 }
             }
