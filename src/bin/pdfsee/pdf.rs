@@ -697,6 +697,12 @@ pub enum Edit<'a> {
     DeletePage(u16),
     RotatePage,
     MovePage(super::page_order::PageMove),
+    RotateAt(u16),
+    InsertSized {
+        gap: u16,
+        paths: &'a [PathBuf],
+        paper: super::image_convert::InsertPaper,
+    },
     InsertFiles {
         gap: u16,
         paths: &'a [PathBuf],
@@ -709,6 +715,8 @@ impl Edit<'_> {
             self,
             Self::DeletePage(_)
                 | Self::RotatePage
+                | Self::RotateAt(_)
+                | Self::InsertSized { .. }
                 | Self::MovePage(_)
                 | Self::InsertFiles { .. }
                 | Self::TextBox(_)
@@ -720,7 +728,9 @@ impl Edit<'_> {
         match self {
             Self::MovePage(movement) => movement.relocated(current),
             Self::DeletePage(page) if page < current => current - 1,
-            Self::InsertFiles { gap, .. } if gap <= current => current + (count - previous_count),
+            Self::InsertFiles { gap, .. } | Self::InsertSized { gap, .. } if gap <= current => {
+                current + (count - previous_count)
+            }
             _ => current.min(count - 1),
         }
     }
@@ -904,7 +914,12 @@ impl<'engine> Document<'engine> {
             permissions.can_modify_document_content()
         } else if matches!(
             edit,
-            Edit::DeletePage(_) | Edit::RotatePage | Edit::MovePage(_) | Edit::InsertFiles { .. }
+            Edit::DeletePage(_)
+                | Edit::RotatePage
+                | Edit::RotateAt(_)
+                | Edit::MovePage(_)
+                | Edit::InsertFiles { .. }
+                | Edit::InsertSized { .. }
         ) {
             permissions.can_assemble_document()
         } else {
@@ -976,7 +991,14 @@ impl<'engine> Document<'engine> {
                 .map_err(message)?;
             return Ok((Self(staged), undo));
         }
-        if let Edit::InsertFiles { mut gap, paths } = edit {
+        let insertion = match edit {
+            Edit::InsertFiles { gap, paths } => {
+                Some((gap, paths, super::image_convert::InsertPaper::Original))
+            }
+            Edit::InsertSized { gap, paths, paper } => Some((gap, paths, paper)),
+            _ => None,
+        };
+        if let Some((mut gap, paths, paper)) = insertion {
             if paths.is_empty() || gap > self.page_count() {
                 return Err("Choose at least one file and a valid insertion position.".into());
             }
@@ -987,7 +1009,7 @@ impl<'engine> Document<'engine> {
                             &mut staged,
                             gap,
                             std::slice::from_ref(path),
-                            super::image_convert::Paper::Original,
+                            paper,
                             || Ok(()),
                             || {},
                         )?;
@@ -1015,7 +1037,12 @@ impl<'engine> Document<'engine> {
             return Ok((Self(staged), undo));
         }
         {
-            let mut page = staged.pages().get(index.into()).map_err(message)?;
+            let target = if let Edit::RotateAt(page) = edit {
+                page
+            } else {
+                index
+            };
+            let mut page = staged.pages().get(target.into()).map_err(message)?;
             let config = reader_render_config();
             match edit {
                 Edit::AddNote { point, text } => {
@@ -1134,8 +1161,13 @@ impl<'engine> Document<'engine> {
                             .map_err(message)?;
                     }
                 }
-                Edit::RotatePage => rotate_page(&mut page, PdfPageRenderRotation::Degrees90)?,
-                Edit::MovePage(_) | Edit::InsertFiles { .. } | Edit::RecolorHighlight { .. } => {
+                Edit::RotatePage | Edit::RotateAt(_) => {
+                    rotate_page(&mut page, PdfPageRenderRotation::Degrees90)?
+                }
+                Edit::MovePage(_)
+                | Edit::InsertFiles { .. }
+                | Edit::InsertSized { .. }
+                | Edit::RecolorHighlight { .. } => {
                     unreachable!()
                 }
                 Edit::DeletePage(_) | Edit::Watermark { .. } | Edit::TextBox(_) => unreachable!(),

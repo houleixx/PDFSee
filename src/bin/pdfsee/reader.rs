@@ -1,5 +1,7 @@
 mod file_picker;
+mod insert_pages;
 mod opening;
+mod page_workspace;
 use file_picker::Dialog as FileDialog;
 mod text_edit;
 use super::text_box;
@@ -641,6 +643,9 @@ pub(super) struct Reader<'engine> {
     text_editor: Option<text_box::Editor>,
     text_style: text_box::Style,
     edit_dialog: Option<editing::Dialog>,
+    insert_pages: Option<insert_pages::InsertDialog>,
+    organize_grid: page_workspace::Grid,
+    extract_grid: page_workspace::Grid,
     close_request: Option<CloseRequest>,
     page_number_dialog: Option<PageNumberDialog>,
     allow_close: bool,
@@ -728,6 +733,9 @@ impl<'engine> Reader<'engine> {
             text_editor: None,
             text_style: Default::default(),
             edit_dialog: None,
+            insert_pages: None,
+            organize_grid: Default::default(),
+            extract_grid: Default::default(),
             close_request: None,
             page_number_dialog: None,
             allow_close: false,
@@ -872,6 +880,8 @@ impl<'engine> Reader<'engine> {
         } else if let Some(form) = self.batch_options.take() {
             self.drafts.insert(self.workspace, ToolDraft::Batch(form));
         }
+        self.organize_grid.suspend();
+        self.extract_grid.suspend();
         self.workspace = tool;
         if tool.uses_pdf_source() {
             self.tool_sources.entry(tool).or_insert(self.active);
@@ -889,6 +899,8 @@ impl<'engine> Reader<'engine> {
         }
         match self.workspace {
             Tool::Office => self.office_source = None,
+            Tool::Organize => self.organize_grid = Default::default(),
+            Tool::Extract => self.extract_grid = Default::default(),
             Tool::Watermark => self.watermark = None,
             _ => {}
         }
@@ -953,10 +965,13 @@ impl<'engine> Reader<'engine> {
     }
 
     fn has_blocking_edit_dialog(&self) -> bool {
-        matches!(
-            self.edit_dialog,
-            Some(editing::Dialog::Annotations { .. } | editing::Dialog::DeletePage(_))
-        )
+        self.insert_pages.is_some()
+            || (self.workspace == Tool::Organize && self.organize_grid.confirming())
+            || (self.workspace == Tool::Extract && self.extract_grid.confirming())
+            || matches!(
+                self.edit_dialog,
+                Some(editing::Dialog::Annotations { .. } | editing::Dialog::DeletePage(_))
+            )
     }
 
     fn editing_allowed(&self) -> bool {
@@ -990,8 +1005,17 @@ impl<'engine> Reader<'engine> {
     }
 
     fn apply_edit(&mut self, context: &egui::Context, edit: pdf::Edit<'_>) -> Result<(), String> {
-        let engine = self.engine.map_err(str::to_owned)?;
         let index = self.active.ok_or("Open a PDF first.")?;
+        self.apply_edit_at(context, index, edit)
+    }
+
+    fn apply_edit_at(
+        &mut self,
+        context: &egui::Context,
+        index: usize,
+        edit: pdf::Edit<'_>,
+    ) -> Result<(), String> {
+        let engine = self.engine.map_err(str::to_owned)?;
         let open = &mut self.documents[index];
         let (staged, snapshot) =
             open.document
@@ -1004,6 +1028,10 @@ impl<'engine> Reader<'engine> {
 
     fn undo_edit(&mut self, context: &egui::Context) {
         let Some(index) = self.active else { return };
+        self.undo_edit_at(context, index);
+    }
+
+    fn undo_edit_at(&mut self, context: &egui::Context, index: usize) {
         let open = &mut self.documents[index];
         let Some(entry) = open.undo.back_mut() else {
             return;
@@ -1252,16 +1280,9 @@ impl<'engine> Reader<'engine> {
     }
 
     fn choose_pages_to_insert(&mut self, gap: u16) {
-        self.choose_files(
-            FileDialog::files(
-                tr("PDF and images", "PDF 和图片"),
-                &["pdf", "png", "jpg", "jpeg"],
-            )
-            .multiple(),
-            move |reader, ctx, paths| {
-                reader.apply_edit(ctx, pdf::Edit::InsertFiles { gap, paths: &paths })
-            },
-        );
+        if let Some(index) = self.active {
+            self.choose_insert_at(index, gap);
+        }
     }
 
     fn request_close_tab(&mut self, context: &egui::Context, index: usize) {
@@ -2851,9 +2872,9 @@ impl<'engine> Reader<'engine> {
                     .err();
             }
             Some(super::navigation::Action::InsertFiles { gap, paths }) => {
-                self.error = self
-                    .apply_edit(context, pdf::Edit::InsertFiles { gap, paths: &paths })
-                    .err();
+                if let Some(index) = self.active {
+                    self.error = self.prepare_insert(context, index, gap, paths).err();
+                }
             }
             None => {}
         }
@@ -5332,6 +5353,10 @@ impl eframe::App for Reader<'_> {
                     self.show_watermark_tool(ui, context);
                     return;
                 }
+                if matches!(self.workspace, Tool::Organize | Tool::Extract) && self.job.is_none() {
+                    self.show_page_workspace(ui, context);
+                    return;
+                }
                 if self.workspace != Tool::Reader && self.job.is_none() {
                     egui::ScrollArea::vertical()
                         .id_salt(self.workspace)
@@ -5858,6 +5883,7 @@ impl eframe::App for Reader<'_> {
             self.show_password_prompt(context);
             self.show_password_save(context);
             self.show_page_number_dialog(context);
+            self.show_insert_pages(context);
             self.show_background_job(context);
             self.show_office_install_prompt(context);
             self.show_print_options(context);

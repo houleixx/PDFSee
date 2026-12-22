@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-pub use pdfsee::image_layout::Paper;
+pub use pdfsee::image_layout::{InsertPaper, Paper};
 
 pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg"];
 
@@ -72,7 +72,7 @@ pub fn insert(
     document: &mut PdfDocument<'_>,
     index: u16,
     inputs: &[PathBuf],
-    paper: Paper,
+    paper: impl Into<InsertPaper>,
     mut check: impl FnMut() -> Result<(), String>,
     mut advance: impl FnMut(),
 ) -> Result<(), String> {
@@ -85,6 +85,7 @@ pub fn insert(
     if pages.checked_add(count).is_none() {
         return Err("Too many pages for a single PDF.".into());
     }
+    let paper = paper.into();
     for (offset, path) in (0..count).zip(inputs) {
         check()?;
         insert_one(document, index + offset, path, paper)
@@ -98,7 +99,7 @@ fn insert_one(
     document: &mut PdfDocument<'_>,
     index: u16,
     path: &Path,
-    paper: Paper,
+    paper: InsertPaper,
 ) -> Result<(), String> {
     let raster = decode(path)?;
     let layout = paper.layout(f64::from(raster.width()), f64::from(raster.height()));
