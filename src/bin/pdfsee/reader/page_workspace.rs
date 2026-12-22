@@ -852,6 +852,38 @@ mod interaction_tests {
         )
     }
 
+    // Glyph bounds depend on the platform font. Compare the painted buttons
+    // for alignment, and separately ensure their text fits inside.
+    fn button_rect(output: &egui::FullOutput, label: &str, height: f32) -> egui::Rect {
+        let text = output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let button = output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r)
+                    if r.rect.height() == height && r.rect.contains(text.center()) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {height} pt button for {label} at {text:?}"));
+        assert!(
+            button.contains_rect(text),
+            "{label} {text:?} outside {button:?}"
+        );
+        button
+    }
+
     fn click_clear(reader: &mut Reader<'_>, ctx: &egui::Context) {
         let none = egui::Modifiers::NONE;
         let output = frame(reader, ctx, vec![], none);
@@ -1602,37 +1634,10 @@ mod interaction_tests {
                             tr("Save to Current Document", "保存到原文档")
                         }
                     };
-                    let text = output
-                        .shapes
-                        .iter()
-                        .find_map(|s| match &s.shape {
-                            egui::Shape::Text(t) if t.galley.text() == label => {
-                                Some(t.visual_bounding_rect())
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| panic!("missing {label} at {size:?}"));
-                    // The footer uses different horizontal and vertical insets.
-                    // Check the button itself, independently of font bearings.
-                    let button = output
-                        .shapes
-                        .iter()
-                        .find_map(|shape| match &shape.shape {
-                            egui::Shape::Rect(r)
-                                if r.rect.height() == 34. && r.rect.contains(text.center()) =>
-                            {
-                                Some(r.rect)
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| panic!("missing footer button for {label} at {size:?}"));
+                    let button = button_rect(&output, label, 34.);
                     assert_eq!(button.right(), screen.right() - inset);
                     assert_eq!(button.bottom(), screen.bottom() - 10.);
                     assert!(button.left() >= screen.left() + inset);
-                    assert!(
-                        button.contains_rect(text),
-                        "{label} {text:?} outside {button:?}"
-                    );
                 }
             }
             reader.choose_workspace(Tool::Organize);
@@ -1706,26 +1711,28 @@ mod interaction_tests {
             frame(&mut reader, &ctx, vec![], none);
             frame(&mut reader, &ctx, vec![], none);
             let output = frame(&mut reader, &ctx, vec![], none);
-            let position = |label: &str| {
-                output
-                    .shapes
-                    .iter()
-                    .find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(t) if t.galley.text() == label => {
-                            Some(t.visual_bounding_rect().center())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("missing {label}"))
-            };
-            let cancel = position(tr("Cancel", "取消"));
-            let delete = position(tr("Delete page", "删除页面"));
-            assert!(cancel.x < delete.x && delete.x > ctx.screen_rect().center().x);
-            assert!((cancel.y - delete.y).abs() < 2.);
+            let cancel = button_rect(
+                &output,
+                tr("Cancel", "取消"),
+                workspace::DIALOG_BUTTON_HEIGHT,
+            );
+            let delete = button_rect(
+                &output,
+                tr("Delete page", "删除页面"),
+                workspace::DIALOG_BUTTON_HEIGHT,
+            );
+            assert!(
+                cancel.right() < delete.left() && delete.center().x > ctx.screen_rect().center().x
+            );
+            assert_eq!(cancel.y_range(), delete.y_range());
             click(
                 &mut reader,
                 &ctx,
-                if confirm { delete } else { cancel },
+                if confirm {
+                    delete.center()
+                } else {
+                    cancel.center()
+                },
                 none,
             );
             assert!(reader.organize_grid.delete.is_none());
