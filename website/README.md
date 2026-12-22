@@ -36,12 +36,12 @@ website/
   en/
     index.html                  # 英文首页
   404.html                      # 404 页面（双语）
+  favicon.ico                   # 桌面应用同款多尺寸图标
   assets/
     styles-*.css         # 样式表
     language-064eb197.js        # 语言检测脚本
-    brand-mark-e2934915.png     # 品牌图标（导航和页脚）
+    brand-mark-*.png            # 导航和页脚使用 32、64、128 像素图标，主屏幕使用 256 像素图标
     related-picsee-702c6ce4.png  # 相关产品图标
-    favicon-4236d9f1.png        # 96x96 图标
     download-3113f272.js        # 下载按钮排序
     motion-cc4a19d8.js          # 功能区首次进入视口时渐显
     social-preview-*.jpg        # 中英文社交分享图（1200×630）
