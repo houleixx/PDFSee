@@ -81,6 +81,15 @@ pub(super) const DIALOG_BACKDROP: Color32 = Color32::from_black_alpha(77);
 const CLOSE_SIZE: f32 = 28.0;
 const CLOSE_INSET: f32 = 7.0;
 
+pub(super) fn paint_close(painter: &egui::Painter, center: egui::Pos2, stroke: Stroke) {
+    for dy in [-4.0, 4.0] {
+        painter.line_segment(
+            [center + egui::vec2(-4.0, dy), center + egui::vec2(4.0, -dy)],
+            stroke,
+        );
+    }
+}
+
 pub(super) fn dialog_close(ui: &mut Ui, bounds: egui::Rect) -> bool {
     let palette = Palette::new(ui.ctx());
     let label = tr("Close", "关闭");
@@ -104,15 +113,7 @@ pub(super) fn dialog_close(ui: &mut Ui, bounds: egui::Rect) -> bool {
             palette.secondary_label
         },
     );
-    for dy in [-4.0, 4.0] {
-        ui.painter().line_segment(
-            [
-                close_center + egui::vec2(-4.0, dy),
-                close_center + egui::vec2(4.0, -dy),
-            ],
-            stroke,
-        );
-    }
+    paint_close(ui.painter(), close_center, stroke);
     close.on_hover_text(label).clicked()
 }
 
@@ -597,185 +598,207 @@ fn rgb(value: u32) -> Color32 {
     Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }
 
-pub(super) fn clear_button(ui: &mut Ui, height: f32) -> egui::Response {
-    ui.add(outline_button(
-        tr("Clear", "清空"),
-        &Palette::new(ui.ctx()),
-        egui::vec2(56., height),
-    ))
+const RESET_SIZE: Vec2 = Vec2::new(72., 28.);
+
+fn reset_button(ui: &mut Ui, changed: bool) -> bool {
+    ui.add_enabled(changed, |ui: &mut Ui| {
+        action(
+            ui,
+            toolbar_icon!("rotate-cw"),
+            tr("Reset", "重置"),
+            RESET_SIZE,
+            ActionStyle::MirroredIcon,
+        )
+    })
     .on_hover_text(tr(
-        "Clear this tool’s files and settings without closing reader tabs",
-        "清空当前工具的文件和设置，保留阅读器标签",
+        "Reset this tool and keep the files",
+        "重置当前工具，保留文件",
     ))
+    .clicked()
+}
+
+pub(super) fn settings_heading(ui: &mut Ui, title: &str, changed: bool) -> bool {
+    let reset = ui
+        .horizontal(|ui| {
+            ui.set_height(RESET_SIZE.y);
+            ui.label(form_title(title));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                reset_button(ui, changed)
+            })
+            .inner
+        })
+        .inner;
+    ui.add_space(4.);
+    reset
+}
+
+pub(super) fn remove_all_button(ui: &mut Ui) -> egui::Response {
+    text_action(ui, tr("Remove all", "移除全部"), false, true)
+}
+
+pub(super) fn source_close_id() -> egui::Id {
+    egui::Id::new("remove-tool-source")
+}
+
+fn source_close_button(ui: &mut Ui, rect: egui::Rect) -> bool {
+    let response = ui.interact(rect, source_close_id(), egui::Sense::click());
+    let p = Palette::new(ui.ctx());
+    let pressed = response.is_pointer_button_down_on();
+    let hovered = response.hovered() || pressed;
+    if hovered {
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(rect.center(), Vec2::splat(20.)),
+            5,
+            if pressed { p.rule } else { p.rail_hover },
+        );
+    }
+    button_focus(ui, &response, 5);
+    let ink = if hovered { p.label } else { p.secondary_label };
+    paint_close(ui.painter(), rect.center(), Stroke::new(1.2, ink));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            response.enabled(),
+            tr("Remove PDF", "移除 PDF"),
+        )
+    });
+    response
+        .on_hover_text(tr(
+            "Remove from this tool only. Keep the PDF open in the reader.",
+            "仅从当前工具移除，阅读器中的 PDF 保持打开",
+        ))
+        .clicked()
+}
+
+pub(super) fn form_source_removed(ui: &mut Ui, name: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(tr("Source PDF:", "源 PDF："));
+        let width = (ui.available_width() - 22. - ui.spacing().item_spacing.x).max(1.);
+        ui.allocate_ui(egui::vec2(width, 22.), |ui| {
+            ui.add(egui::Label::new(name).truncate())
+                .on_hover_text(name);
+        });
+        let (_, rect) = ui.allocate_space(Vec2::splat(22.));
+        source_close_button(ui, rect)
+    })
+    .inner
 }
 
 pub(super) enum DocumentAction {
-    Clear,
-    Close,
+    Remove,
     Replace,
     Back,
 }
 
 pub(super) fn document_bar(ui: &mut Ui, name: &str) -> Option<DocumentAction> {
     let palette = Palette::new(ui.ctx());
-    file_bar(ui, |ui| {
-        ui.horizontal(|ui| {
-            let replace_label = tr("Replace PDF…", "更换 PDF…");
-            let replace_width = ui
-                .painter()
-                .layout_no_wrap(
-                    replace_label.to_owned(),
-                    egui::TextStyle::Button.resolve(ui.style()),
-                    palette.label,
-                )
-                .size()
-                .x
-                + 20.0;
-            let height = 26.0;
-            let back_label = tr("Back to Reader", "返回阅读器");
-            let back_width = ui
-                .painter()
-                .layout_no_wrap(
-                    back_label.to_owned(),
-                    egui::TextStyle::Button.resolve(ui.style()),
-                    palette.label,
-                )
-                .size()
-                .x
-                + 20.;
-            let actions_width = replace_width + 56. + ui.spacing().item_spacing.x;
-            let compact = ui.available_width() < actions_width + back_width + 160.;
-            let reserved = if compact { 30. } else { back_width };
-            let name_font = egui::TextStyle::Body.resolve(ui.style());
-            let name_width = ui
-                .painter()
-                .layout_no_wrap(name.to_owned(), name_font.clone(), palette.label)
-                .size()
-                .x
-                .ceil()
-                .min(
-                    (ui.available_width()
-                        - actions_width
-                        - reserved
-                        - 58.
-                        - 2. * ui.spacing().item_spacing.x)
-                        .clamp(0.0, 340.0),
-                );
-            let (tab, _) =
-                ui.allocate_exact_size(egui::vec2(name_width + 58.0, height), egui::Sense::hover());
-            ui.painter().rect_filled(tab, 6, palette.panel);
-            let badge = egui::Rect::from_center_size(
-                egui::pos2(tab.left() + 16.0, tab.center().y),
-                egui::vec2(21.0, 15.0),
-            );
-            ui.painter().rect_filled(badge, 3, palette.accent);
-            ui.painter().text(
-                badge.center(),
-                egui::Align2::CENTER_CENTER,
-                "PDF",
-                egui::FontId::proportional(9.0),
-                palette.paper,
-            );
-            let name_rect = egui::Rect::from_min_size(
-                tab.min + egui::vec2(32.0, 0.0),
-                egui::vec2(name_width, height),
-            );
-            let mut name_layout = egui::text::LayoutJob::simple(
-                name.to_owned(),
-                name_font,
-                palette.label,
-                name_width,
-            );
-            name_layout.wrap.max_rows = 1;
-            name_layout.wrap.break_anywhere = true;
-            let galley = ui.painter().layout_job(name_layout);
-            let ink_center = galley.rows.first().map_or(galley.size().y * 0.5, |row| {
-                row.visuals.mesh_bounds.center().y
-            });
-            ui.painter().with_clip_rect(name_rect).galley(
-                egui::pos2(name_rect.left(), name_rect.center().y - ink_center),
-                galley,
-                palette.label,
-            );
-            ui.interact(
-                name_rect,
-                ui.id().with("tool-source-name"),
-                egui::Sense::hover(),
-            )
-            .on_hover_text(name);
-            let close_rect = egui::Rect::from_center_size(
-                egui::pos2(tab.right() - 13.0, tab.center().y),
-                Vec2::splat(22.0),
-            );
-            let close = ui
-                .put(close_rect, egui::Button::new("×").frame(false))
-                .on_hover_text(tr("Close PDF", "关闭 PDF"))
-                .clicked();
-            let clear = clear_button(ui, height).clicked();
-            let replace = ui
-                .add(outline_button(
-                    replace_label,
-                    &palette,
-                    egui::vec2(replace_width, height),
-                ))
-                .clicked();
-            let back = reader_return(ui, compact);
-            if close {
-                Some(DocumentAction::Close)
-            } else if clear {
-                Some(DocumentAction::Clear)
-            } else if replace {
-                Some(DocumentAction::Replace)
-            } else if back {
-                Some(DocumentAction::Back)
-            } else {
-                None
-            }
-        })
-        .inner
-    })
-}
-
-pub(super) fn reader_return(ui: &mut Ui, compact: bool) -> bool {
-    let label = tr("Back to Reader", "返回阅读器");
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if compact {
-            control(ui, Tool::Reader.icon(), label).clicked()
-        } else {
-            let p = Palette::new(ui.ctx());
-            let width = ui
-                .painter()
-                .layout_no_wrap(
-                    label.into(),
-                    egui::TextStyle::Button.resolve(ui.style()),
-                    p.label,
-                )
-                .size()
-                .x
-                + 20.;
-            ui.add(outline_button(label, &p, egui::vec2(width, 26.)))
-                .clicked()
-        }
-    })
-    .inner
-}
-
-pub(super) fn file_bar<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    let action = egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(13, 7))
-        .show(ui, contents)
-        .inner;
-    ui.painter().hline(
-        ui.max_rect().x_range(),
-        ui.cursor().top(),
-        Stroke::new(1., Palette::new(ui.ctx()).rule),
+    let replace_label = tr("Replace PDF…", "更换 PDF…");
+    let back_label = tr("Back to Reader", "返回阅读器");
+    let height = 26.0;
+    let icons_only = ui.available_width() < 300.;
+    let replace_width = text_action_width(ui, replace_label, false) + 19.;
+    let back_width = text_action_width(ui, back_label, false) + 19.;
+    let actions_width = if icons_only { 32. } else { replace_width };
+    let compact = ui.available_width() < actions_width + back_width + 140.;
+    let reserved = if compact { 32. } else { back_width };
+    let name_font = egui::TextStyle::Body.resolve(ui.style());
+    let name_width = ui
+        .painter()
+        .layout_no_wrap(name.to_owned(), name_font.clone(), palette.label)
+        .size()
+        .x
+        .ceil()
+        .min(
+            (ui.available_width()
+                - actions_width
+                - reserved
+                - 58.
+                - 2. * ui.spacing().item_spacing.x)
+                .clamp(0.0, 340.0),
+        );
+    let (tab, _) =
+        ui.allocate_exact_size(egui::vec2(name_width + 58.0, height), egui::Sense::hover());
+    let badge = egui::Rect::from_center_size(
+        egui::pos2(tab.left() + 16.0, tab.center().y),
+        egui::vec2(21.0, 15.0),
     );
-    action
+    ui.painter().rect_filled(badge, 3, palette.accent);
+    ui.painter().text(
+        badge.center(),
+        egui::Align2::CENTER_CENTER,
+        "PDF",
+        egui::FontId::proportional(9.0),
+        palette.paper,
+    );
+    let name_rect = egui::Rect::from_min_size(
+        tab.min + egui::vec2(32.0, 0.0),
+        egui::vec2(name_width, height),
+    );
+    let mut name_layout =
+        egui::text::LayoutJob::simple(name.to_owned(), name_font, palette.label, name_width);
+    name_layout.wrap.max_rows = 1;
+    name_layout.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(name_layout);
+    let ink_center = galley.rows.first().map_or(galley.size().y * 0.5, |row| {
+        row.visuals.mesh_bounds.center().y
+    });
+    ui.painter().with_clip_rect(name_rect).galley(
+        egui::pos2(name_rect.left(), name_rect.center().y - ink_center),
+        galley,
+        palette.label,
+    );
+    ui.interact(
+        name_rect,
+        ui.id().with("tool-source-name"),
+        egui::Sense::hover(),
+    )
+    .on_hover_text(name);
+    let close_rect = egui::Rect::from_center_size(
+        egui::pos2(tab.right() - 13.0, tab.center().y),
+        Vec2::splat(22.0),
+    );
+    let close = source_close_button(ui, close_rect);
+    let replace = header_action(
+        ui,
+        toolbar_icon!("folder-open"),
+        replace_label,
+        icons_only,
+        true,
+    )
+    .clicked();
+    let back = ui
+        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            header_action(ui, Tool::Reader.icon(), back_label, compact, false).clicked()
+        })
+        .inner;
+    if close {
+        Some(DocumentAction::Remove)
+    } else if replace {
+        Some(DocumentAction::Replace)
+    } else if back {
+        Some(DocumentAction::Back)
+    } else {
+        None
+    }
+}
+
+pub(super) fn thumbnail_background(ui: &Ui, palette: &Palette) {
+    ui.painter().rect_filled(ui.max_rect(), 6, palette.panel);
+}
+
+pub(super) fn grid_toolbar_separator(ui: &mut Ui) {
+    // Match the gap between the header controls and the toolbar.
+    let spacing = (12. - ui.spacing().item_spacing.y).max(0.);
+    ui.add(
+        egui::Separator::default()
+            .horizontal()
+            .spacing(2. * spacing),
+    );
 }
 
 pub(super) fn page_grid_frame() -> egui::Frame {
     egui::Frame::new().inner_margin(egui::Margin {
-        top: 8,
+        top: 2,
         ..egui::Margin::same(TOOL_CONTENT_MARGIN)
     })
 }
@@ -921,14 +944,14 @@ impl ToolFooter {
     pub fn show(&self, ui: &mut Ui, status: &str, buttons: impl FnOnce(&mut Ui)) {
         let p = Palette::new(ui.ctx());
         ui.painter().rect_filled(self.bounds, 0, p.paper);
-        ui.painter().hline(
-            self.bounds.x_range(),
-            self.bounds.top(),
-            Stroke::new(1., p.rule),
-        );
         let content = self
             .bounds
             .shrink2(egui::vec2(f32::from(TOOL_CONTENT_MARGIN), Self::PADDING));
+        ui.painter().hline(
+            content.x_range(),
+            self.bounds.top(),
+            Stroke::new(1., p.rule),
+        );
         let mut row = content;
         row.min.y = row.bottom() - Self::BUTTON_HEIGHT;
         let mut actions = ui.new_child(
@@ -995,6 +1018,19 @@ impl ToolFooter {
     }
 }
 
+pub(super) fn text_action_width(ui: &Ui, label: &str, primary: bool) -> f32 {
+    let width = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_owned(),
+            action_font(ui, primary),
+            ui.visuals().text_color(),
+        )
+        .size()
+        .x;
+    (width + 20.).max(52.)
+}
+
 pub(super) fn text_action(
     ui: &mut Ui,
     label: &str,
@@ -1002,21 +1038,33 @@ pub(super) fn text_action(
     enabled: bool,
 ) -> egui::Response {
     let palette = Palette::new(ui.ctx());
-    let (fill, ink, border) = action_colors(
+    let colors = action_colors(
         &palette,
         ui.visuals().dark_mode,
         primary,
         enabled && ui.is_enabled(),
     );
-    let font = action_font(ui, primary);
-    let text = RichText::new(label).font(font.clone()).color(ink);
-    // Measure and wrap with the same face used to paint the button.
-    let width = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, ink)
-        .size()
-        .x;
-    let size = Vec2::new((width + 20.).max(52.), 28.);
+    styled_text_action(ui, label, primary, enabled, colors, 0.)
+}
+
+pub(super) fn accent_text_action(ui: &mut Ui, label: &str) -> egui::Response {
+    let p = Palette::new(ui.ctx());
+    let colors = (p.selected, p.accent, Stroke::new(1., p.selected_border));
+    styled_text_action(ui, label, false, true, colors, 8.)
+}
+
+fn styled_text_action(
+    ui: &mut Ui,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+    (fill, ink, border): (Color32, Color32, Stroke),
+    extra_width: f32,
+) -> egui::Response {
+    let text = RichText::new(label)
+        .font(action_font(ui, primary))
+        .color(ink);
+    let size = Vec2::new(text_action_width(ui, label, primary) + extra_width, 28.);
     ui.allocate_ui_with_layout(
         size,
         egui::Layout::left_to_right(egui::Align::Center),
@@ -1043,8 +1091,31 @@ fn plus_bars(rect: egui::Rect, scale: f32) -> [egui::Rect; 2] {
     ]
 }
 
+pub(super) fn header_action(
+    ui: &mut Ui,
+    icon: &'static [u8],
+    label: &str,
+    compact: bool,
+    accent: bool,
+) -> egui::Response {
+    if compact {
+        return control(ui, icon, label);
+    }
+    let width = text_action_width(ui, label, false) + 19.;
+    action(
+        ui,
+        icon,
+        label,
+        egui::vec2(width, 26.),
+        ActionStyle::Quiet { accent },
+    )
+}
+
 pub(super) enum ActionStyle {
+    Selected,
+    Quiet { accent: bool },
     Normal,
+    MirroredIcon,
     AccentIcon,
     Primary,
 }
@@ -1060,7 +1131,23 @@ pub(super) fn action(
     let palette = Palette::new(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let enabled = ui.is_enabled();
-    let (fill, ink, border) = action_colors(&palette, ui.visuals().dark_mode, primary, enabled);
+    let (fill, ink, border) = match style {
+        ActionStyle::Selected => (
+            palette.selected,
+            palette.accent,
+            Stroke::new(1., palette.selected_border),
+        ),
+        ActionStyle::Quiet { accent } => (
+            Color32::TRANSPARENT,
+            if accent {
+                palette.accent
+            } else {
+                palette.label
+            },
+            Stroke::NONE,
+        ),
+        _ => action_colors(&palette, ui.visuals().dark_mode, primary, enabled),
+    };
     let (hover, press) = button_feedback(fill, palette.rail_hover, primary);
     let fill = if enabled && response.is_pointer_button_down_on() {
         press
@@ -1083,12 +1170,11 @@ pub(super) fn action(
     } else {
         ink
     };
-    painter.image(
-        texture(ui.ctx(), icon).id(),
-        icon_rect,
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-        tint,
-    );
+    let mut uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
+    if matches!(style, ActionStyle::MirroredIcon) {
+        std::mem::swap(&mut uv.min.x, &mut uv.max.x);
+    }
+    painter.image(texture(ui.ctx(), icon).id(), icon_rect, uv, tint);
     let top = rect.center().y - galley.size().y / 2.0;
     painter.galley(egui::pos2(content_left + 19.0, top), galley, ink);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
@@ -1569,12 +1655,14 @@ pub fn file_choice(ui: &mut Ui, label: &str, kind: &str) -> bool {
     clicked
 }
 
+fn form_title(text: &str) -> RichText {
+    RichText::new(text)
+        .size(14.0)
+        .family(egui::FontFamily::Name("ui-bold".into()))
+}
+
 pub fn form_label(ui: &mut Ui, text: &str) {
-    ui.label(
-        RichText::new(text)
-            .size(14.0)
-            .family(egui::FontFamily::Name("ui-bold".into())),
-    );
+    ui.label(form_title(text));
     ui.add_space(4.0);
 }
 
@@ -1614,17 +1702,86 @@ pub(super) fn field_hint(ui: &Ui, text: impl Into<String>) -> RichText {
     RichText::new(text).color(color)
 }
 
+// Reserve space inside validated fields so errors never move the surrounding controls.
+pub(super) const ERROR_INSET: i8 = 22;
+
+pub(super) fn field_error(ui: &Ui, field: &egui::Response, message: &str) {
+    field_error_with_suffix(ui, field, message, 0.);
+}
+
+pub(super) fn field_error_with_suffix(ui: &Ui, field: &egui::Response, message: &str, suffix: f32) {
+    // egui 0.31 TextEdit returns the inner text rect, excluding the icon gutter.
+    let rect = ui
+        .ctx()
+        .read_response(field.id)
+        .map_or(field.interact_rect, |r| r.rect);
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let ink = Palette::new(ui.ctx()).accent;
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_stroke(
+        rect,
+        BUTTON_CORNER_RADIUS,
+        Stroke::new(1.5, ink),
+        StrokeKind::Inside,
+    );
+    let center = rect.right_center() - egui::vec2(12. + suffix, 0.);
+    painter.circle_stroke(center, 6., Stroke::new(1.3, ink));
+    painter.vline(
+        center.x,
+        center.y - 3.0..=center.y + 0.6,
+        Stroke::new(1.5, ink),
+    );
+    painter.circle_filled(center + egui::vec2(0., 2.8), 0.9, ink);
+    if field.hovered() || field.has_focus() {
+        egui::show_tooltip_for(
+            ui.ctx(),
+            field.layer_id,
+            field.id.with("error"),
+            &rect,
+            |ui| {
+                ui.set_max_width(300.);
+                ui.colored_label(ink, message);
+            },
+        );
+    }
+}
+
+pub(super) struct Digits<'a>(pub &'a mut String);
+
+impl egui::TextBuffer for Digits<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+    fn as_str(&self) -> &str {
+        self.0
+    }
+    fn insert_text(&mut self, text: &str, index: usize) -> usize {
+        // Reject mixed pastes as a whole so "1-3" never becomes 13.
+        let text = text.trim();
+        if text.bytes().all(|c| c.is_ascii_digit()) {
+            self.0.insert_text(text, index)
+        } else {
+            0
+        }
+    }
+    fn delete_char_range(&mut self, range: std::ops::Range<usize>) {
+        self.0.delete_char_range(range);
+    }
+}
+
 pub fn form_text(ui: &mut Ui, value: &mut String, placeholder: &str) -> egui::Response {
     form_input(ui, value, placeholder, false, 8)
 }
 
 pub(super) fn form_password(ui: &mut Ui, value: &mut String, placeholder: &str) -> egui::Response {
-    form_input(ui, value, placeholder, true, 8)
+    form_input(ui, value, placeholder, true, ERROR_INSET)
 }
 
 pub(super) fn form_input(
     ui: &mut Ui,
-    value: &mut String,
+    value: &mut dyn egui::TextBuffer,
     placeholder: &str,
     masked: bool,
     right_padding: i8,
@@ -2046,18 +2203,6 @@ pub fn field_option<T: PartialEq>(
     }
 }
 
-pub(super) fn toolbar_hint(ui: &mut Ui, palette: &Palette, text: &str) {
-    // Match the 3 pt half-height of the separator below the hint.
-    ui.add_space(3.);
-    let mut font = egui::TextStyle::Button.resolve(ui.style());
-    font.size = 12.;
-    ui.label(
-        RichText::new(text)
-            .font(font)
-            .color(palette.secondary_label.gamma_multiply(0.92)),
-    );
-}
-
 pub fn form_hint(ui: &mut Ui, text: &str) {
     let muted = if ui.visuals().dark_mode {
         rgb(0xb5b8bf)
@@ -2158,7 +2303,7 @@ pub(super) fn confirm_buttons(ui: &mut Ui, label: &str, enabled: bool) -> (egui:
     })
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ThumbnailZoom(i8);
 
 impl ThumbnailZoom {
@@ -2190,32 +2335,69 @@ impl ThumbnailZoom {
         (cols, cell, ((width - cell.x * cols as f32) * 0.5).max(0.))
     }
 
-    pub fn show(&mut self, ui: &mut Ui) -> egui::Rect {
-        let p = Palette::new(ui.ctx());
-        let label = ui.painter().layout_no_wrap(
-            tr("Thumbnails", "缩略图").into(),
-            action_font(ui, false),
-            p.label,
-        );
-        let width = label.size().x + 8. + 106.;
-        let divider = ui.available_width() >= width + 10.;
-        let (group, id) = ui.allocate_exact_size(
-            egui::vec2(width + if divider { 10. } else { 0. }, 28.),
-            egui::Sense::hover(),
-        );
-        if divider {
-            ui.painter()
-                .vline(group.left() + 2., group.y_range(), Stroke::new(1., p.rule));
+    const CONTROL_WIDTH: f32 = 106.;
+    const GROUP_GAP: f32 = 18.;
+
+    fn label_width(ui: &Ui) -> f32 {
+        ui.painter()
+            .layout_no_wrap(
+                tr("Thumbnails", "缩略图").into(),
+                action_font(ui, false),
+                Palette::new(ui.ctx()).label,
+            )
+            .size()
+            .x
+            + 8.
+    }
+
+    // Measure from the end of the last action, including both group gaps.
+    pub fn toolbar_width(ui: &Ui, compact: bool) -> f32 {
+        let label = if compact { 0. } else { Self::label_width(ui) };
+        Self::CONTROL_WIDTH + label + RESET_SIZE.x + 2. * Self::GROUP_GAP
+    }
+
+    // Keep zoom and reset together, without indenting a wrapped row.
+    pub fn toolbar_end(&mut self, ui: &mut Ui, changed: bool) -> bool {
+        let gap = ui.spacing().item_spacing.x;
+        let remaining = ui.available_size_before_wrap().x + gap;
+        let full = Self::toolbar_width(ui, false);
+        let small = Self::toolbar_width(ui, true);
+        let compact = remaining < full && remaining >= small;
+        if remaining >= small {
+            ui.add_space(Self::GROUP_GAP - gap);
+        } else {
+            ui.end_row();
         }
-        let outer = egui::Rect::from_min_max(group.right_top() - egui::vec2(106., 0.), group.max);
-        ui.painter().galley(
-            egui::pos2(
-                outer.left() - 8. - label.size().x,
-                group.center().y - label.size().y / 2.,
-            ),
-            label,
-            p.label,
+        let width = (if compact { small } else { full }) - Self::GROUP_GAP;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, RESET_SIZE.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                self.show(ui, compact);
+                ui.add_space(Self::GROUP_GAP - gap);
+                reset_button(ui, changed || *self != Self::default())
+            },
+        )
+        .inner
+    }
+
+    fn show(&mut self, ui: &mut Ui, compact: bool) -> egui::Rect {
+        let p = Palette::new(ui.ctx());
+        let width = Self::CONTROL_WIDTH + if compact { 0. } else { Self::label_width(ui) };
+        let (group, id) = ui.allocate_exact_size(egui::vec2(width, 28.), egui::Sense::hover());
+        let outer = egui::Rect::from_min_max(
+            group.right_top() - egui::vec2(Self::CONTROL_WIDTH, 0.),
+            group.max,
         );
+        if !compact {
+            ui.painter().text(
+                group.left_center(),
+                egui::Align2::LEFT_CENTER,
+                tr("Thumbnails", "缩略图"),
+                action_font(ui, false),
+                p.label,
+            );
+        }
         let edges = [
             outer.left(),
             outer.left() + 28.,
@@ -2506,7 +2688,7 @@ mod tests {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.allocate_exact_size(egui::vec2(250., 28.), egui::Sense::hover());
-                                rect = zoom.show(ui);
+                                rect = zoom.show(ui, false);
                             });
                         });
                     },
@@ -2774,6 +2956,32 @@ mod tests {
     }
 
     #[test]
+    fn source_close_hover_is_square_and_stays_within_the_target() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_center_size(egui::pos2(45., 45.), Vec2::splat(22.));
+        for pointer in [egui::Pos2::ZERO, rect.center(), egui::Pos2::ZERO] {
+            let output = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(pointer)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        source_close_button(ui, rect);
+                    });
+                },
+            );
+            let hover = Palette::new(&ctx).rail_hover;
+            assert_eq!(
+                output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(r) if r.fill == hover && r.rect == rect.shrink(1.)
+                )),
+                rect.contains(pointer)
+            );
+        }
+    }
+
+    #[test]
     fn export_menu_button_has_no_idle_fill() {
         let context = egui::Context::default();
         let frame = |pointer| {
@@ -2857,7 +3065,14 @@ mod tests {
                     };
                     let save = button(p.primary);
                     let copy = button(p.action_background);
-                    assert_eq!(save.right(), width - 18.);
+                    let margin = f32::from(TOOL_CONTENT_MARGIN);
+                    assert_eq!(save.right(), width - margin);
+                    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::LineSegment { points, stroke } if stroke.color == p.rule
+                            && points[0].x == margin && points[1].x == save.right()
+                            && points[0].y == save.top() - ToolFooter::PADDING
+                                - if width < 550. { ToolFooter::STATUS_HEIGHT } else { 0. }
+                    )));
                     assert_eq!(save.bottom(), screen.bottom() - 10.);
                     assert_eq!(save.left() - copy.right(), 8.);
                     assert_eq!(save.y_range(), copy.y_range());

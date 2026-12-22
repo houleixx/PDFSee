@@ -113,6 +113,7 @@ impl<'a> Task<'a> {
                 saved_revision: 0,
                 next_revision: 1,
                 undo: VecDeque::new(),
+                organize_base: None,
                 page_tool: None,
                 note_hits: HashMap::new(),
                 note_drag: editing::NoteDrag::default(),

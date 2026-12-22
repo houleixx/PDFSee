@@ -148,6 +148,12 @@ impl SourceVersion {
 pub struct UndoSnapshot(File);
 
 impl UndoSnapshot {
+    // Keep the same temporary snapshot alive beyond the bounded undo queue.
+    // restore() rewinds the file before each read.
+    pub(super) fn try_clone(&self) -> Result<Self, String> {
+        self.0.try_clone().map(Self).map_err(|e| e.to_string())
+    }
+
     pub fn restore<'engine>(
         &mut self,
         engine: &'engine Pdfium,

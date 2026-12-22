@@ -51,19 +51,13 @@ impl Settings {
                 self.cuts.iter().map(|&p| p as usize).collect::<Vec<_>>(),
             ),
             Mode::Fixed => {
-                let size = self
-                    .size
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|s| (1..=10_000).contains(s))
-                    .ok_or_else(|| {
-                        tr(
-                            "Enter 1 to 10,000 pages per file.",
-                            "每份页数应在 1 至 10000 之间。",
-                        )
-                        .to_owned()
-                    })?;
+                let size = self.pages_per_file().ok_or_else(|| {
+                    tr(
+                        "Enter an integer from 1 to 10,000.",
+                        "请输入 1 至 10000 之间的整数。",
+                    )
+                    .to_owned()
+                })?;
                 let pages = parse(&self.range)?;
                 let ends = (size..pages.len()).step_by(size).collect();
                 (pages, ends)
@@ -128,6 +122,22 @@ impl Settings {
         })
     }
 
+    fn pages_per_file(&self) -> Option<usize> {
+        self.size
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n| (1..=10_000).contains(n))
+    }
+
+    pub fn changed(&self) -> bool {
+        self.mode != Mode::Manual
+            || !self.cuts.is_empty()
+            || self.size != "1"
+            || !self.range.is_empty()
+            || !self.ranges.is_empty()
+    }
+
     pub fn reset_document(&mut self) {
         self.cuts.clear();
         self.range.clear();
@@ -136,27 +146,71 @@ impl Settings {
     }
 
     pub fn toolbar(&mut self, ui: &mut egui::Ui, count: u16) {
-        let width = ui.available_width().min(294.);
-        let mut changed = workspace::segments(
-            ui,
-            &mut self.mode,
-            &[
-                (Mode::Manual, tr("Manual", "手动拆分")),
-                (Mode::Fixed, tr("Every N pages", "按页数")),
-                (Mode::Ranges, tr("By range", "按范围")),
-            ],
-            egui::vec2(width, 28.),
-        );
-        let width = match self.mode {
+        let available = ui.available_width();
+        let short = available < 800.;
+        let choices = [
+            (Mode::Manual, tr("Manual", "手动拆分")),
+            (
+                Mode::Fixed,
+                if short {
+                    tr("By count", "按页数")
+                } else {
+                    tr("Every N pages", "按页数")
+                },
+            ),
+            (Mode::Ranges, tr("By range", "按范围")),
+        ];
+        let font = egui::FontId::new(13., workspace::action_font(ui, false).family);
+        let min_tabs = choices
+            .iter()
+            .map(|(_, label)| {
+                ui.painter()
+                    .layout_no_wrap((*label).into(), font.clone(), ui.visuals().text_color())
+                    .size()
+                    .x
+                    + 10.
+            })
+            .fold(0., f32::max)
+            * 3.;
+        let gap = ui.spacing().item_spacing.x;
+        let size_label = tr("Pages per file", "每份页数");
+        let label_width = ui
+            .painter()
+            .layout_no_wrap(
+                size_label.into(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                ui.visuals().text_color(),
+            )
+            .size()
+            .x;
+        let fixed = label_width + 66. + 2. * gap;
+        let min_fields = fixed + 88.;
+        let full = workspace::ThumbnailZoom::toolbar_width(ui, false);
+        let compact = available < min_tabs + gap + min_fields + full + 2.;
+        let budget = available - gap - workspace::ThumbnailZoom::toolbar_width(ui, compact) - 2.;
+        // Keep the mode switch stable when changing modes. Below this width the
+        // preview button also appears, so allow the controls to wrap naturally.
+        let fields = if available >= 630. && budget >= min_tabs + min_fields {
+            budget
+        } else {
+            available - gap
+        };
+        let width = (fields - fixed - 142.).clamp(min_tabs, 294.).min(available);
+        let mut size_field = None;
+        let mut range_field = None;
+        let mut changed = workspace::segments(ui, &mut self.mode, &choices, egui::vec2(width, 28.));
+        let width: f32 = match self.mode {
             Mode::Manual => 124.,
-            Mode::Fixed => 278.,
+            Mode::Fixed => (fields - width).clamp(min_fields, fixed + 142.),
             Mode::Ranges => 190.,
         };
         ui.allocate_ui_with_layout(
-            egui::vec2(width, 28.),
+            egui::vec2(width.min(ui.max_rect().width()), 28.),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 workspace::reader_field_style(ui);
+                ui.visuals_mut().selection.stroke =
+                    egui::Stroke::new(1., workspace::Palette::new(ui.ctx()).secondary_label);
                 match self.mode {
                     Mode::Manual => {
                         if workspace::text_action(
@@ -172,41 +226,50 @@ impl Settings {
                         }
                     }
                     Mode::Fixed => {
-                        ui.label(tr("Pages per file", "每份页数"));
-                        changed |= field(ui, &mut self.size, 54., "1");
-                        changed |= field(ui, &mut self.range, 130., tr("All pages", "全部页码"));
+                        ui.label(size_label);
+                        size_field =
+                            Some(field(ui, &mut workspace::Digits(&mut self.size), 66., ""));
+                        let width = ui.available_width().clamp(52., 142.);
+                        range_field = Some(field(
+                            ui,
+                            &mut self.range,
+                            width,
+                            tr("All pages", "全部页码"),
+                        ));
                     }
                     Mode::Ranges => {
-                        changed |= field(ui, &mut self.ranges, 170., "1-3, 5");
+                        range_field = Some(field(ui, &mut self.ranges, 182., "1-3, 5"));
                     }
                 }
             },
         );
+        changed |= size_field
+            .iter()
+            .chain(range_field.iter())
+            .any(egui::Response::changed);
         if changed || self.plan.is_none() {
             self.plan = Some(self.build(count));
         }
-    }
-
-    pub fn hint(&self, ui: &mut egui::Ui, palette: &Palette) {
-        if let Some(Err(err)) = &self.plan {
-            ui.colored_label(palette.accent, err);
-            return;
+        if let Some(Err(error)) = &self.plan {
+            if let Some(size) = size_field.filter(|_| self.pages_per_file().is_none()) {
+                workspace::field_error(ui, &size, error);
+            } else if let Some(range) = range_field {
+                workspace::field_error(ui, &range, error);
+            }
+        } else if let Some(range) = range_field {
+            let hint = match self.mode {
+                Mode::Manual => return,
+                Mode::Fixed => tr(
+                    "Enter pages such as 1-3, 5. Leave blank for all pages.",
+                    "可填页码，如 1-3, 5。留空拆分全部页面。",
+                ),
+                Mode::Ranges => tr(
+                    "Separate groups with commas, e.g. 1-3, 5. Each group creates one PDF. Unlisted pages are skipped.",
+                    "用逗号分组，如 1-3, 5。每组一份 PDF，未列出的页不导出。",
+                ),
+            };
+            range.on_hover_text(hint);
         }
-        let hint = match self.mode {
-            Mode::Manual => tr(
-                "Click scissors after a page to add or remove a split.",
-                "点击页间剪刀可添加或取消分割线。",
-            ),
-            Mode::Fixed => tr(
-                "Optional page range, e.g. 1-6, 9. Leave blank for all pages.",
-                "可填页码，如 1-6, 9。留空拆分全部页面。",
-            ),
-            Mode::Ranges => tr(
-                "One PDF per range. Use 5 for page 5. Unlisted pages are skipped.",
-                "用逗号分组，如 1-3, 5。每组一份 PDF，未列出的页不导出。",
-            ),
-        };
-        workspace::toolbar_hint(ui, palette, hint);
     }
 
     pub fn caption(&self, page: u16) -> (String, bool) {
@@ -254,9 +317,9 @@ impl Settings {
                 .interact(rect, ui.id().with(("cut", page)), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(if active {
-                    tr("Remove split", "取消分割")
+                    tr("Click to remove this split", "点击取消此处分割线")
                 } else {
-                    tr("Split here", "在此拆分")
+                    tr("Click to split here", "点击在此添加分割线")
                 });
             hover = response.hovered() || response.has_focus();
             if response.clicked() {
@@ -324,21 +387,91 @@ impl Settings {
     }
 }
 
-fn field(ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str) -> bool {
+fn field(
+    ui: &mut egui::Ui,
+    text: &mut dyn egui::TextBuffer,
+    width: f32,
+    hint: &str,
+) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(text)
-            .desired_width(width)
-            .hint_text(crate::workspace::field_hint(ui, hint))
-            .margin(egui::Margin::symmetric(6, 4))
+            .desired_width(width - 6. - f32::from(workspace::ERROR_INSET))
+            .hint_text(workspace::field_hint(ui, hint))
+            .margin(egui::Margin {
+                right: workspace::ERROR_INSET,
+                ..egui::Margin::symmetric(6, 4)
+            })
             .min_size(egui::vec2(0., 28.))
             .vertical_align(egui::Align::Center),
     )
-    .changed()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numeric_input_rejects_letters_and_mixed_pastes() {
+        use egui::TextBuffer;
+        let mut value = "1".to_owned();
+        let mut digits = workspace::Digits(&mut value);
+        assert_eq!(digits.insert_text("a", 1), 0);
+        assert_eq!(digits.insert_text("1-3", 1), 0);
+        assert_eq!(digits.insert_text("0000", 1), 4);
+        assert_eq!(value, "10000");
+    }
+
+    #[test]
+    fn invalid_size_keeps_layout_and_warning_outside_text() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        let mut settings = Settings::new();
+        settings.mode = Mode::Fixed;
+        let mut baseline = None;
+        for (value, valid) in [
+            ("1", true),
+            ("10001", false),
+            ("", false),
+            ("0", false),
+            ("10000", true),
+        ] {
+            settings.size = value.into();
+            settings.plan = None;
+            let mut y = 0.;
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| settings.toolbar(ui, 5));
+                    y = ui.cursor().top();
+                });
+            });
+            assert_eq!(settings.plan.as_ref().unwrap().is_ok(), valid);
+            assert_eq!(y, *baseline.get_or_insert(y));
+            let warning = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.radius == 6. => Some(c),
+                _ => None,
+            });
+            assert_eq!(warning.is_none(), valid);
+            if let Some(warning) = warning {
+                let border = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Rect(r)
+                            if r.stroke.width == 1.5 && r.rect.contains(warning.center) =>
+                        {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(border.size(), egui::vec2(66., 28.));
+                assert!(
+                    warning.center.x - warning.radius
+                        >= border.right() - f32::from(workspace::ERROR_INSET)
+                );
+            }
+        }
+    }
+
     #[test]
     fn split_modes_preserve_groups_and_order() {
         let mut s = Settings::default();

@@ -6,7 +6,7 @@ pub(super) struct Grid {
     source: Option<PathBuf>,
     revision: Option<u64>,
     source_version: Option<pdf::SourceVersion>,
-    focused: u16,
+    pub(super) focused: u16,
     selected: BTreeSet<u16>,
     explicit_order: Option<Vec<u16>>,
     anchor: Option<u16>,
@@ -14,6 +14,7 @@ pub(super) struct Grid {
     range_error: Option<String>,
     zoom: workspace::ThumbnailZoom,
     delete: Option<u16>,
+    pub(super) confirm_reset: bool,
     pub(super) manual: bool,
     preview_modal: bool,
     worker: Option<reader_render::Worker>,
@@ -37,6 +38,7 @@ enum Operation {
     Delete(u16),
     Rotate(u16),
     Undo,
+    Reset,
     Save,
     SaveCopy,
     Extract,
@@ -46,7 +48,7 @@ enum Operation {
 
 impl Grid {
     pub(super) fn confirming(&self) -> bool {
-        self.delete.is_some() || self.preview_modal
+        self.confirm_reset || self.delete.is_some() || self.preview_modal
     }
 
     pub(super) fn suspend(&mut self) {
@@ -342,13 +344,22 @@ impl Reader<'_> {
             self.empty_pdf_tool(ui, ctx);
             return;
         };
-        let page = match self.workspace {
-            Tool::Organize => self.organize_grid.focused,
-            Tool::Split => self.split_grid.focused,
-            _ => self.extract_grid.focused,
-        };
-        if self.show_document_bar(ui, ctx, index, Some(page)) {
-            return;
+        if organize && self.organize_grid.confirm_reset {
+            let dialog = workspace::show_dialog(ctx, "reset-organize", |ui| {
+                ui.set_width(350.);
+                workspace::dialog_heading(ui, tr("Reset page edits?", "重置页面整理操作？"));
+                ui.label(tr("Undo the latest consecutive unsaved page edits. Earlier edits and the saved PDF will be kept.",
+                    "将撤销最近连续的未保存整理操作，保留之前的编辑和已保存的文件。"));
+                workspace::confirm_buttons(ui, tr("Reset", "重置"), true)
+            });
+            let (reset, cancel) = dialog.inner;
+            if cancel || dialog.dismissed {
+                self.organize_grid.confirm_reset = false;
+            } else if reset.clicked() {
+                self.organize_grid.confirm_reset = false;
+                self.reset_page_edits(ctx, index);
+                return;
+            }
         }
         workspace::page_grid_frame().show(ui, |ui| self.show_page_grid(ui, ctx, index));
     }
@@ -399,16 +410,36 @@ impl Reader<'_> {
             ui.spacing_mut().interact_size.y = 28.;
             ui.spacing_mut().item_spacing = egui::vec2(6., 5.);
             ui.visuals_mut().override_text_color = Some(palette.label);
-            ui.horizontal_wrapped(|ui| {
+            if ui.horizontal_wrapped(|ui| {
                 if let Some(settings) = split.as_deref_mut() {
                     settings.toolbar(ui,count);
                 } else if organize {
-                    if button(ui,tr("Insert pages", "插入页面"),false,true) { op = Some(Operation::Insert((grid.focused + 1).min(count))); }
-                    if button(ui,tr("Rotate 90°", "旋转 90°"),false,count > 0) { op = Some(Operation::Rotate(grid.focused)); }
-                    if button(ui,tr("Delete", "删除"),false,count > 1) { grid.delete = Some(grid.focused); }
-                    if button(ui,tr("Undo", "撤销"),false,undo)
+                    let labels = [
+                        tr("Insert pages", "插入页面"), tr("Rotate 90°", "旋转 90°"),
+                        tr("Delete", "删除"), tr("Undo", "撤销"),
+                        tr("Organize by page number…","按页码整理…"),
+                    ];
+                    let icons: [&[u8]; 5] = [
+                        toolbar_icon!("page-insert"), toolbar_icon!("rotate-cw"),
+                        toolbar_icon!("page-delete"), toolbar_icon!("undo-2"), toolbar_icon!("page-list"),
+                    ];
+                    let widths = labels.map(|label| workspace::text_action_width(ui, label, false) + 17.);
+                    let show_icons = width >= widths.iter().sum::<f32>() + 4. * ui.spacing().item_spacing.x
+                        + workspace::ThumbnailZoom::toolbar_width(ui, true);
+                    let mut action = |i: usize, enabled| {
+                        if !show_icons {
+                            return if i == 0 { workspace::accent_text_action(ui, labels[i]).clicked() }
+                            else { button(ui, labels[i], false, enabled) };
+                        }
+                        let style = if i == 0 { workspace::ActionStyle::Selected } else { workspace::ActionStyle::Normal };
+                        ui.add_enabled_ui(enabled, |ui| workspace::action(ui, icons[i], labels[i], egui::vec2(widths[i],28.), style)).inner.clicked()
+                    };
+                    if action(0,true) { op = Some(Operation::Insert((grid.focused + 1).min(count))); }
+                    if action(1,count > 0) { op = Some(Operation::Rotate(grid.focused)); }
+                    if action(2,count > 1) { grid.delete = Some(grid.focused); }
+                    if action(3,undo)
                         || (interactive && undo && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))) { op = Some(Operation::Undo); }
-                    if button(ui,tr("Organize by page number…","按页码整理…"),false,true) { op = Some(Operation::Manual); }
+                    if action(4,true) { op = Some(Operation::Manual); }
                 } else {
                     if button(ui,tr("Select all", "全选"),false,count > 0) {
                         grid.explicit_order = None;
@@ -420,26 +451,43 @@ impl Reader<'_> {
                         grid.explicit_order = None;
                         grid.selected.clear(); grid.anchor = None; grid.sync_range();
                     }
-                    ui.label(tr("Page range", "页码范围"));
-                    if ui.scope(|ui| {
+                    let label = tr("Page range", "页码范围");
+                    let label_width = ui.painter().layout_no_wrap(label.into(), egui::TextStyle::Body.resolve(ui.style()), palette.label).size().x;
+                    let width = (label_width + ui.spacing().item_spacing.x + 148.).min(ui.max_rect().width());
+                    let field = ui.allocate_ui_with_layout(egui::vec2(width, 28.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(label);
                         workspace::reader_field_style(ui);
                         ui.add(egui::TextEdit::singleline(&mut grid.range)
-                            .desired_width(132.).min_size(egui::vec2(0., 28.))
+                            .desired_width(f32::INFINITY).min_size(egui::vec2(0., 28.))
                             .font(egui::FontId::proportional(13.))
-                            .margin(egui::Margin::symmetric(8, 4))
+                            .margin(egui::Margin { right: workspace::ERROR_INSET, ..egui::Margin::symmetric(8, 4) })
                             .vertical_align(egui::Align::Center)
-                            .hint_text(crate::workspace::field_hint(ui, "2, 4–5, 8"))).changed()
-                    }).inner { grid.parse_range(count); }
+                            .hint_text(crate::workspace::field_hint(ui, "2, 4–5, 8")))
+                    }).inner;
+                    if field.changed() { grid.parse_range(count); }
+                    if let Some(error) = &grid.range_error { workspace::field_error(ui, &field, error); }
                 }
                 if !show_side && button(ui,tr("Preview","预览"),false,count > 0) {
                     grid.preview_modal = true;
                 }
-                grid.zoom.show(ui);
-            });
-            if let Some(settings) = split.as_deref() { settings.hint(ui,&palette); }
-            if let Some(error) = &grid.range_error { ui.colored_label(palette.accent,error); }
+                let changed = if let Some(settings) = split.as_deref() {
+                        settings.changed()
+                    } else if organize {
+                        open.organize_base.is_some()
+                    } else {
+                        !grid.range.is_empty() || !grid.selected.is_empty()
+                    };
+                grid.zoom.toolbar_end(ui, changed)
+            }).inner {
+                if organize && open.organize_base.is_some() {
+                    grid.confirm_reset = true;
+                } else {
+                    op = Some(Operation::Reset);
+                }
+                ctx.request_repaint();
+            }
             if let Some(error) = &grid.render_error { ui.colored_label(palette.accent,error); }
-            ui.separator();
+            workspace::grid_toolbar_separator(ui);
             let preview_width = if show_side { (width * 0.26).clamp(174.,300.) } else { 0. };
             let height = footer.body_height(ui);
             let gap = ui.spacing().item_spacing.x;
@@ -447,6 +495,7 @@ impl Reader<'_> {
                 let grid_width = (width - preview_width - if show_side { gap } else { 0. }).max(60.);
                 ui.allocate_ui_with_layout(egui::vec2(grid_width,height), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(grid_width);
+                    workspace::thumbnail_background(ui, &palette);
                     let area = ui.max_rect();
                     let grid_id = ui.id().with(self.workspace).with(&open.path);
                     #[cfg(test)]
@@ -639,6 +688,10 @@ impl Reader<'_> {
         }
         if let Some(op) = op {
             let result = match op {
+                Operation::Reset => {
+                    self.reset_tool_settings();
+                    return;
+                }
                 Operation::Manual => {
                     grid.manual = true;
                     grid.suspend();
@@ -833,6 +886,10 @@ mod interaction_tests {
                 ..Default::default()
             },
             |ctx| {
+                reader.show_workspace_header(ctx, &Palette::new(ctx));
+                if reader.workspace == Tool::Reader {
+                    return;
+                }
                 egui::CentralPanel::default().show(ctx, |ui| {
                     if reader.workspace == Tool::Merge {
                         reader.show_merge_workspace(ui, ctx)
@@ -886,25 +943,43 @@ mod interaction_tests {
 
     fn click_clear(reader: &mut Reader<'_>, ctx: &egui::Context) {
         let none = egui::Modifiers::NONE;
-        let output = frame(reader, ctx, vec![], none);
-        let center = |label: &str| {
-            output
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == label => {
-                        Some(t.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .expect("file action")
-        };
-        let clear = center(tr("Clear", "清空"));
-        if reader.workspace == Tool::Extract {
-            let replace = center(tr("Replace PDF…", "更换 PDF…"));
-            assert!(clear.x < replace.x && (clear.y - replace.y).abs() < 2.);
+        if reader.workspace == Tool::Merge {
+            frame(reader, ctx, vec![], none);
+            let output = frame(reader, ctx, vec![], none);
+            let button = button_rect(&output, tr("Remove selected", "移除所选"), 28.);
+            click(
+                reader,
+                ctx,
+                button.right_center() - egui::vec2(14., 0.),
+                none,
+            );
+            click_action(reader, ctx, tr("Remove all", "移除全部"));
+        } else {
+            frame(reader, ctx, vec![], none);
+            frame(reader, ctx, vec![], none);
+            let close = ctx
+                .read_response(workspace::source_close_id())
+                .expect("source close button");
+            click(reader, ctx, close.rect.center(), none);
         }
-        click(reader, ctx, clear, none);
+    }
+
+    fn click_action(reader: &mut Reader<'_>, ctx: &egui::Context, label: &str) {
+        let none = egui::Modifiers::NONE;
+        frame(reader, ctx, vec![], none);
+        frame(reader, ctx, vec![], none);
+        let output = frame(reader, ctx, vec![], none);
+        let point = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing toolbar action {label}"));
+        click(reader, ctx, point, none);
     }
 
     #[test]
@@ -1026,7 +1101,18 @@ mod interaction_tests {
             Tool::Word,
         ] {
             reader.choose_workspace(tool);
-            reader.reset_workspace();
+            if tool == Tool::Watermark {
+                let output = frame(&mut reader, &ctx, vec![], none);
+                let replace = button_rect(&output, tr("Replace PDF…", "更换 PDF…"), 26.);
+                let back = button_rect(&output, tr("Back to Reader", "返回阅读器"), 26.);
+                let feedback = button_rect(&output, tr("Feedback", "反馈"), 26.);
+                assert_eq!(replace.y_range(), feedback.y_range());
+                assert_eq!(back.y_range(), feedback.y_range());
+                assert!(replace.right() < back.left() && back.right() < feedback.left());
+            }
+            click_clear(&mut reader, &ctx);
+            assert_eq!(reader.active, Some(0));
+            assert_eq!(reader.documents.len(), 1);
             reader.choose_workspace(tool);
             reader.choose_workspace(Tool::Reader);
             reader.choose_workspace(tool);
@@ -1072,6 +1158,43 @@ mod interaction_tests {
 
     #[test]
     #[ignore = "requires PDFium 7350"]
+    fn reset_is_inactive_at_defaults_and_keeps_the_source_and_other_drafts() {
+        use crate::compress_pdf::Level;
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current.pdf");
+        fixture(engine, &path, &[410., 520.]);
+        let ctx = test_context();
+        workspace::install_styles(&ctx);
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, path, None);
+        reader.choose_workspace(Tool::Pages);
+        let export = reader.batch_options.as_mut().unwrap();
+        export.custom_range = true;
+        export.range = "2".into();
+        reader.choose_workspace(Tool::Compress);
+        let reset = tr("Reset", "重置");
+        reader.error = Some("unchanged".into());
+        click_action(&mut reader, &ctx, reset);
+        assert_eq!(reader.error.as_deref(), Some("unchanged"));
+        reader.pdf_tool = Some(PdfTool::Compress(Level::Small));
+        click_action(&mut reader, &ctx, reset);
+        assert!(matches!(
+            reader.pdf_tool,
+            Some(PdfTool::Compress(Level::Balanced))
+        ));
+        assert!(reader.error.is_none());
+        assert_eq!(reader.source_index(), Some(0));
+        reader.choose_workspace(Tool::Pages);
+        assert_eq!(reader.batch_options.as_ref().unwrap().range, "2");
+        click_action(&mut reader, &ctx, reset);
+        let export = reader.batch_options.as_ref().unwrap();
+        assert!(!export.custom_range && export.range.is_empty());
+        assert_eq!(reader.source_index(), Some(0));
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
     fn clear_is_local_to_the_tool_tab_and_session() {
         let engine = pdf::test_engine();
         let dir = tempfile::tempdir().unwrap();
@@ -1084,7 +1207,7 @@ mod interaction_tests {
         reader.open(&ctx, a.clone(), None);
         for tool in [Tool::Compress, Tool::Merge] {
             reader.choose_workspace(tool);
-            reader.reset_workspace();
+            reader.clear_workspace();
             reader.choose_workspace(Tool::Reader);
         }
         reader.choose_workspace(Tool::Split);
@@ -1096,7 +1219,7 @@ mod interaction_tests {
         reader.choose_workspace(Tool::Merge);
         let second = reader.active_document().unwrap().path.clone();
         assert!(matches!(&reader.pdf_tool, Some(PdfTool::Merge {paths, ..}) if paths == &[second]));
-        reader.reset_workspace();
+        reader.clear_workspace();
         reader.choose_workspace(Tool::Reader);
         reader.activate(&ctx, Some(0));
         reader.choose_workspace(Tool::Merge);
@@ -1222,25 +1345,10 @@ mod interaction_tests {
         click(&mut r, &ctx, button, none);
         r.add_current_to_merge();
         assert_eq!(paths(&r), [a.clone(), b.clone()]);
-        let click_action = |reader: &mut Reader<'_>, label: &str| {
-            let output = frame(reader, &ctx, vec![], none);
-            let point = output
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == label => {
-                        Some(t.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .expect("merge toolbar action");
-            click(reader, &ctx, point, none);
-        };
-        click_action(&mut r, tr("Back to Reader", "返回阅读器"));
-        assert!(r.workspace == Tool::Reader);
+        r.choose_workspace(Tool::Reader);
         r.choose_workspace(Tool::Merge);
         assert_eq!(paths(&r), [a, b.clone()]);
-        click_action(&mut r, tr("Remove selected", "移除所选"));
+        click_action(&mut r, &ctx, tr("Remove selected", "移除所选"));
         assert_eq!(paths(&r), [b.clone()]);
         click_clear(&mut r, &ctx);
         assert!(paths(&r).is_empty());
@@ -1293,6 +1401,10 @@ mod interaction_tests {
             .unwrap();
         reader.job.take().unwrap().wait().unwrap();
         reader.pdf_tool = Some(tool);
+        click_action(&mut reader, &ctx, tr("Reset", "重置"));
+        assert!(
+            matches!(&reader.pdf_tool,Some(PdfTool::Merge{paths,..}) if paths==&[a.clone(),b.clone()])
+        );
         reader.choose_workspace(Tool::Reader);
         reader.open(&ctx, merged, None);
         reader.choose_workspace(Tool::Split);
@@ -1327,6 +1439,12 @@ mod interaction_tests {
             assert_eq!(actual, widths);
         }
         assert_eq!(original, std::fs::read(a).unwrap());
+        reader.pdf_tool = Some(tool);
+        click_action(&mut reader, &ctx, tr("Reset", "重置"));
+        assert_eq!(reader.source_index(), reader.active);
+        assert!(
+            matches!(&reader.pdf_tool, Some(PdfTool::Split(settings)) if settings.cuts.is_empty())
+        );
     }
 
     #[test]
@@ -1406,7 +1524,7 @@ mod interaction_tests {
             for size in [egui::vec2(380., 800.), egui::vec2(800., 900.)] {
                 for loaded in [true, false] {
                     if !loaded {
-                        reader.reset_workspace();
+                        reader.clear_workspace();
                     } else if tool == Tool::Office {
                         reader.office_source = Some(dir.path().join("document.docx"));
                     } else if let Some(PdfTool::Images { inputs, .. }) = &mut reader.pdf_tool {
@@ -1529,6 +1647,7 @@ mod interaction_tests {
             for size in [
                 egui::vec2(350., 350.),
                 egui::vec2(430., 370.),
+                egui::vec2(676., 550.),
                 egui::vec2(826., 650.),
             ] {
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
@@ -1550,6 +1669,7 @@ mod interaction_tests {
                             |ctx| {
                                 let margin = reader.workspace_margin();
                                 let palette = Palette::new(ctx);
+                                reader.show_workspace_header(ctx, &palette);
                                 egui::CentralPanel::default()
                                     .frame(palette.frame(palette.paper, margin, margin))
                                     .show(ctx, |ui| {
@@ -1572,50 +1692,147 @@ mod interaction_tests {
                         egui::Shape::Rect(r) if r.fill == color)
                         })
                     };
-                    let first_fill = palette.action_background;
-                    let toolbar = output
+                    let title = output
                         .shapes
                         .iter()
                         .find_map(|s| match &s.shape {
-                            egui::Shape::Rect(r) if r.fill == first_fill => Some(r.rect),
+                            egui::Shape::Text(t) if t.galley.text() == tool.label() => {
+                                Some(t.visual_bounding_rect())
+                            }
                             _ => None,
                         })
-                        .expect("reader button");
+                        .expect("tool title");
                     let inset = f32::from(workspace::TOOL_CONTENT_MARGIN);
-                    if tool == Tool::Merge {
-                        assert_eq!(toolbar.min, egui::pos2(13., 7.));
-                        let remove = output
+                    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Rect(r) if r.fill == palette.panel && r.rect.left() == inset
+                            && r.rect.width() > 200. && r.rect.height() > 60.
+                    )), "missing thumbnail background for {}", tool.label());
+                    let resets: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == tr("Reset", "重置") => {
+                                Some(t.visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(resets.len(), 1);
+                    let reset = button_rect(&output, tr("Reset", "重置"), 28.);
+                    assert_eq!(reset.width(), 72.);
+                    let zoom = output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == "100%" => {
+                                Some(t.visual_bounding_rect().center())
+                            }
+                            _ => None,
+                        })
+                        .expect("thumbnail zoom");
+                    assert!((reset.center().y - zoom.y).abs() < 4.);
+                    assert!((reset.left() - zoom.x - 71.).abs() < 3.);
+                    if tool != Tool::Merge {
+                        assert!(reset.top() > title.bottom());
+                    }
+                    let right_gap = screen.right() - inset - reset.right();
+                    assert!(
+                        right_gap >= -1.,
+                        "{} reset {reset:?} at {size:?}",
+                        tool.label()
+                    );
+                    let zoom_label = output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t)
+                                if t.galley.text() == tr("Thumbnails", "缩略图") =>
+                            {
+                                Some(t.pos.x)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(zoom.x - 53.);
+                    if tool == Tool::Split && size.x >= 676. && crate::localization::chinese_ui() {
+                        let mode = output
                             .shapes
                             .iter()
                             .find_map(|s| match &s.shape {
-                                egui::Shape::Text(t)
-                                    if t.galley.text() == tr("Remove selected", "移除所选") =>
-                                {
-                                    Some(t.visual_bounding_rect())
+                                egui::Shape::Text(t) if t.galley.text() == "按页数" => {
+                                    Some(t.visual_bounding_rect().center())
                                 }
                                 _ => None,
                             })
-                            .expect("selection action");
-                        assert!(remove.top() > toolbar.bottom());
+                            .unwrap();
+                        assert!(
+                            reset.y_range().contains(mode.y),
+                            "split toolbar wrapped at {size:?}"
+                        );
+                    }
+                    if size.x < 630. {
+                        let preview = button_rect(&output, tr("Preview", "预览"), 28.);
+                        let expected = if preview.y_range() == reset.y_range() {
+                            preview.right() + 18.
+                        } else {
+                            inset
+                        };
+                        assert!(
+                            (zoom_label - expected).abs() < 1.,
+                            "{} zoom at {zoom_label}, expected {expected}",
+                            tool.label()
+                        );
+                    }
+                    if tool == Tool::Merge {
+                        let add = button_rect(&output, tr("Add PDFs", "添加 PDF"), 28.);
+                        assert_eq!(add.min, egui::pos2(inset, 48.));
+
+                        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Rect(r) if r.rect == add && r.fill == palette.selected
+                                && r.stroke.color == palette.selected_border
+                        )));
+                        let remove = button_rect(&output, tr("Remove selected", "移除所选"), 28.);
+                        assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == tr("Remove all", "移除全部"))));
+                        if size.x > 700. {
+                            let settings =
+                                button_rect(&output, tr("Merge settings", "合并设置"), 28.);
+                            assert!((zoom_label - settings.right() - 18.).abs() < 1.);
+                            assert_eq!(add.y_range(), reset.y_range());
+                            assert_eq!(remove.y_range(), add.y_range());
+                            assert!(add.right() < remove.left());
+                        }
                     } else {
-                        let tab = output
+                        let badge = output
                             .shapes
                             .iter()
                             .find_map(|s| match &s.shape {
                                 egui::Shape::Rect(r)
-                                    if r.fill == palette.panel && r.rect.height() == 26. =>
+                                    if r.fill == palette.accent
+                                        && r.rect.size() == egui::vec2(21., 15.) =>
                                 {
                                     Some(r.rect)
                                 }
                                 _ => None,
                             })
-                            .expect("source document tab");
-                        assert_eq!(tab.min, egui::pos2(13., 7.));
+                            .expect("source PDF badge");
+                        assert!(badge.left() > title.right());
                         assert!(
-                            toolbar.left() >= tab.right()
-                                && toolbar.right() <= screen.right() - 13.
+                            (badge.center().y - title.center().y).abs() < 3.,
+                            "{badge:?} {title:?}"
                         );
-                        assert_eq!(toolbar.center().y, tab.center().y);
+                        if size.x > 700. {
+                            let replace =
+                                button_rect(&output, tr("Replace PDF…", "更换 PDF…"), 26.);
+                            let back =
+                                button_rect(&output, tr("Back to Reader", "返回阅读器"), 26.);
+                            let feedback = button_rect(&output, tr("Feedback", "反馈"), 26.);
+                            assert!(
+                                badge.right() < replace.left()
+                                    && replace.right() < back.left()
+                                    && back.right() < feedback.left()
+                            );
+                            assert_eq!(replace.y_range(), back.y_range());
+                            assert_eq!(back.y_range(), feedback.y_range());
+                        }
                     }
                     if tool == Tool::Organize {
                         assert!(has_fill(palette.selected));
@@ -1826,6 +2043,36 @@ mod interaction_tests {
         let reopened = pdf::Document::open(engine, &input, None).unwrap();
         assert_eq!(reopened.page_count(), 3);
         assert_eq!(reopened.page_size(1).unwrap().0, 800.);
+        assert!(reader.documents[0].organize_base.is_none());
+        let saved = reader.documents[0].revision;
+        reader
+            .apply_edit_at(&ctx, 0, pdf::Edit::DeletePage(0))
+            .unwrap();
+        reader
+            .apply_edit_at(&ctx, 0, pdf::Edit::RotateAt(0))
+            .unwrap();
+        let reset = tr("Reset", "重置");
+        for confirm in [false, true] {
+            click_action(&mut reader, &ctx, reset);
+            assert!(reader.organize_grid.confirm_reset);
+            frame(&mut reader, &ctx, vec![], none);
+            frame(&mut reader, &ctx, vec![], none);
+            let output = frame(&mut reader, &ctx, vec![], none);
+            let label = if confirm {
+                reset
+            } else {
+                tr("Cancel", "取消")
+            };
+            let button = button_rect(&output, label, workspace::DIALOG_BUTTON_HEIGHT);
+            click(&mut reader, &ctx, button.center(), none);
+            assert!(!reader.organize_grid.confirm_reset);
+            assert_eq!(
+                reader.documents[0].document.page_count(),
+                if confirm { 3 } else { 2 }
+            );
+        }
+        assert_eq!(reader.documents[0].revision, saved);
+        assert_eq!(width(&reader, 1), 800.);
     }
 
     #[test]

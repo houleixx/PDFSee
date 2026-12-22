@@ -572,7 +572,6 @@ impl Form {
             return None;
         }
         self.page = self.page.min(count - 1);
-        let palette = workspace::Palette::new(ui.ctx());
         let wide = ui.available_width() >= 600.0;
         let footer = workspace::ToolFooter::new(ui, 0);
         let body_height = footer.body_height(ui);
@@ -608,12 +607,6 @@ impl Form {
                                     .inner
                             },
                         );
-                        ui.painter().vline(
-                            settings.response.rect.right(),
-                            settings.response.rect.top()
-                                ..=settings.response.rect.top() + body_height,
-                            egui::Stroke::new(1.0, palette.rule),
-                        );
                         ui.allocate_ui_with_layout(
                             egui::vec2(available - left, 0.0),
                             egui::Layout::top_down(egui::Align::Min),
@@ -633,9 +626,12 @@ impl Form {
                     .inner
                 } else {
                     let result = egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(20, 14))
+                        .inner_margin(egui::Margin::symmetric(workspace::TOOL_CONTENT_MARGIN, 14))
                         .show(ui, |ui| {
-                            ui.set_width((available - 40.0).max(0.0));
+                            ui.set_width(
+                                (available - 2. * f32::from(workspace::TOOL_CONTENT_MARGIN))
+                                    .max(0.0),
+                            );
                             let result = self.settings(ui, current, count, text_rows);
                             ui.add_space(8.0);
                             if ui
@@ -676,7 +672,6 @@ impl Form {
             && (self.kind != WatermarkKind::Text || !self.draft_text_stamp);
         let status = match (&pages, stamp_error) {
             (_, Some(error)) => error.to_owned(),
-            (Err(error), _) => error.clone(),
             (Ok(pages), _) if self.scope == Scope::Custom => {
                 if chinese_ui() {
                     format!("应用于 {} 页", pages.len())
@@ -694,28 +689,6 @@ impl Form {
             }
             if copy {
                 action = Some(Action::SaveCopy);
-            }
-            if ui
-                .add(
-                    egui::Button::new(tr("Reset", "重置"))
-                        .frame(false)
-                        .min_size(egui::vec2(54.0, 34.0)),
-                )
-                .clicked()
-            {
-                self.style = Style::default();
-                self.kind = WatermarkKind::Text;
-                self.picture = None;
-                self.picture_size = 30;
-                self.picture_error = None;
-                if let Some(preview) = &mut self.preview {
-                    preview.marked = None;
-                }
-                self.angle = -28;
-                self.scope = Scope::All;
-                self.tiled = false;
-                self.range.clear();
-                self.page = current;
             }
         });
         if self.confirming {
@@ -751,6 +724,26 @@ impl Form {
         text_rows: usize,
     ) -> (Result<Vec<u16>, String>, Option<String>) {
         ui.spacing_mut().item_spacing.y = 4.0;
+        let defaults = Self::default();
+        let changed = self.style != defaults.style
+            || self.kind != defaults.kind
+            || self.picture.is_some()
+            || self.picture_error.is_some()
+            || self.picture_size != defaults.picture_size
+            || self.angle != defaults.angle
+            || self.scope != defaults.scope
+            || self.tiled != defaults.tiled
+            || !self.range.is_empty();
+        if workspace::settings_heading(ui, tr("Watermark settings", "水印设置"), changed) {
+            *self = Self {
+                source: self.source.take(),
+                source_revision: self.source_revision,
+                page: self.page,
+                show_preview: self.show_preview,
+                ..defaults
+            };
+            ui.ctx().request_repaint();
+        }
         let previous_kind = self.kind;
         let palette = workspace::Palette::new(ui.ctx());
         workspace::segments(
@@ -892,14 +885,20 @@ impl Form {
                 workspace::field_option(ui, &mut self.scope, scope, label(scope));
             }
         });
-        if self.scope == Scope::Custom {
+        let range_field = (self.scope == Scope::Custom).then(|| {
             ui.add_space(8.0);
             workspace::form_label(ui, tr("Page range", "页码范围"));
-            workspace::form_text(
+            workspace::form_input(
                 ui,
                 &mut self.range,
                 tr("For example: 1, 3-5", "例如 1, 3-5"),
-            );
+                false,
+                workspace::ERROR_INSET,
+            )
+        });
+        let pages = self.pages(current, count);
+        if let (Some(field), Err(message)) = (range_field, &pages) {
+            workspace::field_error(ui, &field, message);
         }
         let mut error = None;
         let draft_text_stamp = ui.input(|input| {
@@ -960,7 +959,7 @@ impl Form {
                 }
             }
         }
-        (self.pages(current, count), error)
+        (pages, error)
     }
 
     fn picture_field(&mut self, ui: &mut Ui) {
@@ -1183,7 +1182,10 @@ impl Form {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.add_space(((ui.available_width() - 183.0) * 0.5).max(0.0));
+                        const LABEL: f32 = 115.;
+                        const GAP: f32 = 6.;
+                        let width = LABEL + 2. * (PAGE_BUTTON_SIDE + GAP + 4.);
+                        ui.add_space(((ui.available_width() - width) * 0.5).max(0.0));
                         egui::Frame::new()
                             .fill(palette.rail)
                             .stroke(egui::Stroke::new(1.0, palette.rule))
@@ -1191,19 +1193,8 @@ impl Form {
                             .inner_margin(3)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if ui
-                                        .add_enabled(
-                                            self.page > 0,
-                                            workspace::outline_button(
-                                                "‹",
-                                                &palette,
-                                                egui::vec2(24.0, 26.0),
-                                            ),
-                                        )
-                                        .on_hover_text(tr("Previous page", "上一页"))
-                                        .clicked()
-                                    {
+                                    ui.spacing_mut().item_spacing.x = GAP;
+                                    if page_button(ui, &palette, false, self.page > 0) {
                                         self.page -= 1;
                                     }
                                     let mark = if pages.contains(&self.page)
@@ -1214,25 +1205,19 @@ impl Form {
                                         tr("No watermark", "无水印")
                                     };
                                     ui.add_sized(
-                                        [115.0, 28.0],
+                                        [LABEL, PAGE_BUTTON_SIDE],
                                         egui::Label::new(format!(
                                             "{} / {} · {mark}",
                                             self.page + 1,
                                             document.page_count(),
                                         )),
                                     );
-                                    if ui
-                                        .add_enabled(
-                                            self.page + 1 < document.page_count(),
-                                            workspace::outline_button(
-                                                "›",
-                                                &palette,
-                                                egui::vec2(24.0, 26.0),
-                                            ),
-                                        )
-                                        .on_hover_text(tr("Next page", "下一页"))
-                                        .clicked()
-                                    {
+                                    if page_button(
+                                        ui,
+                                        &palette,
+                                        true,
+                                        self.page + 1 < document.page_count(),
+                                    ) {
                                         self.page += 1;
                                     }
                                 });
@@ -1241,6 +1226,39 @@ impl Form {
                 });
             });
     }
+}
+
+const PAGE_BUTTON_SIDE: f32 = 28.;
+
+fn page_button(ui: &mut Ui, palette: &workspace::Palette, next: bool, enabled: bool) -> bool {
+    let label = if next {
+        tr("Next page", "下一页")
+    } else {
+        tr("Previous page", "上一页")
+    };
+    ui.add_enabled(enabled, |ui: &mut Ui| {
+        let response = ui.add(workspace::outline_button(
+            "",
+            palette,
+            Vec2::splat(PAGE_BUTTON_SIDE),
+        ));
+        let center = response.rect.center();
+        let dx = if next { 2. } else { -2. };
+        ui.painter().add(egui::Shape::line(
+            vec![
+                center + egui::vec2(-dx, -4.),
+                center + egui::vec2(dx, 0.),
+                center + egui::vec2(-dx, 4.),
+            ],
+            egui::Stroke::new(1.5, palette.label),
+        ));
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
+        });
+        response
+    })
+    .on_hover_text(label)
+    .clicked()
 }
 
 fn drag_preview(image: &RgbaImage) -> RgbaImage {

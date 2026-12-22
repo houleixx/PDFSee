@@ -27,7 +27,7 @@ use super::{
     reader_render::{self, Request as RenderRequest, Size as RenderSize},
     search::Search,
     selection::Selection,
-    workspace::{self, toolbar_icon, Palette, Tool},
+    workspace::{self, toolbar_icon, DocumentAction, Palette, Tool},
     zoom::Zoom,
 };
 use eframe::egui;
@@ -139,6 +139,7 @@ struct OpenDocument<'engine> {
     saved_revision: u64,
     next_revision: u64,
     undo: VecDeque<UndoEntry>,
+    organize_base: Option<UndoEntry>,
     page_tool: Option<editing::PageTool>,
     note_hits: HashMap<(u16, bool), Vec<pdf::NoteHit>>,
     note_drag: editing::NoteDrag,
@@ -154,7 +155,6 @@ struct PageNumberDialog {
     action: PageNumberAction,
     input: String,
     focus: bool,
-    invalid: bool,
 }
 
 impl PageNumberDialog {
@@ -163,7 +163,6 @@ impl PageNumberDialog {
             action,
             input: String::new(),
             focus: true,
-            invalid: false,
         }
     }
 }
@@ -534,6 +533,7 @@ enum PdfTool {
     Split(split::Settings),
     Images {
         inputs: Vec<PathBuf>,
+        order: InputOrder,
         paper: super::image_convert::Paper,
     },
 }
@@ -945,7 +945,7 @@ impl<'engine> Reader<'engine> {
             _ => self.drafts.remove(&tool),
         };
         match draft {
-            Some(ToolDraft::Cleared) => self.reset_workspace(),
+            Some(ToolDraft::Cleared) => self.clear_workspace(),
             Some(ToolDraft::Pdf(form, grid)) => {
                 self.pdf_tool = Some(form);
                 if let (Some(slot), Some(grid)) = (self.current_grid(), grid) {
@@ -994,7 +994,7 @@ impl<'engine> Reader<'engine> {
         self.restore_tool();
     }
 
-    fn reset_workspace(&mut self) {
+    fn clear_workspace(&mut self) {
         self.source_cleared = self.workspace.uses_pdf_source();
         if self.source_cleared {
             if let Some(i) = self.active {
@@ -1003,6 +1003,10 @@ impl<'engine> Reader<'engine> {
                     .insert(self.workspace, ToolDraft::Cleared);
             }
         }
+        self.reset_tool_settings();
+    }
+
+    fn reset_tool_settings(&mut self) {
         match self.workspace {
             Tool::Office => self.office_source = None,
             Tool::Organize => self.organize_grid = Default::default(),
@@ -1036,6 +1040,7 @@ impl<'engine> Reader<'engine> {
             Tool::Images => {
                 self.pdf_tool = Some(PdfTool::Images {
                     inputs: Vec::new(),
+                    order: Default::default(),
                     paper: super::image_convert::Paper::Original,
                 })
             }
@@ -1129,6 +1134,29 @@ impl<'engine> Reader<'engine> {
                 .edited(engine, open.password.as_deref(), open.page, edit)?;
         let page = edit.visible_page(open.page, open.document.page_count(), staged.page_count());
         let texture = load_texture(context, &staged, page).map_err(|error| error.to_string())?;
+        // Only a contiguous run of organizer edits can be reset. Never roll
+        // back a later annotation, reader edit or save in another workspace.
+        if self.workspace == Tool::Organize
+            && matches!(
+                edit,
+                pdf::Edit::MovePage(_)
+                    | pdf::Edit::DeletePage(_)
+                    | pdf::Edit::RotateAt(_)
+                    | pdf::Edit::InsertSized { .. }
+                    | pdf::Edit::InsertFiles { .. }
+            )
+        {
+            if open.organize_base.is_none() {
+                open.organize_base = Some(UndoEntry {
+                    snapshot: snapshot.try_clone()?,
+                    pages_changed: true,
+                    page: open.page,
+                    revision: open.revision,
+                });
+            }
+        } else {
+            open.organize_base = None;
+        }
         open.accept_edit(staged, snapshot, texture, page, edit.changes_pages());
         Ok(())
     }
@@ -1139,8 +1167,24 @@ impl<'engine> Reader<'engine> {
     }
 
     fn undo_edit_at(&mut self, context: &egui::Context, index: usize) {
+        self.restore_edit(context, index, false);
+    }
+
+    fn reset_page_edits(&mut self, context: &egui::Context, index: usize) {
+        self.restore_edit(context, index, true);
+        if self.documents[index].organize_base.is_none() {
+            self.reset_tool_settings();
+        }
+    }
+
+    fn restore_edit(&mut self, context: &egui::Context, index: usize, reset: bool) {
         let open = &mut self.documents[index];
-        let Some(entry) = open.undo.back_mut() else {
+        let entry = if reset {
+            open.organize_base.as_mut()
+        } else {
+            open.undo.back_mut()
+        };
+        let Some(entry) = entry else {
             return;
         };
         let Ok(engine) = self.engine else { return };
@@ -1168,7 +1212,18 @@ impl<'engine> Reader<'engine> {
                 open.scroll_to_page |= open.page != entry.page;
                 open.page = entry.page;
                 open.revision = entry.revision;
-                open.undo.pop_back();
+                if reset {
+                    open.undo.retain(|edit| edit.revision < open.revision);
+                } else {
+                    open.undo.pop_back();
+                }
+                if open
+                    .organize_base
+                    .as_ref()
+                    .is_some_and(|base| open.revision <= base.revision)
+                {
+                    open.organize_base = None;
+                }
                 open.clear_page_caches(pages_changed);
                 self.error = None;
             }
@@ -1184,6 +1239,7 @@ impl<'engine> Reader<'engine> {
                 .save_in_place(&open.path, open.source_version)
                 .map_err(|error| format!("{}: {error}", open.path.display()))?;
             open.saved_revision = open.revision;
+            open.organize_base = None;
             self.notify_success(tr("Saved", "已保存"));
         }
         Ok(())
@@ -1262,6 +1318,7 @@ impl<'engine> Reader<'engine> {
             .unwrap_or_else(|_| destination.clone());
         open.source_version = version;
         open.saved_revision = open.revision;
+        open.organize_base = None;
         if self.active == Some(index) {
             self.activate(context, Some(index));
         }
@@ -1410,7 +1467,7 @@ impl<'engine> Reader<'engine> {
     fn close_tab(&mut self, context: &egui::Context, index: usize) {
         // Do not turn a close into an implicit selection of the neighbouring PDF.
         if self.active == Some(index) && self.workspace.uses_pdf_source() {
-            self.reset_workspace();
+            self.clear_workspace();
         }
         self.documents.remove(index);
         let active = self.active.and_then(|active| {
@@ -1844,8 +1901,26 @@ impl<'engine> Reader<'engine> {
     }
 
     fn show_workspace_header(&mut self, context: &egui::Context, palette: &Palette) {
-        egui::TopBottomPanel::top("workspace-header")
-            .exact_height(51.0)
+        let page_source = self.source_index().filter(|&i| {
+            i < self.documents.len()
+                && match self.workspace {
+                    Tool::Organize => !self.organize_grid.manual,
+                    Tool::Split | Tool::Extract | Tool::Watermark => true,
+                    _ => false,
+                }
+        });
+        let merge_count = match &self.pdf_tool {
+            Some(PdfTool::Merge { paths, .. })
+                if self.workspace == Tool::Merge && !paths.is_empty() =>
+            {
+                Some(paths.len())
+            }
+            _ => None,
+        };
+        let compact = page_source.is_some() || merge_count.is_some();
+        let header = egui::TopBottomPanel::top("workspace-header")
+            .exact_height(if compact { 46. } else { 51. })
+            .show_separator_line(false)
             .frame(palette.frame(palette.paper, 12, 0))
             .show(context, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -1867,6 +1942,42 @@ impl<'engine> Reader<'engine> {
                         )
                         .truncate(),
                     );
+                    if compact {
+                        ui.label(
+                            egui::RichText::new("›")
+                                .size(18.)
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        if let Some(count) = merge_count {
+                            ui.weak(format!(
+                                "{count} {}",
+                                tr(if count == 1 { "PDF" } else { "PDFs" }, "份 PDF")
+                            ));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if workspace::header_action(
+                                ui,
+                                toolbar_icon!("message-square-text"),
+                                tr("Feedback", "反馈"),
+                                ui.available_width() < 420.,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                Self::open_feedback(context);
+                            }
+                            if let Some(index) = page_source {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 26.),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        self.show_document_bar(ui, context, index);
+                                    },
+                                );
+                            }
+                        });
+                        return;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let feedback = workspace::action(
                             ui,
@@ -1901,6 +2012,15 @@ impl<'engine> Reader<'engine> {
                     });
                 });
             });
+        if !compact {
+            let bounds = header.response.rect;
+            let inset = f32::from(workspace::TOOL_CONTENT_MARGIN);
+            context.layer_painter(header.response.layer_id).hline(
+                bounds.left() + inset..=bounds.right() - inset,
+                bounds.bottom() - 0.5,
+                egui::Stroke::new(1., palette.rule),
+            );
+        }
     }
 
     const TOOLBAR_TRAILING_BUTTONS: usize = 5;
@@ -2204,15 +2324,7 @@ impl<'engine> Reader<'engine> {
                                                 palette.secondary_label
                                             },
                                         );
-                                        for dy in [-4.0, 4.0] {
-                                            painter.line_segment(
-                                                [
-                                                    center + egui::vec2(-4.0, dy),
-                                                    center + egui::vec2(4.0, -dy),
-                                                ],
-                                                stroke,
-                                            );
-                                        }
+                                        workspace::paint_close(&painter, center, stroke);
                                         if choose.clicked() {
                                             select = Some(index);
                                         }
@@ -2462,7 +2574,7 @@ impl<'engine> Reader<'engine> {
                     password.request_focus();
                 }
                 ui.add_space(6.0);
-                Self::password_save_field(
+                let confirmation = Self::password_save_field(
                     ui,
                     tr("Confirm password", "确认密码"),
                     &mut dialog.confirmation,
@@ -2472,17 +2584,22 @@ impl<'engine> Reader<'engine> {
                 let invalid = dialog.password.len() > 127 || dialog.password.contains('\0');
                 let mismatch =
                     !dialog.confirmation.is_empty() && dialog.password != dialog.confirmation;
-                if invalid || mismatch {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        if invalid {
-                            tr(
-                                "Use a password no longer than 127 UTF-8 bytes.",
-                                "密码不能超过 127 个 UTF-8 字节。",
-                            )
-                        } else {
-                            tr("Passwords do not match.", "两次输入的密码不一致。")
-                        },
+                if invalid {
+                    workspace::field_error_with_suffix(
+                        ui,
+                        &password,
+                        tr(
+                            "Use a password no longer than 127 UTF-8 bytes.",
+                            "密码不能超过 127 个 UTF-8 字节。",
+                        ),
+                        28.,
+                    );
+                } else if mismatch {
+                    workspace::field_error_with_suffix(
+                        ui,
+                        &confirmation,
+                        tr("Passwords do not match.", "两次输入的密码不一致。"),
+                        28.,
                     );
                 }
                 valid =
@@ -2552,8 +2669,14 @@ impl<'engine> Reader<'engine> {
     ) -> egui::Response {
         let label = ui.label(label);
         let right = ui.available_rect_before_wrap().right();
-        let text =
-            workspace::form_input(ui, value, placeholder, !*visible, 34).labelled_by(label.id);
+        let text = workspace::form_input(
+            ui,
+            value,
+            placeholder,
+            !*visible,
+            28 + workspace::ERROR_INSET,
+        )
+        .labelled_by(label.id);
         let eye = egui::Rect::from_center_size(
             egui::pos2(right - 17.0, text.rect.center().y),
             egui::vec2(28.0, 27.0),
@@ -2759,21 +2882,22 @@ impl<'engine> Reader<'engine> {
             if !input.has_focus() && !input.lost_focus() {
                 input.request_focus();
             }
+            if input.changed() {
+                prompt.incorrect = false;
+            }
             if prompt.incorrect {
-                let color = if ui.visuals().dark_mode {
-                    egui::Color32::from_rgb(215, 150, 145)
-                } else {
-                    Palette::new(context).accent
-                };
-                ui.colored_label(
-                    color,
+                workspace::field_error(
+                    ui,
+                    &input,
                     tr("Incorrect password. Try again.", "密码错误，请重试。"),
                 );
             }
-            let (submit, cancel) = workspace::confirm_buttons(ui, tr("Unlock", "解锁"), true);
+            let (submit, cancel) =
+                workspace::confirm_buttons(ui, tr("Unlock", "解锁"), !prompt.incorrect);
             (
-                submit.clicked()
-                    || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))),
+                !prompt.incorrect
+                    && (submit.clicked()
+                        || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))),
                 cancel,
             )
         });
@@ -3400,26 +3524,23 @@ impl<'engine> Reader<'engine> {
                 ui.add_space(12.);
             }
             workspace::tool_intro(ui, tool);
-            if tool == Tool::Office {
+            let valid = if tool == Tool::Office {
                 self.show_office_tool(ui, context);
+                true
             } else if self.pdf_tool.is_some() {
-                ui.add_enabled_ui(self.modal_allowed(), |ui| self.show_pdf_tool(ui, context));
+                ui.add_enabled_ui(self.modal_allowed(), |ui| self.show_pdf_tool(ui, context))
+                    .inner
             } else {
-                self.show_batch_export(ui, context);
-            }
-            let ready = match tool {
-                Tool::Office => self.office_source.is_some(),
-                Tool::Images => {
-                    matches!(&self.pdf_tool, Some(PdfTool::Images {inputs, ..}) if !inputs.is_empty())
-                }
-                _ => {
-                    self.source_document().is_some()
-                        && !self
-                            .batch_options
-                            .as_ref()
-                            .is_some_and(|o| o.custom_range && o.range.trim().is_empty())
-                }
+                self.show_batch_export(ui, context)
             };
+            let ready = valid
+                && match tool {
+                    Tool::Office => self.office_source.is_some(),
+                    Tool::Images => {
+                        matches!(&self.pdf_tool, Some(PdfTool::Images {inputs, ..}) if !inputs.is_empty())
+                    }
+                    _ => self.source_document().is_some(),
+                };
             ui.add_space(15.);
             ui.horizontal(|ui| {
                 ui.spacing_mut().button_padding = egui::vec2(12., 6.);
@@ -3445,14 +3566,23 @@ impl<'engine> Reader<'engine> {
         }
     }
 
-    fn show_batch_export(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+    fn show_batch_export(&mut self, ui: &mut egui::Ui, context: &egui::Context) -> bool {
         self.tool_source(ui, context);
+        let count = self.source_document().map(|doc| doc.document.page_count());
         let Some(export) = self.batch_options.as_mut() else {
-            return;
+            return false;
         };
         let all = tr("All Pages", "全部页面");
         let custom = tr("Selected Pages", "指定页码");
-        workspace::form_label(ui, tr("Export Pages", "导出页面"));
+        if workspace::settings_heading(
+            ui,
+            tr("Export Pages", "导出页面"),
+            export.custom_range || !export.range.is_empty(),
+        ) {
+            export.custom_range = false;
+            export.range.clear();
+            self.error = None;
+        }
         let range_label = if export.custom_range { custom } else { all };
         workspace::form_combo(ui, "batch-range", range_label, |ui| {
             workspace::field_option(ui, &mut export.custom_range, false, all);
@@ -3461,7 +3591,7 @@ impl<'engine> Reader<'engine> {
         if export.custom_range {
             ui.add_space(12.0);
             workspace::form_label(ui, tr("Page Range", "页码范围"));
-            workspace::form_text(ui, &mut export.range, "1–3, 5");
+            let valid = range_input(ui, &mut export.range, "1–3, 5", count, true);
             workspace::form_hint(
                 ui,
                 tr(
@@ -3469,7 +3599,9 @@ impl<'engine> Reader<'engine> {
                     "输入单个页码或页码范围，每个页面只导出一次。",
                 ),
             );
+            return valid;
         }
+        true
     }
 
     fn choose_batch_output(&mut self) {
@@ -3748,19 +3880,8 @@ impl<'engine> Reader<'engine> {
             .and_then(|open| open.path.file_name())
             .map(|name| name.to_string_lossy().into_owned());
         if let Some(name) = name {
-            let clear = ui
-                .horizontal(|ui| {
-                    ui.label(tr("Source PDF:", "源 PDF："));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let clear = workspace::clear_button(ui, 28.).clicked();
-                        ui.add(egui::Label::new(name).truncate());
-                        clear
-                    })
-                    .inner
-                })
-                .inner;
-            if clear {
-                self.reset_workspace();
+            if workspace::form_source_removed(ui, &name) {
+                self.clear_workspace();
                 context.request_repaint();
                 return;
             }
@@ -3769,14 +3890,7 @@ impl<'engine> Reader<'engine> {
         }
     }
 
-    pub(super) fn show_document_bar(
-        &mut self,
-        ui: &mut egui::Ui,
-        context: &egui::Context,
-        index: usize,
-        page: Option<u16>,
-    ) -> bool {
-        use workspace::DocumentAction;
+    fn show_document_bar(&mut self, ui: &mut egui::Ui, context: &egui::Context, index: usize) {
         let path = &self.documents[index].path;
         let name = path
             .file_name()
@@ -3788,20 +3902,19 @@ impl<'engine> Reader<'engine> {
             })
             .inner;
         match action {
-            Some(DocumentAction::Clear) => self.reset_workspace(),
-            Some(DocumentAction::Close) => self.request_close_tab(context, index),
+            Some(DocumentAction::Remove) => self.clear_workspace(),
             Some(DocumentAction::Replace) => self.choose_document(),
             Some(DocumentAction::Back) => {
+                let page = self.current_grid().map(|grid| grid.focused);
                 self.activate(context, Some(index));
                 self.choose_workspace(Tool::Reader);
                 if let Some(page) = page {
                     self.change_page(context, page);
                 }
             }
-            None => return false,
+            None => return,
         }
         context.request_repaint();
-        true
     }
 
     fn show_watermark_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
@@ -3809,9 +3922,6 @@ impl<'engine> Reader<'engine> {
             self.empty_pdf_tool(ui, context);
             return;
         };
-        if self.show_document_bar(ui, context, index, None) {
-            return;
-        }
 
         let Some(mut form) = self.watermark.take() else {
             return;
@@ -3884,12 +3994,13 @@ impl<'engine> Reader<'engine> {
             open.accept_edit(staged, snapshot, texture, page, true);
             open.source_version = version;
             open.saved_revision = open.revision;
+            open.organize_base = None;
             self.notify_success(tr("Saved", "已保存"));
         }
         Ok(())
     }
 
-    fn show_pdf_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+    fn show_pdf_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) -> bool {
         if matches!(
             self.pdf_tool,
             Some(PdfTool::Compress(_) | PdfTool::ExportPages { .. })
@@ -3897,11 +4008,35 @@ impl<'engine> Reader<'engine> {
             self.tool_source(ui, context);
         }
         let Some(mut tool) = self.pdf_tool.take() else {
-            return;
+            return false;
         };
+        let mut valid = true;
         match &mut tool {
             PdfTool::ExportPages { range, rotation } => {
-                page_range_field(ui, range);
+                if workspace::settings_heading(
+                    ui,
+                    tr("Page range or new order", "页码范围或新顺序"),
+                    !range.is_empty() || *rotation != PdfPageRenderRotation::None,
+                ) {
+                    range.clear();
+                    *rotation = PdfPageRenderRotation::None;
+                    self.error = None;
+                }
+                let count = self.source_document().map(|doc| doc.document.page_count());
+                valid = range_input(
+                    ui,
+                    range,
+                    tr("e.g. 1-3, 5, 8-6", "例如 1-3, 5, 8-6"),
+                    count,
+                    false,
+                );
+                workspace::form_hint(
+                    ui,
+                    tr(
+                        "Leave blank to use all pages. Pages are exported in the order entered.",
+                        "留空使用全部页面。可按你输入的顺序导出。",
+                    ),
+                );
                 if self.workspace == Tool::Organize {
                     ui.add_space(12.0);
                     workspace::form_label(ui, tr("Clockwise Rotation", "顺时针旋转"));
@@ -3921,7 +4056,12 @@ impl<'engine> Reader<'engine> {
                 }
             }
             PdfTool::Compress(level) => {
-                workspace::form_label(ui, tr("Compression", "压缩方式"));
+                let default = super::compress_pdf::Level::Balanced;
+                if workspace::settings_heading(ui, tr("Compression", "压缩方式"), *level != default)
+                {
+                    *level = default;
+                    self.error = None;
+                }
                 workspace::form_combo(ui, "compression", level.label(), |ui| {
                     for mode in super::compress_pdf::Level::ALL {
                         workspace::field_option(ui, level, mode, mode.label());
@@ -3933,7 +4073,11 @@ impl<'engine> Reader<'engine> {
             PdfTool::Split(_) | PdfTool::Merge { .. } => {
                 unreachable!("handled by thumbnail workspaces")
             }
-            PdfTool::Images { inputs, paper } => {
+            PdfTool::Images {
+                inputs,
+                paper,
+                order,
+            } => {
                 let dropped = context.input_mut(|input| {
                     std::mem::take(&mut input.raw.dropped_files)
                         .into_iter()
@@ -3958,14 +4102,26 @@ impl<'engine> Reader<'engine> {
                         },
                     );
                 }
-                if !inputs.is_empty() && workspace::clear_button(ui, 28.).clicked() {
-                    self.reset_workspace();
-                    context.request_repaint();
-                    return;
+                if !inputs.is_empty() {
+                    ui.horizontal(|ui| {
+                        if workspace::remove_all_button(ui).clicked() {
+                            inputs.clear();
+                            *order = InputOrder::default();
+                        }
+                    });
                 }
-                file_order(ui, inputs);
+                file_order(ui, inputs, order);
                 ui.add_space(12.0);
-                workspace::form_label(ui, tr("Paper Size", "纸张尺寸"));
+                let default = super::image_convert::Paper::Original;
+                if workspace::settings_heading(
+                    ui,
+                    tr("Paper Size", "纸张尺寸"),
+                    *paper != default || order.changed(),
+                ) {
+                    order.restore(inputs);
+                    *paper = default;
+                    self.error = None;
+                }
                 let label = |size: super::image_convert::Paper| match size {
                     super::image_convert::Paper::Original => tr("Fit Images", "适合图片尺寸"),
                     _ => size.label(),
@@ -3978,6 +4134,7 @@ impl<'engine> Reader<'engine> {
             }
         }
         self.pdf_tool = Some(tool);
+        valid
     }
 
     fn choose_tool_output(&mut self) {
@@ -4135,7 +4292,7 @@ impl<'engine> Reader<'engine> {
                 )?);
                 Ok(())
             }
-            PdfTool::Images { inputs, paper } => {
+            PdfTool::Images { inputs, paper, .. } => {
                 self.job = Some(super::image_convert::start(
                     Arc::clone(engine),
                     inputs.clone(),
@@ -4552,58 +4709,58 @@ impl<'engine> Reader<'engine> {
             ui.set_width(318.0);
             workspace::dialog_heading(ui, title);
             ui.add_space(6.0);
-            let field = workspace::form_text(ui, &mut dialog.input, &format!("1–{count}"));
+            let field = workspace::form_input(
+                ui,
+                &mut workspace::Digits(&mut dialog.input),
+                &format!("1–{count}"),
+                false,
+                workspace::ERROR_INSET,
+            );
             if std::mem::take(&mut dialog.focus) {
                 field.request_focus();
             }
             if field.changed() {
-                dialog.invalid = false;
                 self.error = None;
             }
-            if dialog.invalid {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    tr("Enter a valid page number.", "请输入有效的页码。"),
-                );
-            }
-            let (submit, cancel) = workspace::confirm_buttons(ui, command, true);
-            (
-                submit.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)),
-                cancel,
-            )
-        });
-        let (submitted, cancel) = card.inner;
-        let visible = !cancel && !card.dismissed;
-        if submitted && visible {
             let target = dialog
                 .input
-                .trim()
                 .parse::<u16>()
                 .ok()
-                .filter(|page| (1..=count).contains(page))
-                .map(|page| page - 1);
-            if let Some(target) = target {
-                self.error = match dialog.action {
-                    PageNumberAction::Jump => {
-                        self.change_page(context, target);
-                        return;
-                    }
-                    PageNumberAction::Move if current != target => self
-                        .apply_edit(
-                            context,
-                            pdf::Edit::MovePage(super::page_order::PageMove {
-                                from: current,
-                                to: target,
-                            }),
-                        )
-                        .err(),
-                    PageNumberAction::Move => None,
+                .filter(|n| (1..=count).contains(n));
+            if !dialog.input.is_empty() && target.is_none() {
+                let error = if super::localization::chinese_ui() {
+                    format!("请输入 1 至 {count} 之间的页码。")
+                } else {
+                    format!("Enter a page number from 1 to {count}.")
                 };
-                if self.error.is_none() {
+                workspace::field_error(ui, &field, &error);
+            }
+            let (submit, cancel) = workspace::confirm_buttons(ui, command, target.is_some());
+            let submitted = submit.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+            (target.filter(|_| submitted), cancel)
+        });
+        let (target, cancel) = card.inner;
+        let visible = !cancel && !card.dismissed;
+        if let Some(page) = target.filter(|_| visible) {
+            let target = page - 1;
+            self.error = match dialog.action {
+                PageNumberAction::Jump => {
+                    self.change_page(context, target);
                     return;
                 }
-            } else {
-                dialog.invalid = true;
+                PageNumberAction::Move if current != target => self
+                    .apply_edit(
+                        context,
+                        pdf::Edit::MovePage(super::page_order::PageMove {
+                            from: current,
+                            to: target,
+                        }),
+                    )
+                    .err(),
+                PageNumberAction::Move => None,
+            };
+            if self.error.is_none() {
+                return;
             }
             dialog.focus = true;
         }
@@ -5880,19 +6037,88 @@ fn drop_tool_input(
     })
 }
 
-fn page_range_field(ui: &mut egui::Ui, range: &mut String) {
-    workspace::form_label(ui, tr("Page range or new order", "页码范围或新顺序"));
-    workspace::form_text(ui, range, tr("e.g. 1-3, 5, 8-6", "例如 1-3, 5, 8-6"));
-    workspace::form_hint(
-        ui,
-        tr(
-            "Leave blank to use all pages. Pages are exported in the order entered.",
-            "留空使用全部页面。可按你输入的顺序导出。",
-        ),
-    );
+fn range_input(
+    ui: &mut egui::Ui,
+    range: &mut String,
+    hint: &str,
+    count: Option<u16>,
+    required: bool,
+) -> bool {
+    let field = workspace::form_input(ui, range, hint, false, workspace::ERROR_INSET);
+    if range.trim().is_empty() {
+        if required && count.is_some() {
+            workspace::field_error(ui, &field, tr("Enter a page range.", "请输入页码范围。"));
+        }
+        return !required;
+    }
+    if let Some(count) = count {
+        if let Err(error) = pdfsee::pages::parse(range, usize::from(count)) {
+            workspace::field_error(ui, &field, &error);
+            return false;
+        }
+    }
+    true
 }
 
-fn file_order(ui: &mut egui::Ui, inputs: &mut Vec<PathBuf>) {
+// Track input positions, not paths. The same image may appear more than once.
+// Newly appended files already follow the reordered prefix in input order.
+#[derive(Default)]
+struct InputOrder(Vec<usize>);
+
+impl InputOrder {
+    fn changed(&self) -> bool {
+        self.0.iter().enumerate().any(|(index, &pos)| index != pos)
+    }
+
+    fn move_file(&mut self, files: &mut [PathBuf], from: usize, to: usize) {
+        self.0.extend(self.0.len()..files.len());
+        if to > from {
+            files[from..=to].rotate_left(1);
+            self.0[from..=to].rotate_left(1);
+        } else {
+            files[to..=from].rotate_right(1);
+            self.0[to..=from].rotate_right(1);
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        if index < self.0.len() {
+            let removed = self.0.remove(index);
+            for pos in &mut self.0 {
+                if *pos > removed {
+                    *pos -= 1;
+                }
+            }
+        }
+    }
+
+    fn restore(&mut self, files: &mut [PathBuf]) {
+        for i in 0..self.0.len() {
+            while self.0[i] != i {
+                let dest = self.0[i];
+                files.swap(i, dest);
+                self.0.swap(i, dest);
+            }
+        }
+        self.0.clear();
+    }
+}
+
+#[test]
+fn reset_order_keeps_duplicate_inputs_and_respects_removals() {
+    let mut files = vec!["a".into(), "b".into(), "a".into(), "c".into()];
+    let mut order = InputOrder::default();
+    order.move_file(&mut files, 3, 0);
+    order.remove(1);
+    files.remove(1);
+    files.push("d".into());
+    order.move_file(&mut files, 0, 3);
+    files.push("e".into());
+    order.restore(&mut files);
+    assert_eq!(files, ["b", "a", "c", "d", "e"].map(PathBuf::from));
+}
+
+fn file_order(ui: &mut egui::Ui, inputs: &mut Vec<PathBuf>, order: &mut InputOrder) {
     let mut swap = None;
     let mut remove = None;
     egui::ScrollArea::vertical()
@@ -5919,9 +6145,10 @@ fn file_order(ui: &mut egui::Ui, inputs: &mut Vec<PathBuf>) {
             }
         });
     if let Some(index) = remove {
+        order.remove(index);
         inputs.remove(index);
     } else if let Some((first, second)) = swap {
-        inputs.swap(first, second);
+        order.move_file(inputs, first, second);
     }
 }
 
@@ -6524,7 +6751,7 @@ fn tool_drafts_survive_switching_and_clear_independently() {
         matches!(&reader.pdf_tool, Some(PdfTool::Merge { paths, passwords, options })
         if *paths == files && passwords[&files[0]] == "test" && options.bookmarks == Bookmarks::Group && options.contents == Contents::Title)
     );
-    reader.reset_workspace();
+    reader.clear_workspace();
     reader.open_images_tool(vec!["a.png".into()]);
     assert!(
         matches!(&reader.pdf_tool, Some(PdfTool::Images {inputs, ..}) if *inputs == [PathBuf::from("b.png"), PathBuf::from("a.png")])
@@ -6557,7 +6784,14 @@ fn tool_header_keeps_feedback_and_leaves_clear_to_file_controls() {
     let mut reader = Reader::new(Ok(pdf::test_engine()), VecDeque::new(), None, &ctx);
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         ctx.set_theme(theme);
-        for tool in [Tool::Extract, Tool::Organize, Tool::Watermark, Tool::Split] {
+        for tool in [
+            Tool::Word,
+            Tool::Extract,
+            Tool::Organize,
+            Tool::Watermark,
+            Tool::Split,
+            Tool::Merge,
+        ] {
             reader.choose_workspace(tool);
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -6570,6 +6804,12 @@ fn tool_header_keeps_feedback_and_leaves_clear_to_file_controls() {
                 reader.show_workspace_header(ctx, &Palette::new(ctx))
             });
             let palette = Palette::new(&ctx);
+            let inset = f32::from(workspace::TOOL_CONTENT_MARGIN);
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::LineSegment { points, stroke } if stroke.color == palette.rule
+                    && points[0].x == inset && points[1].x == 430. - inset
+                    && points[0].y == points[1].y
+            )));
             let buttons: Vec<_> = output
                 .shapes
                 .iter()
@@ -6591,6 +6831,7 @@ fn tool_header_keeps_feedback_and_leaves_clear_to_file_controls() {
                     .iter()
                     .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
             };
+            assert!(!has_label(tr("Back to Reader", "返回阅读器")));
             assert!(has_label(tr("Feedback", "反馈")));
             assert!(!has_label(tr("Clear", "清空")));
         }
@@ -6622,7 +6863,7 @@ fn keeps_the_watermark_form_between_workspace_switches() {
 #[cfg(test)]
 #[test]
 #[ignore = "requires the PDFium 7350 shared library"]
-fn watermark_document_tab_closes_to_the_empty_state_and_accepts_another_pdf() {
+fn removing_watermark_source_keeps_both_reader_tabs_and_allows_reuse() {
     let engine = pdf::test_engine();
     let directory = tempfile::tempdir().unwrap();
     let first = directory.path().join("first.pdf");
@@ -6659,6 +6900,7 @@ fn watermark_document_tab_closes_to_the_empty_state_and_accepts_another_pdf() {
                 ..Default::default()
             },
             |context| {
+                reader.show_workspace_header(context, &Palette::new(context));
                 egui::CentralPanel::default().show(context, |ui| {
                     reader.show_watermark_tool(ui, context);
                 });
@@ -6666,17 +6908,12 @@ fn watermark_document_tab_closes_to_the_empty_state_and_accepts_another_pdf() {
         )
     };
     let _ = draw(Vec::new());
-    let frame = draw(Vec::new());
-    let close = frame
-        .shapes
-        .iter()
-        .find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.job.text == "×" => {
-                Some(text.pos + text.galley.size() * 0.5)
-            }
-            _ => None,
-        })
-        .expect("the watermark source has a close button");
+    let _ = draw(Vec::new());
+    let close = context
+        .read_response(workspace::source_close_id())
+        .expect("the watermark source has a close button")
+        .rect
+        .center();
     let pointer = |pressed| egui::Event::PointerButton {
         pos: close,
         button: egui::PointerButton::Primary,
@@ -6691,8 +6928,10 @@ fn watermark_document_tab_closes_to_the_empty_state_and_accepts_another_pdf() {
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text == empty_label
     )));
     assert!(reader.source_index().is_none());
-    assert_eq!(reader.documents.len(), 1);
+    assert_eq!(reader.documents.len(), 2);
+    assert_eq!(reader.active, Some(1));
     reader.open(&context, second.clone(), None);
+    assert_eq!(reader.documents.len(), 2);
     assert!(reader.workspace == Tool::Watermark);
     assert!(reader.source_index().is_some());
     assert_eq!(

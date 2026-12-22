@@ -114,6 +114,7 @@ impl Worker {
 
 #[derive(Default)]
 pub(super) struct MergeGrid {
+    original_order: InputOrder,
     selected: usize,
     page: u16,
     zoom: workspace::ThumbnailZoom,
@@ -399,17 +400,19 @@ impl MergeGrid {
                                 }
                             }
                         });
-                        response.on_hover_text(path.display().to_string());
+                        response.on_hover_ui(|ui| {
+                            ui.label(path.display().to_string());
+                            ui.weak(tr(
+                                "Drag thumbnails to reorder. Drop PDFs here to add more.",
+                                "拖动缩略图排序，拖入 PDF 可继续添加。",
+                            ));
+                        });
                     }
                 }
             });
         if let Some((from, gap)) = reorder.filter(|(from, _)| *from < paths.len()) {
             let to = gap - usize::from(from < gap);
-            if to > from {
-                paths[from..=to].rotate_left(1);
-            } else {
-                paths[to..=from].rotate_right(1);
-            }
+            self.original_order.move_file(paths, from, to);
             self.selected = to;
         }
     }
@@ -582,14 +585,15 @@ impl MergeGrid {
                             )
                             .on_hover_text(path.display().to_string());
                             let value = draft.passwords.entry(path.clone()).or_default();
-                            workspace::form_password(
+                            let field = workspace::form_password(
                                 ui,
                                 value,
                                 tr("Enter source password", "输入源文件的打开密码"),
                             );
                             if !value.is_empty() && passwords.get(path) == Some(value) {
-                                ui.colored_label(
-                                    Palette::new(ctx).accent,
+                                workspace::field_error(
+                                    ui,
+                                    &field,
                                     tr("Incorrect password.", "密码错误，请重新输入。"),
                                 );
                                 ready = false;
@@ -615,28 +619,28 @@ impl MergeGrid {
                     if let Some(password) = &mut draft.options.output_password {
                         ui.add_space(8.);
                         workspace::form_label(ui, tr("Output PDF password", "输出 PDF 密码"));
-                        workspace::form_password(
+                        let first = workspace::form_password(
                             ui,
                             password,
                             tr("Enter a new password", "输入新密码"),
                         );
                         ui.add_space(8.);
                         workspace::form_label(ui, tr("Confirm password", "确认密码"));
-                        workspace::form_password(
+                        let second = workspace::form_password(
                             ui,
                             &mut draft.confirmation,
                             tr("Enter the password again", "再次输入新密码"),
                         );
+                        let invalid_password = crate::merge_pdf::password_error(password).is_some();
+                        let show_error = !password.is_empty() || !draft.confirmation.is_empty();
                         if let Some(error) = draft.output_error() {
                             ready = false;
-                            if !draft.confirmation.is_empty()
-                                || draft
-                                    .options
-                                    .output_password
-                                    .as_ref()
-                                    .is_some_and(|p| p.len() > 127 || p.contains('\0'))
-                            {
-                                ui.colored_label(Palette::new(ctx).accent, error);
+                            if show_error && (invalid_password || !draft.confirmation.is_empty()) {
+                                workspace::field_error(
+                                    ui,
+                                    if invalid_password { &first } else { &second },
+                                    error,
+                                );
                             }
                         }
                     } else {
@@ -668,6 +672,90 @@ impl MergeGrid {
             ctx.request_repaint();
         }
     }
+}
+
+fn remove_actions(ui: &mut egui::Ui, p: &Palette) -> (bool, bool) {
+    let label = tr("Remove selected", "移除所选");
+    let width = workspace::text_action_width(ui, label, false);
+    let (rect, id) = ui.allocate_exact_size(egui::vec2(width + 28., 28.), egui::Sense::hover());
+    let mid = rect.left() + width;
+    let left = egui::Rect::from_min_max(rect.min, egui::pos2(mid, rect.bottom()));
+    let right = egui::Rect::from_min_max(egui::pos2(mid, rect.top()), rect.max);
+    let remove = ui.interact(left, id.id.with("remove"), egui::Sense::click());
+    let mut arrow = ui.interact(right, id.id.with("more"), egui::Sense::click());
+    let popup = id.id.with("remove-menu");
+    let more = tr("More removal options", "更多移除选项");
+    if arrow.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    let open = ui.memory(|m| m.is_popup_open(popup));
+    let (hover, press) = workspace::button_feedback(p.action_background, p.rail_hover, false);
+    for (response, title, active) in [(&remove, label, false), (&arrow, more, open)] {
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), title)
+        });
+        let fill = if response.is_pointer_button_down_on() {
+            press
+        } else if response.hovered() || active {
+            hover
+        } else {
+            p.action_background
+        };
+        ui.painter().with_clip_rect(response.rect).rect_filled(
+            rect,
+            workspace::BUTTON_CORNER_RADIUS,
+            fill,
+        );
+    }
+    let stroke = egui::Stroke::new(1., p.action_border);
+    ui.painter().rect_stroke(
+        rect,
+        workspace::BUTTON_CORNER_RADIUS,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().vline(mid, rect.y_range(), stroke);
+    ui.painter().text(
+        left.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        workspace::action_font(ui, false),
+        p.action_ink,
+    );
+    workspace::image(ui.ctx(), toolbar_icon!("chevron-down"), 14.)
+        .tint(p.action_ink)
+        .paint_at(
+            ui,
+            egui::Rect::from_center_size(right.center(), egui::Vec2::splat(14.)),
+        );
+    workspace::button_focus(ui, &remove, 4);
+    workspace::button_focus(ui, &arrow, 4);
+    let selected = remove
+        .on_hover_text(tr(
+            "Remove the selected PDF from this list",
+            "仅从合并列表中移除选中的 PDF",
+        ))
+        .clicked();
+    arrow.clone().on_hover_text(more);
+    // Anchor the menu to the whole button while only the arrow opens it.
+    arrow.rect = rect;
+    let all = egui::popup::popup_below_widget(
+        ui,
+        popup,
+        &arrow,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            menu_style::rows(ui);
+            ui.button(tr("Remove all", "移除全部"))
+                .on_hover_text(tr(
+                    "Keep reader tabs open",
+                    "仅移除合并列表中的全部 PDF，保留阅读器标签",
+                ))
+                .clicked()
+        },
+    )
+    .unwrap_or(false);
+    (selected, all)
 }
 
 fn append_pdfs(paths: &mut Vec<PathBuf>, files: impl IntoIterator<Item = PathBuf>) {
@@ -720,8 +808,8 @@ impl Reader<'_> {
         let grid = &mut self.merge_grid;
         let mut choose = false;
         let mut save = false;
-        let mut back = false;
         let mut clear = false;
+        let mut reset = false;
         let mut remove = false;
         let mut add_current = false;
         let can_use = current.is_some_and(|doc| !paths.contains(&doc.path));
@@ -743,23 +831,6 @@ impl Reader<'_> {
                 });
                 return;
             }
-            workspace::file_bar(ui, |ui| {
-                let compact = ui.available_width() < if can_use { 480. } else { 320. };
-                ui.horizontal_wrapped(|ui| {
-                    choose = ui
-                        .add(workspace::outline_button(
-                            tr("Add PDFs", "添加 PDF"),
-                            &p,
-                            egui::vec2(86., 26.),
-                        ))
-                        .clicked();
-                    if can_use {
-                        add_current = workspace::current_pdf_button(ui, enabled);
-                    }
-                    clear = workspace::clear_button(ui, 26.).clicked();
-                    back = workspace::reader_return(ui, compact);
-                });
-            });
             workspace::page_grid_frame().show(ui, |ui| {
                 grid.selected = grid.selected.min(paths.len() - 1);
                 let footer = workspace::ToolFooter::new(ui, workspace::TOOL_CONTENT_MARGIN);
@@ -773,26 +844,31 @@ impl Reader<'_> {
                 }
                 ui.spacing_mut().item_spacing = egui::vec2(6., 5.);
                 ui.spacing_mut().interact_size.y = 28.;
-                ui.horizontal_wrapped(|ui| {
-                    remove =
-                        workspace::text_action(ui, tr("Remove selected", "移除所选"), false, true)
-                            .on_hover_text(tr(
-                                "Remove the selected PDF from this list",
-                                "仅从合并列表中移除选中的 PDF",
-                            ))
-                            .clicked();
-                    if workspace::text_action(ui, tr("Merge settings", "合并设置"), false, true)
-                        .clicked()
-                    {
-                        grid.settings = Some(Settings::new(options, passwords));
-                    }
-                    if !wide
-                        && workspace::text_action(ui, tr("Preview", "预览"), false, true).clicked()
-                    {
-                        grid.preview_modal = true;
-                    }
-                    grid.zoom.show(ui);
-                });
+                reset = ui
+                    .horizontal_wrapped(|ui| {
+                        choose =
+                            workspace::accent_text_action(ui, tr("Add PDFs", "添加 PDF")).clicked();
+                        if can_use {
+                            add_current = workspace::current_pdf_button(ui, enabled);
+                        }
+                        (remove, clear) = remove_actions(ui, &p);
+                        if workspace::text_action(ui, tr("Merge settings", "合并设置"), false, true)
+                            .clicked()
+                        {
+                            grid.settings = Some(Settings::new(options, passwords));
+                        }
+                        if !wide
+                            && workspace::text_action(ui, tr("Preview", "预览"), false, true)
+                                .clicked()
+                        {
+                            grid.preview_modal = true;
+                        }
+                        let changed = grid.original_order.changed()
+                            || options.bookmarks != Bookmarks::Discard
+                            || options.contents != Contents::None;
+                        grid.zoom.toolbar_end(ui, changed)
+                    })
+                    .inner;
                 let failed = grid.covers.values().any(Result::is_err);
                 if let Some((path, error)) =
                     paths.iter().find_map(|path| match grid.covers.get(path) {
@@ -823,23 +899,14 @@ impl Reader<'_> {
                     .any(|doc| doc.dirty() && paths.contains(&doc.path))
                 {
                     ui.colored_label(
-                    p.accent,
-                    tr(
-                        "Merge uses saved files. Save your edits in the reader to include them.",
-                        "合并使用已保存的文件。若要包含未保存的更改，请先在阅读器中保存。",
-                    ),
-                );
-                } else {
-                    workspace::toolbar_hint(
-                        ui,
-                        &p,
+                        p.accent,
                         tr(
-                            "Drag files to reorder. Drop more PDFs here.",
-                            "拖动缩略图排序，拖入 PDF 可继续添加。",
+                            "Merge uses saved files. Save your edits in the reader to include them.",
+                            "合并使用已保存的文件。若要包含未保存的更改，请先在阅读器中保存。",
                         ),
                     );
                 }
-                ui.separator();
+                workspace::grid_toolbar_separator(ui);
                 let width = ui.available_width();
                 let preview_width = (width * 0.26).clamp(174., 300.);
                 let height = footer.body_height(ui);
@@ -854,6 +921,7 @@ impl Reader<'_> {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.set_width(grid_width);
+                            workspace::thumbnail_background(ui, &p);
                             menu_style::popup(ctx, || grid.file_grid(ui, paths, height, &p));
                         },
                     );
@@ -916,11 +984,24 @@ impl Reader<'_> {
             }
         }
         if clear {
-            self.reset_workspace();
+            self.clear_workspace();
+            ctx.request_repaint();
+            return;
+        }
+        if reset {
+            grid.original_order.restore(paths);
+            *grid = MergeGrid::default();
+            *options = Options {
+                bookmarks: Bookmarks::Discard,
+                output_password: options.output_password.take(),
+                ..Default::default()
+            };
+            self.error = None;
             ctx.request_repaint();
             return;
         }
         if remove {
+            grid.original_order.remove(grid.selected);
             let removed = paths.remove(grid.selected);
             if !paths.contains(&removed) {
                 passwords.remove(&removed);
@@ -941,11 +1022,6 @@ impl Reader<'_> {
         }
         if paths.len() != previous_count || remove {
             ctx.request_repaint();
-        }
-        if back {
-            self.choose_workspace(Tool::Reader);
-            ctx.request_repaint();
-            return;
         }
         if add_current {
             self.add_current_to_merge();
