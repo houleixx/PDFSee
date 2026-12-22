@@ -1,0 +1,32 @@
+name: PDFSee PR 4 desktop tests
+
+on:
+  push:
+    branches: [dot/pdfsee-cross-platform-check]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop-tests:
+    name: ${{ matrix.runner }} desktop smoke tests
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Run PDFium and egui desktop tests
+        env:
+          RUSTUP_TOOLCHAIN: '1.89.0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: python scripts/desktop-smoke.py "${{ runner.temp }}/pdfsee-smoke"
