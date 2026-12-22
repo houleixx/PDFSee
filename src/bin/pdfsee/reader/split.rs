@@ -35,6 +35,11 @@ enum Output {
     Multiple,
 }
 
+fn mode_switch_width(available: f32, preferred: f32, min_tabs: f32) -> f32 {
+    // A wide system font can require more than the usual 294 pt for the labels.
+    preferred.min(294.).max(min_tabs).min(available)
+}
+
 impl Settings {
     pub fn new() -> Self {
         Self {
@@ -195,7 +200,7 @@ impl Settings {
         } else {
             available - gap
         };
-        let width = (fields - fixed - 142.).clamp(min_tabs, 294.).min(available);
+        let width = mode_switch_width(available, fields - fixed - 142., min_tabs);
         let mut size_field = None;
         let mut range_field = None;
         let mut changed = workspace::segments(ui, &mut self.mode, &choices, egui::vec2(width, 28.));
@@ -418,6 +423,15 @@ mod tests {
         assert_eq!(digits.insert_text("1-3", 1), 0);
         assert_eq!(digits.insert_text("0000", 1), 4);
         assert_eq!(value, "10000");
+    }
+
+    #[test]
+    fn mode_switch_accommodates_wide_linux_fonts() {
+        let wide = 311.15625;
+        assert_eq!(mode_switch_width(880., 420., wide), wide);
+        assert_eq!(mode_switch_width(880., 250., wide), wide);
+        assert_eq!(mode_switch_width(280., 250., wide), 280.);
+        assert_eq!(mode_switch_width(880., 420., 200.), 294.);
     }
 
     #[test]
