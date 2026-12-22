@@ -1,0 +1,430 @@
+name: Publish PDFSee v1.1.26
+
+on:
+  push:
+    branches: ['dot/pdfsee-publish-1.1.26']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-installers-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: '1.89.0'
+  PDFSEE_UPDATE_REPOSITORY: ${{ github.repository }}
+
+jobs:
+  macos:
+    name: macOS universal DMG
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      NOTARIZE: 'true'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '2dfdf758bf2db843ebfb33917424ee80e5fb1145'
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" x86_64-apple-darwin aarch64-apple-darwin
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+          python3 -m pip install -r scripts/dmg-requirements.txt
+          echo "PDFSEE_DMGBUILD=$(command -v dmgbuild)" >> "$GITHUB_ENV"
+          if ! /usr/bin/arch -x86_64 /usr/bin/true; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          /usr/bin/arch -x86_64 /usr/bin/true
+      - name: Test desktop and rendering
+        run: python3 scripts/desktop-smoke.py "${{ runner.temp }}/pdfsee-smoke"
+      - name: Import Developer ID into a temporary keychain
+        if: env.NOTARIZE == 'true'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in MACOS_CERTIFICATE_BASE64 MACOS_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing secret $name"
+              exit 1
+            fi
+          done
+          umask 077
+          keychain="$RUNNER_TEMP/pdfsee-signing.keychain-db"
+          certificate="$RUNNER_TEMP/pdfsee-developer-id.p12"
+          trap 'rm -f "$certificate"' EXIT
+          printf '%s' "$MACOS_CERTIFICATE_BASE64" | base64 --decode > "$certificate"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$certificate" -P "$MACOS_CERTIFICATE_PASSWORD" -f pkcs12 \
+            -k "$keychain" -T /usr/bin/codesign
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain"
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application:/{print $2}')
+          if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo "::error::Expected exactly one valid Developer ID Application identity."
+            exit 1
+          fi
+          echo "PDFSEE_CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: Package and verify both macOS architectures
+        if: env.NOTARIZE != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/package-desktop.py --format dmg --universal \
+            --pdfium-archive "$RUNNER_TEMP/pdfsee-smoke/pdfium.tgz" \
+            --smoke-pdf "$RUNNER_TEMP/pdfsee-smoke/smoke.pdf"
+          cd dist
+          shasum -a 256 -c *.sha256
+      - name: Package, notarize and verify the distribution DMG
+        if: env.NOTARIZE == 'true'
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python3 scripts/package-desktop.py --format dmg --universal --notarize \
+            --pdfium-archive "$RUNNER_TEMP/pdfsee-smoke/pdfium.tgz" \
+            --smoke-pdf "$RUNNER_TEMP/pdfsee-smoke/smoke.pdf"
+          cd dist
+          shasum -a 256 -c *.sha256
+      - name: Upload verified DMG
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-universal-${{ env.NOTARIZE == 'true' && 'notarized' || 'local-signature' }}
+          path: dist/PDFSee-macos-*
+          if-no-files-found: error
+      - name: Remove signing keychain
+        if: always() && env.NOTARIZE == 'true'
+        shell: bash
+        run: |
+          keychain="$RUNNER_TEMP/pdfsee-signing.keychain-db"
+          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
+          rm -f "$RUNNER_TEMP/pdfsee-developer-id.p12"
+
+  windows:
+    name: Windows ${{ matrix.arch }} portable ZIP
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '2dfdf758bf2db843ebfb33917424ee80e5fb1145'
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install native Rust toolchain
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          $toolchain = "$env:RUST_VERSION-$env:RUST_TARGET"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+      - name: Test desktop and rendering
+        shell: pwsh
+        run: python scripts/desktop-smoke.py "$env:RUNNER_TEMP/pdfsee-smoke"
+      - name: Build and smoke-test the packaged application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'pdfsee-smoke'
+          python scripts/package-desktop.py --format zip --pdfium-archive "$work/pdfium.tgz" --smoke-pdf "$work/smoke.pdf"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/PDFSee-windows-*.zip*
+          if-no-files-found: error
+          compression-level: 0
+
+  windows_installer:
+    name: Windows ARM64 and x64 installer
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '2dfdf758bf2db843ebfb33917424ee80e5fb1145'
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-arm64
+          path: windows-zips
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-x64
+          path: windows-zips
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis --yes --no-progress
+      - name: Build the dual-architecture NSIS installer
+        shell: pwsh
+        run: python scripts/package-desktop.py --windows-universal windows-zips
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer
+          path: dist/PDFSee-windows-*-arm64-x64.exe*
+          if-no-files-found: error
+          compression-level: 0
+
+  windows_installer_smoke:
+    name: Verify Windows installer on ${{ matrix.arch }}
+    needs: windows_installer
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '2dfdf758bf2db843ebfb33917424ee80e5fb1145'
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-installer
+          path: windows-installer
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-${{ matrix.arch }}
+          path: windows-zip
+      - name: Install and render a PDF with the native payload
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'pdfsee-installer-smoke'
+          $destination = Join-Path $work 'installed'
+          $reference = Join-Path $work 'reference'
+          $sample = Join-Path $work 'smoke.pdf'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          python -c "import runpy, sys; from pathlib import Path; runpy.run_path('scripts/desktop-smoke.py')['write_sample'](Path(sys.argv[1]))" $sample
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = Get-Item windows-installer/*.exe
+          $zip = Get-Item windows-zip/*.zip
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $reference
+          $result = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$destination" -Wait -PassThru
+          if ($result.ExitCode -ne 0) {
+            throw "Installer exited with $($result.ExitCode)"
+          }
+          foreach ($file in 'pdfsee.exe', 'pdfium.dll') {
+            $expected = Get-FileHash -LiteralPath "$reference/$($zip.BaseName)/$file"
+            $installed = Get-FileHash -LiteralPath "$destination/$file"
+            if ($expected.Hash -ne $installed.Hash) { throw "Wrong payload selected for $file" }
+          }
+          $versionInfo = (Get-Item "$destination/pdfsee.exe").VersionInfo
+          if ($versionInfo.FileDescription -ne 'PDFSee' -or $versionInfo.ProductName -ne 'PDFSee') {
+            throw 'PDFSee executable display name is missing'
+          }
+          Add-Type -Name IconCheck -Namespace PDFSee -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+          public static extern uint ExtractIconEx(string path, int index, System.IntPtr large, System.IntPtr small, uint count);
+          '@
+          $exe = (Get-Item "$destination/pdfsee.exe").FullName
+          $icons = [PDFSee.IconCheck]::ExtractIconEx($exe, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+          if ($icons -ne 1) { throw "Expected one embedded PDFSee icon group, got $icons" }
+          $class = 'HKCU:\Software\Classes\PDFSeeDesktop.PDF'
+          $capabilities = 'HKCU:\Software\PDFSee Desktop\Capabilities'
+          foreach ($key in "$class\Application", $capabilities) {
+            if ((Get-ItemPropertyValue -LiteralPath $key -Name ApplicationIcon) -ne "$exe,0") {
+              throw "Incorrect application icon in $key"
+            }
+          }
+          if ((Get-Item "$class\DefaultIcon").GetValue('') -ne "$exe,0") {
+            throw 'Incorrect PDFSee file icon'
+          }
+          $result = Start-Process -FilePath "$destination/pdfsee.exe" -ArgumentList @(
+            '--check-runtime', "`"$sample`""
+          ) -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "Installed PDFSee exited with $($result.ExitCode)" }
+          $lock = [IO.File]::Open("$destination/pdfsee.exe", 'Open', 'Read', 'Read')
+          try {
+            $result = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$destination" -Wait -PassThru
+            if ($result.ExitCode -ne 4) { throw "Expected the file-in-use exit code, got $($result.ExitCode)" }
+          } finally {
+            $lock.Dispose()
+          }
+          $uninstaller = Join-Path $destination 'Uninstall PDFSee.exe'
+          $result = Start-Process -FilePath $uninstaller -ArgumentList "/S _?=$destination" -Wait -PassThru
+          if ($result.ExitCode -ne 0 -or (Test-Path "$destination/pdfsee.exe")) {
+            throw 'PDFSee uninstall failed'
+          }
+
+  linux:
+    name: Linux and UOS ${{ matrix.arch }} packages
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            deb_arch: amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            deb_arch: arm64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '2dfdf758bf2db843ebfb33917424ee80e5fb1145'
+          persist-credentials: false
+      - name: Build and test against glibc 2.28
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist "$RUNNER_TEMP/pdfsee-smoke"
+          docker run --rm \
+            --env RUST_VERSION --env GITHUB_REF_TYPE --env GITHUB_REF_NAME --env PDFSEE_UPDATE_REPOSITORY \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/dist,dst=/out" \
+            --mount "type=bind,src=$RUNNER_TEMP/pdfsee-smoke,dst=/smoke" \
+            debian:10.13-slim \
+            bash /src/scripts/build-linux-release.sh
+      - name: Check X11 window and build AppImage and RPM
+        shell: bash
+        env:
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+          # libfuse is unnecessary because the AppImage tools are run in extraction mode.
+          sudo apt-get update
+          sudo apt-get install -y rpm file desktop-file-utils squashfs-tools libgl1 libegl1 libxkbcommon-x11-0 \
+            xvfb xauth xdotool libxcursor1 libxi6 libxrandr2
+          packages=(dist/PDFSee-linux-*-"$DEB_ARCH".deb)
+          test -f "${packages[0]}"
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          dpkg-deb -x "${packages[0]}" "$work"
+          bash scripts/check-linux-window.sh "$work/opt/pdfsee/pdfsee" "$RUNNER_TEMP/pdfsee-smoke/smoke.pdf"
+          python3 scripts/package-linux-formats.py "${packages[0]}" --smoke-pdf "$RUNNER_TEMP/pdfsee-smoke/smoke.pdf"
+          cd dist
+          for checksum in *.sha256; do sha256sum -c "$checksum"; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-uos-${{ matrix.arch }}
+          path: dist/PDFSee-linux-*
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified installers to GitHub Releases
+    if: github.repository == 'houleixx/PDFSee' && github.ref == 'refs/heads/dot/pdfsee-publish-1.1.26'
+    needs: [macos, windows_installer_smoke, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '2dfdf758bf2db843ebfb33917424ee80e5fb1145'
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: macos-universal-notarized
+          path: release-artifacts/macos-universal-notarized
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-installer
+          path: release-artifacts/windows-installer
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: linux-uos-*
+          path: release-artifacts
+      - name: Verify checksums and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_tag=v1.1.26
+          expected_sha=2dfdf758bf2db843ebfb33917424ee80e5fb1145
+          test "$(git rev-parse HEAD)" = "$expected_sha"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$expected_sha"
+          endpoint="repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag"
+          if ! gh api --silent "$endpoint"; then
+            # The POST must fail rather than overwrite any existing tag.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$release_tag" -f "sha=$expected_sha" --silent
+          fi
+          test "$(gh api "$endpoint" --jq '.object.type')" = "commit"
+          test "$(gh api "$endpoint" --jq '.object.sha')" = "$expected_sha"
+          python3 scripts/publish-desktop-release.py \
+            --repo "$GITHUB_REPOSITORY" --tag "$release_tag" --artifacts release-artifacts
+
+  update_website:
+    name: Sync website download links
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: '2dfdf758bf2db843ebfb33917424ee80e5fb1145'
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: website-source
+      - name: Update both homepages after the release is public
+        working-directory: website-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBSITE_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            git fetch origin "refs/heads/$WEBSITE_BRANCH"
+            git checkout --detach FETCH_HEAD
+            gh api -H 'Cache-Control: no-cache' "repos/$GITHUB_REPOSITORY/releases/latest" |
+              node "$GITHUB_WORKSPACE/scripts/update-website-downloads.cjs" "$GITHUB_REPOSITORY" v1.1.26
+            git add -- website/index.html website/en/index.html website/updates/latest.json
+            if git diff --cached --quiet; then
+              exit 0
+            fi
+            git commit -m "同步官网 PDFSee 1.1.26 下载链接"
+            if git push origin "HEAD:refs/heads/$WEBSITE_BRANCH"; then
+              exit 0
+            fi
+          done
+          exit 1
