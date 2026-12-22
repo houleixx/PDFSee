@@ -104,7 +104,7 @@ fn insert_one(
     let raster = decode(path)?;
     let layout = paper.layout(f64::from(raster.width()), f64::from(raster.height()));
     let point = |value: f64| PdfPoints::new(value as f32);
-    let paper = PdfPagePaperSize::from_points(point(layout.page_width), point(layout.page_height));
+    let paper = PdfPagePaperSize::Custom(point(layout.page_width), point(layout.page_height));
     let mut page = document
         .pages_mut()
         .create_page_at_index(paper, index.into())

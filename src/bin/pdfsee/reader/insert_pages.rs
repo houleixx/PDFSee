@@ -74,6 +74,14 @@ pub(super) struct InsertDialog {
 
 const POINTS_PER_MM: f64 = 72.0 / 25.4;
 
+fn sheet_size(width: f64, height: f64) -> String {
+    let mm = |points: f64| {
+        let value = format!("{:.1}", points / POINTS_PER_MM);
+        value.trim_end_matches(".0").to_owned()
+    };
+    format!("{} × {} mm", mm(width), mm(height))
+}
+
 fn reference_page(gap: u16, count: u16) -> Option<u16> {
     (count > 0 && gap <= count).then(|| gap.saturating_sub(1))
 }
@@ -131,9 +139,148 @@ impl InsertDialog {
         Some(InsertPaper::Fixed { width, height })
     }
 
-    fn paint_preview(&self, ui: &mut egui::Ui, palette: &Palette) {
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 225.), egui::Sense::hover());
+    fn paper_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        sheet: Sheet,
+        name: &str,
+        dimensions: Option<String>,
+    ) {
+        let row = ui.horizontal(|ui| {
+            workspace::radio_value(ui, &mut self.sheet, sheet, name);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(text) = dimensions {
+                    let ink = Palette::new(ui.ctx()).secondary_label;
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(12.).color(ink))
+                            .selectable(false),
+                    );
+                }
+            });
+        });
+        if row
+            .response
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.sheet = sheet;
+        }
+    }
+
+    fn options(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        workspace::form_label(ui, tr("Paper size", "纸张大小"));
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 26.;
+            ui.spacing_mut().item_spacing.y = 2.;
+            if let Some((page, w, h)) = self.reference {
+                let label = if crate::localization::chinese_ui() {
+                    format!("与第 {} 页相同", page + 1)
+                } else {
+                    format!("Match page {}", page + 1)
+                };
+                self.paper_row(ui, Sheet::Neighbor, &label, Some(sheet_size(w, h)));
+            }
+            for (sheet, name, paper) in [
+                (Sheet::A4, "A4", Paper::A4),
+                (Sheet::Letter, "US Letter", Paper::Letter),
+            ] {
+                let size = paper.layout(1., 1.);
+                self.paper_row(
+                    ui,
+                    sheet,
+                    name,
+                    Some(sheet_size(size.page_width, size.page_height)),
+                );
+            }
+            self.paper_row(ui, Sheet::Custom, tr("Custom", "自定义"), None);
+            self.paper_row(
+                ui,
+                Sheet::Original,
+                tr("Original image size", "按原图尺寸"),
+                None,
+            );
+        });
+        if self.sheet == Sheet::Custom {
+            ui.horizontal_wrapped(|ui| {
+                workspace::reader_field_style(ui);
+                ui.spacing_mut().interact_size.y = 28.;
+                ui.label(tr("Width", "宽"));
+                ui.add(
+                    egui::DragValue::new(&mut self.width_mm)
+                        .range(1.0..=5080.0)
+                        .speed(0.5)
+                        .suffix(" mm"),
+                );
+                ui.label(tr("Height", "高"));
+                ui.add(
+                    egui::DragValue::new(&mut self.height_mm)
+                        .range(1.0..=5080.0)
+                        .speed(0.5)
+                        .suffix(" mm"),
+                );
+            });
+        }
+        ui.add_space(14.);
+        ui.add_enabled_ui(self.sheet != Sheet::Original, |ui| {
+            workspace::form_label(ui, tr("Orientation", "页面方向"));
+            let width = ui.available_width();
+            workspace::segments(
+                ui,
+                &mut self.direction,
+                &[
+                    (Direction::Paper, tr("As paper", "随纸张")),
+                    (Direction::Portrait, tr("Portrait", "纵向")),
+                    (Direction::Landscape, tr("Landscape", "横向")),
+                ],
+                egui::vec2(width, 28.),
+            );
+        });
+        ui.add_space(5.);
+        ui.colored_label(
+            palette.secondary_label,
+            tr(
+                "Images fit proportionally without cropping.",
+                "图片等比缩放，居中放置，不裁切。",
+            ),
+        );
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let height = (ui.ctx().screen_rect().height() - 240.).clamp(196., 256.);
+        workspace::form_label(ui, tr("Page preview", "页面预览"));
+        let mut sample = self.sample;
+        if self.image_paths.len() > 1 {
+            ui.horizontal(|ui| {
+                if workspace::text_action(ui, tr("Previous", "上一张"), false, sample > 0).clicked()
+                {
+                    sample -= 1;
+                }
+                ui.label(format!("{} / {}", sample + 1, self.image_paths.len()));
+                if workspace::text_action(
+                    ui,
+                    tr("Next", "下一张"),
+                    false,
+                    sample + 1 < self.image_paths.len(),
+                )
+                .clicked()
+                {
+                    sample += 1;
+                }
+            });
+        }
+        if sample != self.sample {
+            self.sample = sample;
+            self.load_sample(ui.ctx());
+        }
+        if let Some(error) = &self.preview_error {
+            ui.colored_label(palette.accent, error);
+            return;
+        }
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), height),
+            egui::Sense::hover(),
+        );
         ui.painter().rect_filled(rect, 6, palette.reader);
         if let (Some(paper), Some((texture, [w, h]))) = (self.paper(), self.texture.as_ref()) {
             let layout = paper.layout(*w, *h);
@@ -143,6 +290,11 @@ impl InsertDialog {
             let sheet = egui::Rect::from_center_size(
                 rect.center(),
                 egui::vec2(layout.page_width as f32, layout.page_height as f32) * scale,
+            );
+            ui.painter().rect_filled(
+                sheet.translate(egui::vec2(0., 1.)).expand(1.),
+                1.,
+                egui::Color32::from_black_alpha(30),
             );
             ui.painter().rect_filled(sheet, 0, egui::Color32::WHITE);
             let image = egui::Rect::from_min_size(
@@ -159,11 +311,13 @@ impl InsertDialog {
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                 egui::Color32::WHITE,
             );
-            ui.label(format!(
-                "{:.1} × {:.1} mm",
-                layout.page_width / POINTS_PER_MM,
-                layout.page_height / POINTS_PER_MM
-            ));
+            ui.add_space(3.);
+            ui.vertical_centered(|ui| {
+                ui.colored_label(
+                    palette.secondary_label,
+                    sheet_size(layout.page_width, layout.page_height),
+                );
+            });
         }
     }
 }
@@ -194,7 +348,10 @@ impl Reader<'_> {
         if paths.is_empty() {
             return Ok(());
         }
-        let open = &self.documents[index];
+        let open = self
+            .documents
+            .get(index)
+            .ok_or_else(|| tr("Open a PDF first.", "请先打开 PDF。").to_owned())?;
         let count = open.document.page_count();
         if gap > count {
             return Err(tr("Invalid insertion point.", "无效的插入位置。").into());
@@ -246,131 +403,50 @@ impl Reader<'_> {
             return;
         };
         let palette = Palette::new(ctx);
-        let mut commit = false;
-        let mut cancel = false;
         let modal = workspace::show_dialog(ctx, "insert-image-pages", |ui| {
             ui.set_width((ctx.screen_rect().width() - 90.).clamp(280., 660.));
-            ui.heading(tr("Insert Image Pages", "插入图片页"));
-            ui.weak(if form.gap == 0 {
-                tr("Before page 1", "插入到第 1 页之前").to_owned()
+            workspace::dialog_heading(ui, tr("Insert Image Pages", "插入图片页"));
+            let position = if form.gap == 0 {
+                tr("Insert before page 1", "插入到第 1 页之前").to_owned()
+            } else if crate::localization::chinese_ui() {
+                format!("插入到第 {} 页之后", form.gap)
             } else {
-                format!("{} {}", tr("After page", "插入到此页之后："), form.gap)
-            });
+                format!("Insert after page {}", form.gap)
+            };
+            ui.colored_label(palette.secondary_label, position);
+            ui.add_space(8.);
             ui.separator();
-            let wide = ui.available_width() >= 535.;
-            let columns = if wide { 2 } else { 1 };
-            ui.columns(columns, |panes| {
-                let options = &mut panes[0];
-                options.strong(tr("Paper size", "纸张大小"));
-                if let Some((p, w, h)) = form.reference {
-                    let label = format!(
-                        "{} · {} · {:.1} × {:.1} mm",
-                        tr("Match adjacent page", "跟随相邻页"),
-                        p + 1,
-                        w / POINTS_PER_MM,
-                        h / POINTS_PER_MM
-                    );
-                    options.radio_value(&mut form.sheet, Sheet::Neighbor, label);
-                }
-                for (value, label) in [
-                    (Sheet::A4, "A4"),
-                    (Sheet::Letter, "US Letter"),
-                    (Sheet::Custom, tr("Custom", "自定义")),
-                    (Sheet::Original, tr("Original image size", "按原图尺寸")),
-                ] {
-                    options.radio_value(&mut form.sheet, value, label);
-                }
-                if form.sheet == Sheet::Custom {
-                    options.horizontal(|ui| {
-                        ui.label(tr("Width", "宽"));
-                        ui.add(
-                            egui::DragValue::new(&mut form.width_mm)
-                                .range(1.0..=5080.0)
-                                .speed(0.5)
-                                .suffix(" mm"),
-                        );
-                        ui.label(tr("Height", "高"));
-                        ui.add(
-                            egui::DragValue::new(&mut form.height_mm)
-                                .range(1.0..=5080.0)
-                                .speed(0.5)
-                                .suffix(" mm"),
-                        );
-                    });
-                }
-                options.add_space(8.);
-                options.add_enabled_ui(form.sheet != Sheet::Original, |ui| {
-                    ui.strong(tr("Orientation", "页面方向"));
-                    let width = ui.available_width();
-                    workspace::segments(
-                        ui,
-                        &mut form.direction,
-                        &[
-                            (Direction::Paper, tr("As paper", "随纸张")),
-                            (Direction::Portrait, tr("Portrait", "纵向")),
-                            (Direction::Landscape, tr("Landscape", "横向")),
-                        ],
-                        egui::vec2(width, 28.),
-                    );
+            ui.add_space(8.);
+            egui::ScrollArea::vertical()
+                .max_height((ctx.screen_rect().height() - 200.).max(130.))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if ui.available_width() >= 550. {
+                        let spacing = ui.spacing().item_spacing.x;
+                        ui.spacing_mut().item_spacing.x = 26.;
+                        ui.columns(2, |panes| {
+                            for pane in panes.iter_mut() {
+                                pane.spacing_mut().item_spacing.x = spacing;
+                            }
+                            form.options(&mut panes[0], &palette);
+                            form.preview(&mut panes[1], &palette);
+                        });
+                    } else {
+                        form.options(ui, &palette);
+                        ui.add_space(14.);
+                        form.preview(ui, &palette);
+                    }
                 });
-                options.weak(tr(
-                    "Images fit proportionally without cropping.",
-                    "图片等比缩放、居中，不裁切。",
-                ));
-                let preview = &mut panes[columns - 1];
-                preview.strong(tr("New page preview", "新页预览"));
-                let mut sample = form.sample;
-                if form.image_paths.len() > 1 {
-                    preview.horizontal(|ui| {
-                        if ui.add_enabled(sample > 0, egui::Button::new("‹")).clicked() {
-                            sample -= 1;
-                        }
-                        ui.label(format!("{} / {}", sample + 1, form.image_paths.len()));
-                        if ui
-                            .add_enabled(
-                                sample + 1 < form.image_paths.len(),
-                                egui::Button::new("›"),
-                            )
-                            .clicked()
-                        {
-                            sample += 1;
-                        }
-                    });
-                }
-                if sample != form.sample {
-                    form.sample = sample;
-                    form.load_sample(ctx);
-                }
-                if let Some(error) = &form.preview_error {
-                    preview.label(error);
-                }
-                form.paint_preview(preview, &palette);
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                cancel = ui
-                    .add(workspace::button_surface(
-                        egui::Button::new(tr("Cancel", "取消")),
-                        palette.action_background,
-                        egui::Stroke::new(1.0_f32, palette.rule),
-                    ))
-                    .clicked();
-                let confirm = ui.add_enabled(
-                    form.paper().is_some() && form.preview_error.is_none(),
-                    egui::Button::new(
-                        egui::RichText::new(tr("Insert pages", "插入页面"))
-                            .color(egui::Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(palette.primary)
-                    .corner_radius(workspace::BUTTON_CORNER_RADIUS),
-                );
-                #[cfg(test)]
-                ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-confirm-insert"), confirm.rect));
-                commit = confirm.clicked();
-            });
+            workspace::confirm_buttons(
+                ui,
+                tr("Insert pages", "插入页面"),
+                form.paper().is_some() && form.preview_error.is_none(),
+            )
         });
-        if commit {
+        let (confirm, cancel) = modal.inner;
+        #[cfg(test)]
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-confirm-insert"), confirm.rect));
+        if confirm.clicked() && !cancel && !modal.dismissed {
             let result = form.target.resolve(self).and_then(|index| {
                 self.apply_edit_at(
                     ctx,

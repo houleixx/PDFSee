@@ -17,7 +17,9 @@ pub(super) fn install(fonts: &mut egui::FontDefinitions) {
             }
         }
     }
+    let mut medium = fonts.families[&egui::FontFamily::Proportional].clone();
     if let Some(emphasis) = emphasis {
+        medium.insert(0, EMPHASIS.into());
         fonts.font_data.insert(EMPHASIS.into(), Arc::new(emphasis));
         if let Some(fallback) = fonts
             .families
@@ -26,6 +28,35 @@ pub(super) fn install(fonts: &mut egui::FontDefinitions) {
             fallback.insert(0, EMPHASIS.into());
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(face) = mac_medium() {
+        fonts
+            .font_data
+            .insert("action-medium".into(), Arc::new(face));
+        medium.insert(0, "action-medium".into());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("ui-medium".into()), medium);
+}
+
+// egui cannot select the medium instance of the variable SF font. Look up
+// a static medium face by name, since TTC ordering varies across releases.
+#[cfg(target_os = "macos")]
+fn mac_medium() -> Option<egui::FontData> {
+    let bytes = std::fs::read("/System/Library/Fonts/HelveticaNeue.ttc").ok()?;
+    let index = (0..ttf_parser::fonts_in_collection(&bytes)?).find(|&i| {
+        ttf_parser::Face::parse(&bytes, i).is_ok_and(|face| {
+            face.names().into_iter().any(|name| {
+                name.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
+                    && (name.name == b"HelveticaNeue-Medium"
+                        || name.to_string().as_deref() == Some("HelveticaNeue-Medium"))
+            })
+        })
+    })?;
+    let mut face = egui::FontData::from_owned(bytes);
+    face.index = index;
+    Some(face)
 }
 
 fn read_face(path: &Path, index: u32) -> Option<egui::FontData> {

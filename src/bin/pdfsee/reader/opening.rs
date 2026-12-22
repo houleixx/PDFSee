@@ -83,6 +83,7 @@ impl<'a> Task<'a> {
             .ok();
             Ok(Some(Event::Ready(Box::new(OpenDocument {
                 document,
+                tool_drafts: HashMap::new(),
                 path: path.clone(),
                 page: 0,
                 texture: Some(texture),

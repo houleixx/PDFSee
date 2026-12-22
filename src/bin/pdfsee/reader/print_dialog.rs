@@ -413,7 +413,10 @@ fn settings(ui: &mut Ui, dialog: &mut PrintOptions, p: &Palette, pages: &[usize]
             ui.add_sized(
                 [ui.available_width(), 36.],
                 egui::TextEdit::singleline(&mut dialog.range)
-                    .hint_text(tr("e.g. 1-3, 5", "例如 1-3, 5"))
+                    .hint_text(crate::workspace::field_hint(
+                        ui,
+                        tr("e.g. 1-3, 5", "例如 1-3, 5"),
+                    ))
                     .margin(egui::Margin::symmetric(10, 4))
                     .vertical_align(Align::Center),
             );
@@ -819,25 +822,14 @@ fn manual(
                 });
                 ui.label(seq);
             });
-        ui.horizontal(|ui| {
-            let cancel = workspace::form_button(ui, tr("Cancel", "取消"), 82., true);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let title = if front {
-                    tr("Print fronts", "打印正面，继续")
-                } else {
-                    tr("Print backs", "打印背面")
-                };
-                submit = ui
-                    .add(
-                        egui::Button::new(RichText::new(title).color(Color32::WHITE))
-                            .fill(palette.primary)
-                            .min_size(egui::vec2(128., 32.)),
-                    )
-                    .clicked();
-            });
-            cancel
-        })
-        .inner
+        let title = if front {
+            tr("Print fronts", "打印正面，继续")
+        } else {
+            tr("Print backs", "打印背面")
+        };
+        let (confirm, cancel) = workspace::confirm_buttons(ui, title, true);
+        submit = confirm.clicked();
+        cancel
     };
     let modal = workspace::show_dialog(ctx, "manual-print", content);
     if modal.dismissed || modal.inner {
@@ -913,9 +905,9 @@ pub(super) fn show(
                     ui.set_max_size(size);
                     ui.set_clip_rect(bounds);
                     for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
-                        ui.style_mut()
-                            .text_styles
-                            .insert(style, egui::FontId::proportional(14.));
+                        let mut font = style.resolve(ui.style());
+                        font.size = 14.;
+                        ui.style_mut().text_styles.insert(style, font);
                     }
                     let header = bounds.with_max_y(48.);
                     let footer = bounds.with_min_y(height - 72.);
@@ -1071,47 +1063,14 @@ pub(super) fn show(
                             .layout(Layout::right_to_left(Align::Center)),
                     );
                     workspace::outlined_field_style(&mut bottom);
-                    bottom.spacing_mut().item_spacing.x = 12.;
+                    bottom.spacing_mut().item_spacing.x = 8.;
                     let compact = width < 800.;
-                    let primary = if dark {
-                        p.primary
-                    } else {
-                        Color32::from_rgb(191, 40, 35)
-                    };
-                    let print = egui::Button::new("")
-                        .fill(primary)
-                        .min_size(egui::vec2(if compact { 86. } else { 125. }, 39.));
-                    let response = bottom.add_enabled(valid && ready, print);
-                    let pos = response.rect.center();
-                    let ink = if ready && valid {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_white_alpha(145)
-                    };
-                    let icon = workspace::texture(ui.ctx(), workspace::toolbar_icon!("printer"));
-                    ui.painter().image(
-                        icon.id(),
-                        egui::Rect::from_center_size(
-                            pos - egui::vec2(20., 0.),
-                            egui::Vec2::splat(17.),
-                        ),
-                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                        ink,
-                    );
-                    ui.painter().text(
-                        pos + egui::vec2(11., 0.),
-                        egui::Align2::CENTER_CENTER,
+                    let response = workspace::dialog_button(
+                        &mut bottom,
                         tr("Print", "打印"),
-                        egui::FontId::proportional(15.),
-                        ink,
+                        true,
+                        valid && ready,
                     );
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            valid && ready,
-                            tr("Print", "打印"),
-                        )
-                    });
                     if response.clicked() {
                         if c.output.sides == Sides::Manual
                             && pages.as_ref().is_ok_and(|v| c.output.faces(v.len()) > 1)
@@ -1121,19 +1080,16 @@ pub(super) fn show(
                             action = Some(false);
                         }
                     }
-                    close |= bottom
-                        .add_sized(
-                            [if compact { 70. } else { 102. }, 39.],
-                            egui::Button::new(tr("Cancel", "取消")),
-                        )
-                        .clicked();
-                    if bottom
-                        .add_enabled(
-                            valid,
-                            egui::Button::new(tr("Save print-ready PDF…", "保存打印版 PDF…"))
-                                .min_size(egui::vec2(150., 39.)),
-                        )
-                        .clicked()
+                    close |=
+                        workspace::dialog_button(&mut bottom, tr("Cancel", "取消"), false, true)
+                            .clicked();
+                    if workspace::dialog_button(
+                        &mut bottom,
+                        tr("Save print-ready PDF…", "保存打印版 PDF…"),
+                        false,
+                        valid,
+                    )
+                    .clicked()
                     {
                         action = Some(true);
                     }

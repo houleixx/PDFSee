@@ -289,7 +289,8 @@ pub(super) fn verify_page_export_protection(
 
 pub struct SplitRequest {
     pub pages: Vec<usize>,
-    pub size: std::num::NonZeroUsize,
+    /// Exclusive offsets in the ordered page list, one per output file.
+    pub ends: Vec<usize>,
     pub destination: PathBuf,
 }
 
@@ -320,11 +321,19 @@ fn split(
     progress: &Progress,
 ) -> Result<(), String> {
     progress.check()?;
-    let size = request.size.get();
-    let parts = request.pages.len().div_ceil(size);
+    let parts = request.ends.len();
+    if request.ends.first().copied().unwrap_or(0) == 0
+        || request.ends.last() != Some(&request.pages.len())
+        || request.ends.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err("Invalid PDF split boundaries.".into());
+    }
     let digits = parts.to_string().len().max(2);
     let staged = stage_directory(&request.destination)?;
-    for (index, chunk) in request.pages.chunks(size).enumerate() {
+    let mut start = 0;
+    for (index, &end) in request.ends.iter().enumerate() {
+        let chunk = &request.pages[start..end];
+        start = end;
         progress.check()?;
         let output = document.copy_pages(engine, chunk)?;
         progress.check()?;
@@ -521,7 +530,7 @@ pub fn verify_formats(engine: &Arc<Pdfium>, document: &Document<'_>, folder: &Pa
     let split_destination = folder.join("split");
     let request = SplitRequest {
         pages: pdfsee::pages::parse("2,1,2,1,2", usize::from(document.page_count())).unwrap(),
-        size: std::num::NonZeroUsize::new(2).unwrap(),
+        ends: vec![2, 4, 5],
         destination: split_destination.clone(),
     };
     let mut split_job = start_split(
@@ -544,7 +553,7 @@ pub fn verify_formats(engine: &Arc<Pdfium>, document: &Document<'_>, folder: &Pa
     }
     let occupied = SplitRequest {
         pages: vec![0, 1],
-        size: std::num::NonZeroUsize::MIN,
+        ends: vec![1, 2],
         destination: split_destination.clone(),
     };
     assert!(split(engine, document, &occupied, &Progress::default()).is_err());

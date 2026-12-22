@@ -227,11 +227,9 @@ pub(super) fn waiting(
                 ui.add(egui::Image::new(texture).max_size(egui::vec2(280., 160.)));
             });
         }
-        ui.add_space(16.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            workspace::form_button(ui, tr("Cancel", "取消"), 72.0, true)
+        workspace::dialog_footer(ui, |ui| {
+            workspace::dialog_button(ui, tr("Cancel", "取消"), false, true).clicked()
         })
-        .inner
     });
     dialog.inner || dialog.dismissed
 }

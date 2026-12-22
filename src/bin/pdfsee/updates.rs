@@ -156,30 +156,21 @@ impl About {
             ui.separator();
             ui.add_space(8.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), UPDATE_BUTTON_HEIGHT),
+                egui::vec2(ui.available_width(), workspace::DIALOG_BUTTON_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.hyperlink_to(tr("Feedback", "反馈"), "https://pdfsee.pages.dev/feedback");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let border = egui::Stroke::new(1.0, palette.rule);
-                        let close = ui
-                            .add(workspace::button_surface(
-                                update_button(tr("Close", "关闭"), 72.0),
-                                palette.paper,
-                                border,
-                            ))
+                        let close = workspace::dialog_button(ui, tr("Close", "关闭"), false, true)
                             .clicked();
-                        check_again = ui
-                            .add_enabled(
-                                !matches!(self.check, Check::Pending(_)),
-                                workspace::button_surface(
-                                    update_button(tr("Check for updates", "检查更新"), 125.0),
-                                    palette.paper,
-                                    border,
-                                ),
-                            )
-                            .clicked();
+                        check_again = workspace::dialog_button(
+                            ui,
+                            tr("Check for updates", "检查更新"),
+                            false,
+                            !matches!(self.check, Check::Pending(_)),
+                        )
+                        .clicked();
                         close
                     })
                     .inner
@@ -302,7 +293,7 @@ fn update_prompt(
                     .x
                     + 4.0;
                 ui.add_sized(
-                    egui::vec2(width, UPDATE_BUTTON_HEIGHT),
+                    egui::vec2(width, workspace::DIALOG_BUTTON_HEIGHT),
                     egui::Hyperlink::from_label_and_url(label, url),
                 );
             }
@@ -316,7 +307,7 @@ fn update_prompt(
                     + 4.0;
                 if ui
                     .add_sized(
-                        egui::vec2(width, UPDATE_BUTTON_HEIGHT),
+                        egui::vec2(width, workspace::DIALOG_BUTTON_HEIGHT),
                         egui::Link::new(label),
                     )
                     .clicked()
@@ -324,42 +315,25 @@ fn update_prompt(
                     action = UpdateAction::Ignore;
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if package.is_none() {
-                    tr("Open release page", "打开发布页")
-                } else if error.is_some() {
-                    tr("Retry download", "重试下载")
+        });
+        workspace::dialog_footer(ui, |ui| {
+            let label = if package.is_none() {
+                tr("Open release page", "打开发布页")
+            } else if error.is_some() {
+                tr("Retry download", "重试下载")
+            } else {
+                tr("Download and install", "下载并安装")
+            };
+            if workspace::dialog_button(ui, label, true, true).clicked() {
+                if package.is_some() {
+                    action = UpdateAction::Download;
                 } else {
-                    tr("Download and install", "下载并安装")
-                };
-                if ui
-                    .add(workspace::button_surface(
-                        update_button(
-                            egui::RichText::new(label).color(egui::Color32::WHITE),
-                            116.0,
-                        ),
-                        palette.primary,
-                        egui::Stroke::NONE,
-                    ))
-                    .clicked()
-                {
-                    if package.is_some() {
-                        action = UpdateAction::Download;
-                    } else {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                    }
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                 }
-                if ui
-                    .add(workspace::button_surface(
-                        update_button(tr("Later", "稍后"), 72.0),
-                        palette.paper,
-                        egui::Stroke::new(1.0, palette.rule),
-                    ))
-                    .clicked()
-                {
-                    action = UpdateAction::Dismiss;
-                }
-            });
+            }
+            if workspace::dialog_button(ui, tr("Later", "稍后"), false, true).clicked() {
+                action = UpdateAction::Dismiss;
+            }
         });
     });
     if card.dismissed {
@@ -367,14 +341,6 @@ fn update_prompt(
     } else {
         action
     }
-}
-
-const UPDATE_BUTTON_HEIGHT: f32 = 32.0;
-
-fn update_button(label: impl Into<egui::RichText>, width: f32) -> egui::Button<'static> {
-    egui::Button::new(label.into().size(13.0).strong())
-        .min_size(egui::vec2(width, UPDATE_BUTTON_HEIGHT))
-        .corner_radius(6)
 }
 
 fn update_repository(configured: Option<&str>) -> &str {

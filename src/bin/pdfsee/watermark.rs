@@ -3,101 +3,9 @@ use super::{
     pdf, workspace,
 };
 use eframe::egui::{self, Color32, Context, Rect, Ui, Vec2};
-use image::{imageops::sample_bilinear, DynamicImage, GrayImage, Rgba, RgbaImage};
+use image::{DynamicImage, GrayImage, Rgba, RgbaImage};
 use pdfium_render::prelude::*;
 use std::path::{Path, PathBuf};
-
-pub(super) fn document_bar(ui: &mut Ui, name: &str) -> (bool, bool) {
-    let palette = workspace::Palette::new(ui.ctx());
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(13, 7))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let replace_label = tr("Replace PDF…", "更换 PDF…");
-                let replace_width = ui
-                    .painter()
-                    .layout_no_wrap(
-                        replace_label.to_owned(),
-                        egui::TextStyle::Button.resolve(ui.style()),
-                        palette.label,
-                    )
-                    .size()
-                    .x
-                    + 20.0;
-                let height = 26.0;
-                let name_font = egui::TextStyle::Body.resolve(ui.style());
-                let name_width = ui
-                    .painter()
-                    .layout_no_wrap(name.to_owned(), name_font.clone(), palette.label)
-                    .size()
-                    .x
-                    .ceil()
-                    .min((ui.available_width() - replace_width - 68.0).clamp(0.0, 340.0));
-                let (tab, _) = ui.allocate_exact_size(
-                    egui::vec2(name_width + 58.0, height),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(tab, 6, palette.panel);
-                let badge = Rect::from_center_size(
-                    egui::pos2(tab.left() + 16.0, tab.center().y),
-                    egui::vec2(21.0, 15.0),
-                );
-                ui.painter().rect_filled(badge, 3, palette.accent);
-                ui.painter().text(
-                    badge.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "PDF",
-                    egui::FontId::proportional(9.0),
-                    palette.paper,
-                );
-                let name_rect = Rect::from_min_size(
-                    tab.min + egui::vec2(32.0, 0.0),
-                    egui::vec2(name_width, height),
-                );
-                let mut name_layout = egui::text::LayoutJob::simple(
-                    name.to_owned(),
-                    name_font,
-                    palette.label,
-                    name_width,
-                );
-                name_layout.wrap.max_rows = 1;
-                name_layout.wrap.break_anywhere = true;
-                let galley = ui.painter().layout_job(name_layout);
-                let ink_center = galley.rows.first().map_or(galley.size().y * 0.5, |row| {
-                    row.visuals.mesh_bounds.center().y
-                });
-                ui.painter().with_clip_rect(name_rect).galley(
-                    egui::pos2(name_rect.left(), name_rect.center().y - ink_center),
-                    galley,
-                    palette.label,
-                );
-                ui.interact(
-                    name_rect,
-                    ui.id().with("watermark-source-name"),
-                    egui::Sense::hover(),
-                )
-                .on_hover_text(name);
-                let close_rect = Rect::from_center_size(
-                    egui::pos2(tab.right() - 13.0, tab.center().y),
-                    Vec2::splat(22.0),
-                );
-                let close = ui
-                    .put(close_rect, egui::Button::new("×").frame(false))
-                    .on_hover_text(tr("Close PDF", "关闭 PDF"))
-                    .clicked();
-                let replace = ui
-                    .add(outline_button(
-                        replace_label,
-                        &palette,
-                        egui::vec2(replace_width, height),
-                    ))
-                    .clicked();
-                (replace, close)
-            })
-            .inner
-        })
-        .inner
-}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Scope {
@@ -199,22 +107,30 @@ impl Stamp {
                     let from = (first.pos - bounds.min) * density;
                     let to = (last.pos - bounds.min) * density;
                     let span = to - from;
-                    for y in
-                        from.y.floor().max(0.0) as u32..(to.y.ceil() as u32).min(coverage.height())
-                    {
-                        for x in from.x.floor().max(0.0) as u32
-                            ..(to.x.ceil() as u32).min(coverage.width())
-                        {
+                    // Compute the atlas column mapping once for all rows of this glyph.
+                    let stride = coverage.width() as usize;
+                    let columns: Vec<_> = (from.x.floor().max(0.) as usize
+                        ..(to.x.ceil() as usize).min(stride))
+                        .filter_map(|x| {
                             let u = (x as f32 + 0.5 - from.x) / span.x;
-                            let v = (y as f32 + 0.5 - from.y) / span.y;
-                            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-                                continue;
-                            }
-                            let sx = (first.uv.x + u * (last.uv.x - first.uv.x)) as usize;
-                            let sy = (first.uv.y + v * (last.uv.y - first.uv.y)) as usize;
-                            let alpha = (atlas[(sx, sy)] * 255.0).round() as u8;
-                            let pixel = &mut coverage.get_pixel_mut(x, y)[0];
-                            *pixel = (*pixel).max(alpha);
+                            (0.0..1.0)
+                                .contains(&u)
+                                .then(|| (x, (first.uv.x + u * (last.uv.x - first.uv.x)) as usize))
+                        })
+                        .collect();
+                    for y in from.y.floor().max(0.) as usize
+                        ..(to.y.ceil() as usize).min(coverage.height() as usize)
+                    {
+                        let v = (y as f32 + 0.5 - from.y) / span.y;
+                        if !(0.0..1.0).contains(&v) {
+                            continue;
+                        }
+                        let sy = (first.uv.y + v * (last.uv.y - first.uv.y)) as usize;
+                        let src = &atlas.pixels[sy * atlas.width()..(sy + 1) * atlas.width()];
+                        let dst = &mut coverage.as_mut()[y * stride..(y + 1) * stride];
+                        for &(x, sx) in &columns {
+                            let alpha = (src[sx] * 255.).round() as u8;
+                            dst[x] = dst[x].max(alpha);
                         }
                     }
                 }
@@ -274,8 +190,23 @@ impl Stamp {
     fn sample(&self, u: f32, v: f32) -> Option<([u8; 3], u8)> {
         match &self.ink {
             Ink::Text { coverage, color } => {
-                let sample = sample_bilinear(coverage, u, v)?;
-                Some((*color, sample[0]))
+                if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                    return None;
+                }
+                // Sample the one-channel mask directly without converting four RGBA pixels.
+                let w = coverage.width() as usize;
+                let h = coverage.height() as usize;
+                let x = (u * w as f32 - 0.5).clamp(0., (w - 1) as f32);
+                let y = (v * h as f32 - 0.5).clamp(0., (h - 1) as f32);
+                let (x0, y0) = (x as usize, y as usize);
+                let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+                let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+                let mask = coverage.as_raw();
+                let alpha = (1. - tx) * (1. - ty) * f32::from(mask[y0 * w + x0])
+                    + (1. - tx) * ty * f32::from(mask[y1 * w + x0])
+                    + tx * (1. - ty) * f32::from(mask[y0 * w + x1])
+                    + tx * ty * f32::from(mask[y1 * w + x1]);
+                Some((*color, alpha.round() as u8))
             }
             Ink::Image(image) => {
                 if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
@@ -419,6 +350,9 @@ impl Stamp {
             };
             // PDF uses normal source-over blending in the page's RGB space.
             let coverage = u32::from(self.alpha(sample));
+            if coverage == 0 {
+                continue;
+            }
             for (channel, ink) in pixel.0[..3].iter_mut().zip(color) {
                 *channel =
                     ((u32::from(ink) * coverage + u32::from(*channel) * (255 - coverage) + 127)
@@ -530,12 +464,14 @@ pub(super) struct Form {
     tiled: bool,
     range: String,
     source: Option<PathBuf>,
+    source_revision: u64,
     page: u16,
     preview: Option<Preview>,
     stamp: Option<(Style, Stamp)>,
     draft_text_stamp: bool,
     confirming: bool,
     show_preview: bool,
+    opening: bool,
 }
 
 impl Default for Form {
@@ -552,12 +488,14 @@ impl Default for Form {
             tiled: false,
             range: String::new(),
             source: None,
+            source_revision: 0,
             page: 0,
             preview: None,
             stamp: None,
             draft_text_stamp: false,
             confirming: false,
             show_preview: true,
+            opening: true,
         }
     }
 }
@@ -574,11 +512,17 @@ impl Form {
         self.confirming
     }
 
-    pub(super) fn set_source(&mut self, path: &Path, page: u16) {
-        if self.source.as_deref() != Some(path) {
+    pub(super) fn discard_preview(&mut self) {
+        self.preview = None;
+        self.opening = true;
+    }
+
+    pub(super) fn set_source(&mut self, path: &Path, page: u16, revision: u64) {
+        if self.source.as_deref() != Some(path) || self.source_revision != revision {
             self.source = Some(path.to_owned());
+            self.source_revision = revision;
             self.page = page;
-            self.preview = None;
+            self.discard_preview();
             self.confirming = false;
         }
     }
@@ -630,20 +574,10 @@ impl Form {
         self.page = self.page.min(count - 1);
         let palette = workspace::Palette::new(ui.ctx());
         let wide = ui.available_width() >= 600.0;
-        let footer_height = if ui.available_width() < 550.0 {
-            82.0
-        } else {
-            60.0
-        };
-        let body_height = (ui.available_height() - footer_height).max(0.0);
+        let footer = workspace::ToolFooter::new(ui, 0);
+        let body_height = footer.body_height(ui);
         let preview_height = (body_height - 88.0).max(104.0);
         let text_rows = if body_height < 340.0 { 3 } else { 5 };
-        let divider_y = ui.cursor().top();
-        ui.painter().hline(
-            ui.max_rect().x_range(),
-            divider_y,
-            egui::Stroke::new(1.0, palette.rule),
-        );
         let (pages, stamp_error) = egui::ScrollArea::vertical()
             .max_height(body_height)
             .scroll_bar_visibility(if wide {
@@ -664,9 +598,11 @@ impl Form {
                             |ui| {
                                 ui.set_width(left);
                                 egui::Frame::new()
-                                    .inner_margin(18)
+                                    .inner_margin(workspace::TOOL_CONTENT_MARGIN)
                                     .show(ui, |ui| {
-                                        ui.set_width(left - 36.0);
+                                        ui.set_width(
+                                            left - 2.0 * f32::from(workspace::TOOL_CONTENT_MARGIN),
+                                        );
                                         self.settings(ui, current, count, text_rows)
                                     })
                                     .inner
@@ -728,7 +664,14 @@ impl Form {
                 }
             })
             .inner;
-        let enabled = pages.as_ref().is_ok_and(|pages| !pages.is_empty())
+        // Present the controls before rasterizing glyphs or rendering the first PDF page.
+        let opening = self.opening;
+        if opening {
+            self.opening = ui.ctx().will_discard();
+            ui.ctx().request_repaint();
+        }
+        let enabled = !opening
+            && pages.as_ref().is_ok_and(|pages| !pages.is_empty())
             && self.active_stamp().is_some()
             && (self.kind != WatermarkKind::Text || !self.draft_text_stamp);
         let status = match (&pages, stamp_error) {
@@ -744,123 +687,49 @@ impl Form {
             _ => String::new(),
         };
         let mut action = None;
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(18, 10))
-            .show(ui, |ui| {
-                let divider_y = ui.cursor().top() - 10.0;
-                ui.painter().hline(
-                    ui.max_rect().x_range().expand(18.0),
-                    divider_y,
-                    egui::Stroke::new(1.0, palette.rule),
-                );
-                let compact = ui.available_width() < 510.0;
-                if compact && !status.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&status)
-                                .size(12.0)
-                                .color(palette.secondary_label),
-                        )
-                        .truncate(),
-                    );
-                    ui.add_space(5.0);
+        footer.show(ui, &status, |ui| {
+            let (save, copy) = workspace::ToolFooter::save_buttons(ui, enabled, enabled);
+            if save {
+                self.confirming = true;
+            }
+            if copy {
+                action = Some(Action::SaveCopy);
+            }
+            if ui
+                .add(
+                    egui::Button::new(tr("Reset", "重置"))
+                        .frame(false)
+                        .min_size(egui::vec2(54.0, 34.0)),
+                )
+                .clicked()
+            {
+                self.style = Style::default();
+                self.kind = WatermarkKind::Text;
+                self.picture = None;
+                self.picture_size = 30;
+                self.picture_error = None;
+                if let Some(preview) = &mut self.preview {
+                    preview.marked = None;
                 }
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 34.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                workspace::button_surface(
-                                    egui::Button::new(
-                                        egui::RichText::new(tr(
-                                            "Save to Current Document",
-                                            "保存到原文档",
-                                        ))
-                                        .color(Color32::WHITE),
-                                    )
-                                    .min_size(egui::vec2(0.0, 34.0)),
-                                    palette.primary,
-                                    egui::Stroke::NONE,
-                                ),
-                            )
-                            .clicked()
-                        {
-                            self.confirming = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                outline_button(
-                                    tr("Save As…", "另存为…"),
-                                    &palette,
-                                    egui::vec2(0.0, 34.0),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            action = Some(Action::SaveCopy);
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(tr("Reset", "重置"))
-                                    .frame(false)
-                                    .min_size(egui::vec2(54.0, 34.0)),
-                            )
-                            .clicked()
-                        {
-                            self.style = Style::default();
-                            self.kind = WatermarkKind::Text;
-                            self.picture = None;
-                            self.picture_size = 30;
-                            self.picture_error = None;
-                            if let Some(preview) = &mut self.preview {
-                                preview.marked = None;
-                            }
-                            self.angle = -28;
-                            self.scope = Scope::All;
-                            self.tiled = false;
-                            self.range.clear();
-                            self.page = current;
-                        }
-                        if !compact && !status.is_empty() {
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&status)
-                                                .size(12.0)
-                                                .color(palette.secondary_label),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
-                        }
-                    },
-                );
-            });
+                self.angle = -28;
+                self.scope = Scope::All;
+                self.tiled = false;
+                self.range.clear();
+                self.page = current;
+            }
+        });
         if self.confirming {
             let dialog = workspace::show_dialog(ui.ctx(), "save-watermark", |ui| {
+                ui.set_width(350.);
                 workspace::dialog_heading(ui, tr("Save to Current Document", "保存到原文档"));
                 ui.label(tr(
                     "Write the watermark to the current PDF?",
                     "将水印写入当前 PDF？",
                 ));
-                ui.horizontal_wrapped(|ui| {
-                    let cancel = ui.button(tr("Cancel", "取消")).clicked();
-                    let save = ui
-                        .add_enabled(enabled, egui::Button::new(tr("Save", "保存")))
-                        .clicked();
-                    (cancel, save)
-                })
-                .inner
+                workspace::confirm_buttons(ui, tr("Save", "保存"), enabled)
             });
-            let (cancel, save) = dialog.inner;
+            let (save, cancel) = dialog.inner;
+            let save = save.clicked();
             if cancel || save || dialog.dismissed {
                 self.confirming = false;
             }
@@ -924,7 +793,10 @@ impl Form {
                         .desired_rows(text_rows)
                         .margin(egui::Margin::symmetric(11, 9))
                         .char_limit(120)
-                        .hint_text(tr("Internal use only", "仅供内部使用")),
+                        .hint_text(crate::workspace::field_hint(
+                            ui,
+                            tr("Internal use only", "仅供内部使用"),
+                        )),
                 );
             });
             ui.weak(tr(
@@ -1039,6 +911,7 @@ impl Form {
                 .as_ref()
                 .is_some_and(|(style, _)| style.size != self.style.size));
         if text_mode
+            && !self.opening
             && (self.draft_text_stamp != draft_text_stamp
                 || !self
                     .stamp
@@ -1128,7 +1001,7 @@ impl Form {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let change = ui
-                                .add(outline_button(
+                                .add(workspace::outline_button(
                                     tr("Replace…", "更换…"),
                                     &palette,
                                     egui::vec2(62.0, 28.0),
@@ -1214,10 +1087,15 @@ impl Form {
             } else {
                 Color32::from_rgb(235, 237, 240)
             })
-            .inner_margin(18)
+            .inner_margin(workspace::TOOL_CONTENT_MARGIN)
             .show(ui, |ui| {
                 ui.set_min_height((stage_height - 36.0).max(0.0));
                 ui.vertical_centered(|ui| {
+                    if self.opening {
+                        ui.add_space((max_height * 0.5 - 8.).max(0.));
+                        ui.add(egui::Spinner::new().size(16.));
+                        return;
+                    }
                     if !self
                         .preview
                         .as_ref()
@@ -1229,7 +1107,7 @@ impl Form {
                                 let rendered = document.render_watermark_preview(self.page)?;
                                 Ok(Preview {
                                     page: self.page,
-                                    texture: preview_texture(ui.ctx(), &rendered),
+                                    texture: page_texture(ui.ctx(), rendered.clone()),
                                     image: rendered,
                                     drag_image: None,
                                     marked: None,
@@ -1286,7 +1164,7 @@ impl Form {
                                         base.width() as f32,
                                         base.height() as f32,
                                     ),
-                                    texture: preview_texture(ui.ctx(), &image),
+                                    texture: page_texture(ui.ctx(), image),
                                 });
                             }
                             if let Some(patch) = &preview.marked {
@@ -1317,7 +1195,11 @@ impl Form {
                                     if ui
                                         .add_enabled(
                                             self.page > 0,
-                                            outline_button("‹", &palette, egui::vec2(24.0, 26.0)),
+                                            workspace::outline_button(
+                                                "‹",
+                                                &palette,
+                                                egui::vec2(24.0, 26.0),
+                                            ),
                                         )
                                         .on_hover_text(tr("Previous page", "上一页"))
                                         .clicked()
@@ -1342,7 +1224,11 @@ impl Form {
                                     if ui
                                         .add_enabled(
                                             self.page + 1 < document.page_count(),
-                                            outline_button("›", &palette, egui::vec2(24.0, 26.0)),
+                                            workspace::outline_button(
+                                                "›",
+                                                &palette,
+                                                egui::vec2(24.0, 26.0),
+                                            ),
                                         )
                                         .on_hover_text(tr("Next page", "下一页"))
                                         .clicked()
@@ -1368,6 +1254,20 @@ fn drag_preview(image: &RgbaImage) -> RgbaImage {
         let source_y = (y * image.height() + image.height() / 2) / height;
         *image.get_pixel(source_x, source_y)
     })
+}
+
+// The PDF page and its composited patches are opaque. Picture thumbnails may
+// have transparency and still need the regular alpha conversion.
+fn page_texture(context: &Context, image: RgbaImage) -> egui::TextureHandle {
+    let page = pdf::RenderedPage {
+        size: [image.width() as usize, image.height() as usize],
+        pixels: image.into_raw(),
+    };
+    context.load_texture(
+        "watermark-page",
+        crate::reader_render::texture_image(page),
+        egui::TextureOptions::LINEAR,
+    )
 }
 
 fn preview_texture(context: &Context, image: &RgbaImage) -> egui::TextureHandle {
@@ -1760,21 +1660,33 @@ fn style_slider<T: egui::emath::Numeric>(
     }
 }
 
-fn outline_button<'a>(
-    label: &'a str,
-    palette: &workspace::Palette,
-    size: egui::Vec2,
-) -> impl egui::Widget + 'a {
-    workspace::button_surface(
-        egui::Button::new(label).min_size(size),
-        palette.action_background,
-        egui::Stroke::new(1.0, palette.action_border),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_preview_matches_bilinear_mask_sampling() {
+        let stamp = Stamp {
+            ink: Ink::Text {
+                coverage: GrayImage::from_raw(3, 2, vec![0, 78, 255, 189, 16, 64]).unwrap(),
+                color: [20, 30, 40],
+            },
+            size: Vec2::splat(10.),
+            opacity: 30,
+        };
+        let Ink::Text { coverage, .. } = &stamp.ink else {
+            unreachable!()
+        };
+        for x in -1..=33 {
+            for y in -1..=33 {
+                let (u, v) = (x as f32 / 32., y as f32 / 32.);
+                assert_eq!(
+                    stamp.sample(u, v).map(|(_, a)| a),
+                    image::imageops::sample_bilinear(coverage, u, v).map(|pixel| pixel[0])
+                );
+            }
+        }
+    }
 
     #[test]
     fn color_hex_round_trips_and_rejects_incomplete_input() {
@@ -1914,8 +1826,9 @@ mod tests {
                 "内部资料\n仅供审阅\n请勿外传",
             )
         );
+        form.set_source(&source, 0, 1);
         for size in [egui::vec2(1000.0, 650.0), egui::vec2(460.0, 350.0)] {
-            for _ in 0..2 {
+            for pass in 0..2 {
                 let output = context.run(
                     egui::RawInput {
                         max_texture_side: Some(4096),
@@ -1928,6 +1841,11 @@ mod tests {
                         });
                     },
                 );
+                if size.x == 1000. && pass == 0 {
+                    assert!(form.preview.is_none() && form.stamp.is_none());
+                } else {
+                    assert!(form.preview.is_some() && form.stamp.is_some());
+                }
                 if let Some(text) = output.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text)
                         if text.galley.job.text
@@ -1959,6 +1877,19 @@ mod tests {
                     );
                 }
             }
+        }
+        // A changed document needs a fresh page, but the watermark settings survive.
+        form.set_source(&source, 0, 1);
+        assert!(form.preview.is_some() && !form.opening);
+        form.set_source(&source, 0, 2);
+        assert!(form.preview.is_none() && form.opening);
+        assert_eq!(form.pages(0, 3).unwrap(), [0, 2]);
+        for _ in 0..2 {
+            let _ = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    form.show(ui, &document, 0);
+                });
+            });
         }
         // Rotate through several drag frames, then release for a full-resolution patch.
         let mut uploaded = 0;

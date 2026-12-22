@@ -1,7 +1,9 @@
 mod file_picker;
 mod insert_pages;
+mod merge_workspace;
 mod opening;
 mod page_workspace;
+mod split;
 use file_picker::Dialog as FileDialog;
 mod text_edit;
 use super::text_box;
@@ -106,6 +108,7 @@ fn compact_tab_title(ui: &egui::Ui, title: &str, active: bool, width: f32) -> Ar
 }
 
 struct OpenDocument<'engine> {
+    tool_drafts: HashMap<Tool, ToolDraft>,
     document: pdf::Document<'engine>,
     path: PathBuf,
     page: u16,
@@ -528,10 +531,7 @@ enum PdfTool {
         passwords: HashMap<PathBuf, String>,
         options: super::merge_pdf::Options,
     },
-    Split {
-        range: String,
-        size: String,
-    },
+    Split(split::Settings),
     Images {
         inputs: Vec<PathBuf>,
         paper: super::image_convert::Paper,
@@ -548,8 +548,11 @@ impl Tool {
 }
 
 enum ToolDraft {
-    Pdf(PdfTool),
+    // Absence means first use. An explicit clear must survive navigation.
+    Cleared,
+    Pdf(PdfTool, Option<Box<page_workspace::Grid>>),
     Batch(BatchOptions),
+    Watermark(Box<super::watermark::Form>),
 }
 
 struct BatchOptions {
@@ -633,7 +636,7 @@ pub(super) struct Reader<'engine> {
     watermark: Option<super::watermark::Form>,
     // Session-only drafts, including protected input passwords, never enter egui storage.
     drafts: HashMap<Tool, ToolDraft>,
-    tool_sources: HashMap<Tool, Option<usize>>,
+    source_cleared: bool,
     batch_options: Option<BatchOptions>,
     job: Option<super::background::Job>,
     print_options: Option<PrintOptions>,
@@ -646,6 +649,8 @@ pub(super) struct Reader<'engine> {
     insert_pages: Option<insert_pages::InsertDialog>,
     organize_grid: page_workspace::Grid,
     extract_grid: page_workspace::Grid,
+    split_grid: page_workspace::Grid,
+    merge_grid: merge_workspace::MergeGrid,
     close_request: Option<CloseRequest>,
     page_number_dialog: Option<PageNumberDialog>,
     allow_close: bool,
@@ -723,7 +728,7 @@ impl<'engine> Reader<'engine> {
             pdf_tool: None,
             watermark: None,
             drafts: HashMap::new(),
-            tool_sources: HashMap::new(),
+            source_cleared: false,
             batch_options: None,
             job: None,
             print_options: None,
@@ -736,6 +741,8 @@ impl<'engine> Reader<'engine> {
             insert_pages: None,
             organize_grid: Default::default(),
             extract_grid: Default::default(),
+            split_grid: Default::default(),
+            merge_grid: Default::default(),
             close_request: None,
             page_number_dialog: None,
             allow_close: false,
@@ -804,10 +811,8 @@ impl<'engine> Reader<'engine> {
         if matches!(target, OpenTarget::Reader) && self.workspace != Tool::Reader {
             self.choose_workspace(Tool::Reader);
         }
-        if self.workspace.uses_pdf_source() {
-            self.tool_sources.insert(self.workspace, Some(index));
-        }
         self.activate(context, Some(index));
+        self.use_current_pdf();
     }
 
     fn active_document(&self) -> Option<&OpenDocument<'engine>> {
@@ -815,6 +820,25 @@ impl<'engine> Reader<'engine> {
     }
 
     fn activate(&mut self, context: &egui::Context, index: Option<usize>) {
+        let switch = self.active != index && self.workspace.uses_pdf_source();
+        if switch {
+            self.stash_tool();
+        }
+        // Keep settings for inactive tabs without holding each full-page preview.
+        if let Some(old) = self.active.filter(|&old| Some(old) != index) {
+            if let Some(ToolDraft::Watermark(form)) =
+                self.documents[old].tool_drafts.get_mut(&Tool::Watermark)
+            {
+                form.discard_preview();
+            }
+        }
+        self.set_active_tab(context, index);
+        if switch {
+            self.restore_tool();
+        }
+    }
+
+    fn set_active_tab(&mut self, context: &egui::Context, index: Option<usize>) {
         // The empty workspace exposes the tools without changing the reading preference.
         if self.active.is_some() != index.is_some() {
             self.rail_visible = index.is_none() || self.preferred_rail_visible;
@@ -860,14 +884,103 @@ impl<'engine> Reader<'engine> {
     }
 
     fn source_index(&self) -> Option<usize> {
-        self.tool_sources
-            .get(&self.workspace)
-            .copied()
-            .unwrap_or(self.active)
+        self.active.filter(|_| !self.source_cleared)
     }
 
     fn source_document(&self) -> Option<&OpenDocument<'engine>> {
         self.source_index().and_then(|i| self.documents.get(i))
+    }
+
+    fn current_grid(&mut self) -> Option<&mut page_workspace::Grid> {
+        match self.workspace {
+            Tool::Organize => Some(&mut self.organize_grid),
+            Tool::Extract => Some(&mut self.extract_grid),
+            Tool::Split => Some(&mut self.split_grid),
+            _ => None,
+        }
+    }
+
+    // Single-document drafts belong to the open tab, so closing or renumbering
+    // tabs cannot transfer settings to a different PDF. Merge and Images are global.
+    fn stash_tool(&mut self) {
+        let draft = if let Some(form) = self.pdf_tool.take() {
+            let grid = self.current_grid().map(|grid| {
+                grid.suspend();
+                Box::new(std::mem::take(grid))
+            });
+            ToolDraft::Pdf(form, grid)
+        } else if let Some(form) = self.batch_options.take() {
+            ToolDraft::Batch(form)
+        } else if let Some(form) = self.watermark.take() {
+            ToolDraft::Watermark(Box::new(form))
+        } else {
+            return;
+        };
+        if self.workspace.uses_pdf_source() {
+            if self.source_cleared {
+                return;
+            }
+            if let Some(i) = self.active {
+                self.documents[i].tool_drafts.insert(self.workspace, draft);
+                return;
+            }
+        }
+        // The merge list is shared, but an empty list should only seed a PDF
+        // that has not already been cleared or removed in this tab.
+        if matches!(&draft, ToolDraft::Pdf(PdfTool::Merge { paths, .. }, _) if paths.is_empty()) {
+            if let Some(i) = self.active {
+                self.documents[i]
+                    .tool_drafts
+                    .insert(Tool::Merge, ToolDraft::Cleared);
+            }
+        }
+        self.drafts.insert(self.workspace, draft);
+    }
+
+    fn restore_tool(&mut self) {
+        self.source_cleared = false;
+        let tool = self.workspace;
+        let draft = match self.active {
+            Some(i) if tool.uses_pdf_source() => self.documents[i].tool_drafts.remove(&tool),
+            _ => self.drafts.remove(&tool),
+        };
+        match draft {
+            Some(ToolDraft::Cleared) => self.reset_workspace(),
+            Some(ToolDraft::Pdf(form, grid)) => {
+                self.pdf_tool = Some(form);
+                if let (Some(slot), Some(grid)) = (self.current_grid(), grid) {
+                    *slot = *grid;
+                }
+            }
+            Some(ToolDraft::Batch(form)) => self.batch_options = Some(form),
+            Some(ToolDraft::Watermark(form)) => self.watermark = Some(*form),
+            None => self.init_workspace(),
+        }
+        if tool == Tool::Merge
+            && matches!(&self.pdf_tool, Some(PdfTool::Merge { paths, .. }) if paths.is_empty())
+            && self
+                .active_document()
+                .is_some_and(|doc| !doc.tool_drafts.contains_key(&tool))
+        {
+            self.add_current_to_merge();
+        }
+    }
+
+    fn use_current_pdf(&mut self) {
+        let Some(index) = self.active.filter(|_| self.source_cleared) else {
+            return;
+        };
+        self.error = None;
+        let drafts = &mut self.documents[index].tool_drafts;
+        match drafts.get(&self.workspace) {
+            Some(ToolDraft::Cleared) => {
+                drafts.remove(&self.workspace);
+                self.source_cleared = false;
+            }
+            // Closing the previous tab left the neighbouring tab's draft intact.
+            Some(_) => self.restore_tool(),
+            None => self.source_cleared = false,
+        }
     }
 
     fn choose_workspace(&mut self, tool: Tool) {
@@ -875,32 +988,27 @@ impl<'engine> Reader<'engine> {
         if self.workspace == tool {
             return;
         }
-        if let Some(form) = self.pdf_tool.take() {
-            self.drafts.insert(self.workspace, ToolDraft::Pdf(form));
-        } else if let Some(form) = self.batch_options.take() {
-            self.drafts.insert(self.workspace, ToolDraft::Batch(form));
-        }
-        self.organize_grid.suspend();
-        self.extract_grid.suspend();
+        self.stash_tool();
+        self.merge_grid.suspend();
         self.workspace = tool;
-        if tool.uses_pdf_source() {
-            self.tool_sources.entry(tool).or_insert(self.active);
-        }
-        match self.drafts.remove(&tool) {
-            Some(ToolDraft::Pdf(form)) => self.pdf_tool = Some(form),
-            Some(ToolDraft::Batch(form)) => self.batch_options = Some(form),
-            None => self.init_workspace(),
-        }
+        self.restore_tool();
     }
 
     fn reset_workspace(&mut self) {
-        if self.workspace.uses_pdf_source() {
-            self.tool_sources.insert(self.workspace, None);
+        self.source_cleared = self.workspace.uses_pdf_source();
+        if self.source_cleared {
+            if let Some(i) = self.active {
+                self.documents[i]
+                    .tool_drafts
+                    .insert(self.workspace, ToolDraft::Cleared);
+            }
         }
         match self.workspace {
             Tool::Office => self.office_source = None,
             Tool::Organize => self.organize_grid = Default::default(),
             Tool::Extract => self.extract_grid = Default::default(),
+            Tool::Split => self.split_grid = Default::default(),
+            Tool::Merge => self.merge_grid = Default::default(),
             Tool::Watermark => self.watermark = None,
             _ => {}
         }
@@ -935,10 +1043,7 @@ impl<'engine> Reader<'engine> {
                 self.pdf_tool = Some(PdfTool::Compress(super::compress_pdf::Level::Balanced))
             }
             Tool::Split => {
-                self.pdf_tool = Some(PdfTool::Split {
-                    range: String::new(),
-                    size: "1".into(),
-                });
+                self.pdf_tool = Some(PdfTool::Split(split::Settings::new()));
             }
             Tool::Extract | Tool::Organize => {
                 self.pdf_tool = Some(PdfTool::ExportPages {
@@ -968,6 +1073,8 @@ impl<'engine> Reader<'engine> {
         self.insert_pages.is_some()
             || (self.workspace == Tool::Organize && self.organize_grid.confirming())
             || (self.workspace == Tool::Extract && self.extract_grid.confirming())
+            || (self.workspace == Tool::Split && self.split_grid.confirming())
+            || (self.workspace == Tool::Merge && self.merge_grid.confirming())
             || matches!(
                 self.edit_dialog,
                 Some(editing::Dialog::Annotations { .. } | editing::Dialog::DeletePage(_))
@@ -1208,6 +1315,24 @@ impl<'engine> Reader<'engine> {
         });
     }
 
+    fn open_page_annotations(&mut self) {
+        let Some(doc) = self.active_document() else {
+            return;
+        };
+        match doc.document.annotation_list(doc.page) {
+            Ok(items) => {
+                self.edit_dialog = Some(editing::Dialog::Annotations {
+                    page: doc.page,
+                    items,
+                    selected: None,
+                    text: String::new(),
+                });
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     fn show_edit_dialog(&mut self, context: &egui::Context) {
         let Some(mut dialog) = self.edit_dialog.take() else {
             return;
@@ -1215,24 +1340,13 @@ impl<'engine> Reader<'engine> {
         let Some(open) = self.active_document() else {
             return;
         };
-        let annotations = if matches!(dialog, editing::Dialog::Annotations { .. }) {
-            match open.document.annotations(open.page) {
-                Ok(annotations) => annotations,
-                Err(error) => {
-                    self.error = Some(error);
-                    return;
-                }
-            }
-        } else {
-            Vec::new()
-        };
         let highlighting = matches!(dialog, editing::Dialog::Highlight { .. })
             && matches!(
                 open.page_tool,
                 Some(editing::PageTool::HighlightText { .. })
             );
         let mut visible = true;
-        if let Some(action) = editing::show(&mut dialog, context, &annotations, &mut visible) {
+        if let Some(action) = editing::show(&mut dialog, context, &mut visible) {
             if let editing::EditAction::MoveNote(annotation) = action {
                 if let Some(index) = self.active {
                     self.documents[index].page_tool = Some(editing::PageTool::MoveNote(annotation));
@@ -1294,13 +1408,9 @@ impl<'engine> Reader<'engine> {
     }
 
     fn close_tab(&mut self, context: &egui::Context, index: usize) {
-        // Closing a source must not silently redirect a pending export to its neighbour.
-        for source in self.tool_sources.values_mut() {
-            *source = match *source {
-                Some(i) if i == index => None,
-                Some(i) if i > index => Some(i - 1),
-                other => other,
-            };
+        // Do not turn a close into an implicit selection of the neighbouring PDF.
+        if self.active == Some(index) && self.workspace.uses_pdf_source() {
+            self.reset_workspace();
         }
         self.documents.remove(index);
         let active = self.active.and_then(|active| {
@@ -1312,7 +1422,7 @@ impl<'engine> Reader<'engine> {
                 Some(active.min(self.documents.len() - 1))
             }
         });
-        self.activate(context, active);
+        self.set_active_tab(context, active);
     }
 
     fn request_app_close(&mut self, context: &egui::Context) {
@@ -1411,64 +1521,19 @@ impl<'engine> Reader<'engine> {
                     .on_hover_text(name.as_ref());
                 });
             });
-            let button_height = 32.0;
+            let button_height = workspace::DIALOG_BUTTON_HEIGHT;
             let space_to_bottom = ui.min_rect().bottom() - ui.cursor().top();
-            ui.add_space((space_to_bottom - button_height).max(22.0));
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
-                |ui| {
-                    let save = ui
-                        .add_sized(
-                            [76.0, button_height],
-                            workspace::button_surface(
-                                egui::Button::new(
-                                    egui::RichText::new(tr("Save", "保存"))
-                                        .color(egui::Color32::WHITE)
-                                        .family(egui::FontFamily::Name("ui-bold".into())),
-                                ),
-                                palette.primary,
-                                egui::Stroke::NONE,
-                            ),
-                        )
-                        .clicked();
-                    let border = egui::Stroke::new(1.0, palette.rule);
-                    let copy = ui
-                        .add_sized(
-                            [88.0, button_height],
-                            workspace::button_surface(
-                                egui::Button::new(tr("Save As…", "另存为…")),
-                                palette.action_background,
-                                border,
-                            ),
-                        )
-                        .clicked();
-                    let cancel = ui
-                        .add_sized(
-                            [64.0, button_height],
-                            workspace::button_surface(
-                                egui::Button::new(tr("Cancel", "取消")),
-                                palette.action_background,
-                                border,
-                            ),
-                        )
-                        .clicked();
-                    let discard = ui
-                        .add_sized(
-                            [112.0, button_height],
-                            workspace::button_surface(
-                                egui::Button::new(
-                                    egui::RichText::new(tr("Discard changes", "放弃改动"))
-                                        .color(palette.icon_accent),
-                                ),
-                                palette.action_background,
-                                border,
-                            ),
-                        )
-                        .clicked();
-                    (discard, save, copy, cancel)
-                },
-            )
-            .inner
+            ui.add_space((space_to_bottom - button_height - 12.).max(10.));
+            workspace::dialog_footer(ui, |ui| {
+                let save = workspace::dialog_button(ui, tr("Save", "保存"), true, true).clicked();
+                let copy =
+                    workspace::dialog_button(ui, tr("Save As…", "另存为…"), false, true).clicked();
+                let cancel =
+                    workspace::dialog_button(ui, tr("Cancel", "取消"), false, true).clicked();
+                let discard =
+                    workspace::discard_button(ui, tr("Discard changes", "放弃改动")).clicked();
+                (discard, save, copy, cancel)
+            })
         });
         let (discard, save, copy, cancel) = modal.inner;
         let enter = modal.is_top_modal
@@ -1577,7 +1642,6 @@ impl<'engine> Reader<'engine> {
             ))
             .clicked()
         {
-            self.tool_sources.insert(Tool::Watermark, self.active);
             self.choose_workspace(Tool::Watermark);
             ui.close_menu();
             return;
@@ -1639,11 +1703,7 @@ impl<'engine> Reader<'engine> {
             ))
             .clicked()
         {
-            self.error = None;
-            self.edit_dialog = Some(editing::Dialog::Annotations {
-                selected: None,
-                text: String::new(),
-            });
+            self.open_page_annotations();
             ui.close_menu();
         } else if ui
             .add_enabled(
@@ -1808,53 +1868,15 @@ impl<'engine> Reader<'engine> {
                         .truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let feedback = if self.workspace == Tool::Watermark {
-                            let icon =
-                                workspace::texture(context, toolbar_icon!("message-square-text"));
-                            ui.add(
-                                egui::Button::image_and_text(
-                                    egui::Image::new((icon.id(), egui::Vec2::splat(14.0)))
-                                        .tint(palette.action_ink),
-                                    tr("Feedback", "反馈"),
-                                )
-                                .frame(false)
-                                .min_size(egui::vec2(76.0, workspace::HEADER_BUTTON_HEIGHT)),
-                            )
-                        } else {
-                            workspace::action(
-                                ui,
-                                toolbar_icon!("message-square-text"),
-                                tr("Feedback", "反馈"),
-                                egui::vec2(90.0, workspace::HEADER_BUTTON_HEIGHT),
-                                false,
-                                false,
-                            )
-                        };
+                        let feedback = workspace::action(
+                            ui,
+                            toolbar_icon!("message-square-text"),
+                            tr("Feedback", "反馈"),
+                            egui::vec2(90.0, workspace::HEADER_BUTTON_HEIGHT),
+                            workspace::ActionStyle::Normal,
+                        );
                         if feedback.clicked() {
                             Self::open_feedback(context);
-                        }
-                        if self.workspace != Tool::Reader {
-                            ui.add_enabled_ui(self.workspace_can_switch(), |ui| {
-                                if ui
-                                    .button(tr("Clear", "清空"))
-                                    .on_hover_text(tr(
-                                        "Clear this tool’s files and settings",
-                                        "清空当前工具的文件和设置",
-                                    ))
-                                    .clicked()
-                                {
-                                    self.reset_workspace();
-                                }
-                                if self.workspace.uses_pdf_source()
-                                    && self.active.is_some()
-                                    && self.source_index() != self.active
-                                    && ui
-                                        .button(tr("Use Current PDF", "使用正在阅读的 PDF"))
-                                        .clicked()
-                                {
-                                    self.tool_sources.insert(self.workspace, self.active);
-                                }
-                            });
                         }
                         if self.workspace == Tool::Reader {
                             let open = ui
@@ -1866,8 +1888,7 @@ impl<'engine> Reader<'engine> {
                                             toolbar_icon!("folder-open"),
                                             tr("Open PDF", "打开 PDF"),
                                             egui::vec2(103.0, workspace::HEADER_BUTTON_HEIGHT),
-                                            true,
-                                            false,
+                                            workspace::ActionStyle::AccentIcon,
                                         )
                                     },
                                 )
@@ -2048,7 +2069,7 @@ impl<'engine> Reader<'engine> {
                                     labels.into_iter().enumerate()
                                 {
                                     ui.push_id(&open.path, |ui| {
-                                        let (tab, _) = ui.allocate_exact_size(
+                                        let (tab, tab_response) = ui.allocate_exact_size(
                                             egui::vec2(widths[index], TAB_HEIGHT),
                                             egui::Sense::hover(),
                                         );
@@ -2093,13 +2114,13 @@ impl<'engine> Reader<'engine> {
                                         });
 
                                         let painter = ui.painter();
+                                        let corners = egui::CornerRadius {
+                                            nw: 8,
+                                            ne: 8,
+                                            sw: 0,
+                                            se: 0,
+                                        };
                                         if active {
-                                            let corners = egui::CornerRadius {
-                                                nw: 8,
-                                                ne: 8,
-                                                sw: 0,
-                                                se: 0,
-                                            };
                                             painter.rect_filled(tab, corners, palette.rule);
                                             let inner = egui::Rect::from_min_max(
                                                 tab.min + egui::vec2(1.0, 1.0),
@@ -2115,11 +2136,36 @@ impl<'engine> Reader<'engine> {
                                                 palette.paper,
                                             );
                                         }
-                                        if !active && choose.hovered() {
-                                            painter.rect_filled(title_rect, 5, palette.rail_hover);
+                                        let pressed = dismiss.is_pointer_button_down_on();
+                                        let close_hovered = dismiss.hovered() || pressed;
+                                        if !active
+                                            && (tab_response.hovered()
+                                                || choose.hovered()
+                                                || close_hovered)
+                                        {
+                                            painter.rect_filled(tab, corners, palette.rail_hover);
                                         }
-                                        if dismiss.hovered() {
-                                            painter.rect_filled(close_rect, 5, palette.rail_hover);
+                                        // Keep the full hit target around the square background.
+                                        if close_hovered {
+                                            let background = egui::Rect::from_center_size(
+                                                close_rect.center(),
+                                                egui::Vec2::splat(20.),
+                                            );
+                                            painter.rect_filled(
+                                                background,
+                                                5,
+                                                if !active {
+                                                    palette.label.gamma_multiply(if pressed {
+                                                        0.20
+                                                    } else {
+                                                        0.10
+                                                    })
+                                                } else if pressed {
+                                                    palette.rule
+                                                } else {
+                                                    palette.rail_hover
+                                                },
+                                            );
                                         }
                                         workspace::button_focus(ui, &choose, 5);
                                         workspace::button_focus(ui, &dismiss, 5);
@@ -2152,8 +2198,8 @@ impl<'engine> Reader<'engine> {
                                         let center = close_rect.center();
                                         let stroke = egui::Stroke::new(
                                             1.2,
-                                            if dismiss.hovered() {
-                                                ink
+                                            if close_hovered {
+                                                palette.label
                                             } else {
                                                 palette.secondary_label
                                             },
@@ -2464,38 +2510,9 @@ impl<'engine> Reader<'engine> {
             }
             ui.add_space(6.0);
             ui.separator();
-            ui.add_space(6.0);
-            // Measure the footer independently of the modal area size from the previous frame.
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 30.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    let submit = ui
-                        .add_enabled(
-                            valid,
-                            workspace::button_surface(
-                                egui::Button::new(
-                                    egui::RichText::new(tr("Continue Saving", "继续保存"))
-                                        .color(egui::Color32::WHITE),
-                                )
-                                .min_size(egui::vec2(98.0, 30.0)),
-                                palette.primary,
-                                egui::Stroke::NONE,
-                            ),
-                        )
-                        .clicked();
-                    let cancel = ui
-                        .add(workspace::button_surface(
-                            egui::Button::new(tr("Cancel", "取消"))
-                                .min_size(egui::vec2(70.0, 30.0)),
-                            palette.paper,
-                            egui::Stroke::new(1.0, palette.rule),
-                        ))
-                        .clicked();
-                    (submit, cancel)
-                },
-            )
-            .inner
+            let (submit, cancel) =
+                workspace::confirm_buttons(ui, tr("Continue Saving", "继续保存"), valid);
+            (submit.clicked(), cancel)
         });
         let (submit, cancel) = card.inner;
         if cancel || card.dismissed {
@@ -2535,14 +2552,8 @@ impl<'engine> Reader<'engine> {
     ) -> egui::Response {
         let label = ui.label(label);
         let right = ui.available_rect_before_wrap().right();
-        let text = Self::password_input(
-            ui,
-            egui::TextEdit::singleline(value)
-                .password(!*visible)
-                .hint_text(placeholder),
-            34,
-        )
-        .labelled_by(label.id);
+        let text =
+            workspace::form_input(ui, value, placeholder, !*visible, 34).labelled_by(label.id);
         let eye = egui::Rect::from_center_size(
             egui::pos2(right - 17.0, text.rect.center().y),
             egui::vec2(28.0, 27.0),
@@ -2592,41 +2603,6 @@ impl<'engine> Reader<'engine> {
             *visible = !*visible;
         }
         text
-    }
-
-    fn password_input(
-        ui: &mut egui::Ui,
-        input: egui::TextEdit<'_>,
-        right_padding: i8,
-    ) -> egui::Response {
-        let palette = Palette::new(ui.ctx());
-        ui.scope(|ui| {
-            let visuals = ui.visuals_mut();
-            visuals.extreme_bg_color = palette.paper;
-            visuals.selection.stroke = egui::Stroke::new(1.25, palette.accent);
-            for state in [
-                &mut visuals.widgets.inactive,
-                &mut visuals.widgets.active,
-                &mut visuals.widgets.hovered,
-            ] {
-                state.bg_stroke = egui::Stroke::new(1.0, palette.rule);
-                state.corner_radius = egui::CornerRadius::same(6);
-                state.expansion = 0.0;
-            }
-            ui.add_sized(
-                [ui.available_width(), 30.0],
-                input
-                    .font(egui::TextStyle::Body)
-                    .vertical_align(egui::Align::Center)
-                    .margin(egui::Margin {
-                        left: 8,
-                        right: right_padding,
-                        top: 6,
-                        bottom: 6,
-                    }),
-            )
-        })
-        .inner
     }
 
     fn finish_password_save(
@@ -2754,13 +2730,9 @@ impl<'engine> Reader<'engine> {
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(error).wrap().selectable(true));
                 });
-            ui.add_space(10.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 30.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| workspace::form_button(ui, tr("OK", "确定"), 76.0, true),
-            )
-            .inner
+            workspace::dialog_footer(ui, |ui| {
+                workspace::dialog_button(ui, tr("OK", "确定"), true, true).clicked()
+            })
         });
         if dialog.inner || dialog.dismissed || dialog.backdrop_clicked {
             self.error_notice = None;
@@ -2782,14 +2754,8 @@ impl<'engine> Reader<'engine> {
             ui.add(egui::Label::new(name.as_ref()).truncate())
                 .on_hover_text(name.as_ref());
             ui.add_space(8.0);
-            let input = Self::password_input(
-                ui,
-                egui::TextEdit::singleline(&mut prompt.password)
-                    .password(true)
-                    .hint_text(tr("PDF password", "PDF 密码"))
-                    .hint_text_font(egui::TextStyle::Body),
-                8,
-            );
+            let input =
+                workspace::form_password(ui, &mut prompt.password, tr("PDF password", "PDF 密码"));
             if !input.has_focus() && !input.lost_focus() {
                 input.request_focus();
             }
@@ -2804,18 +2770,12 @@ impl<'engine> Reader<'engine> {
                     tr("Incorrect password. Try again.", "密码错误，请重试。"),
                 );
             }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let submit = workspace::form_button(ui, tr("Unlock", "解锁"), 76.0, true)
-                        || (input.lost_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-                    let cancel = workspace::form_button(ui, tr("Cancel", "取消"), 72.0, true);
-                    (submit, cancel)
-                })
-                .inner
-            })
-            .inner
+            let (submit, cancel) = workspace::confirm_buttons(ui, tr("Unlock", "解锁"), true);
+            (
+                submit.clicked()
+                    || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))),
+                cancel,
+            )
         });
         let (submit, cancel) = card.inner;
         let open = !cancel && !card.dismissed;
@@ -3041,10 +3001,12 @@ impl<'engine> Reader<'engine> {
                 workspace::dialog_heading(ui, title);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Pages", "页码"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dialog.range)
-                            .hint_text(tr("All pages, or 1–3, 5", "全部页，或输入 1–3, 5")),
-                    );
+                    ui.add(egui::TextEdit::singleline(&mut dialog.range).hint_text(
+                        crate::workspace::field_hint(
+                            ui,
+                            tr("All pages, or 1–3, 5", "全部页，或输入 1–3, 5"),
+                        ),
+                    ));
                     if ui.button(tr("Current page", "当前页")).clicked() {
                         dialog.range = (open.page + 1).to_string();
                     }
@@ -3094,20 +3056,30 @@ impl<'engine> Reader<'engine> {
                 });
                 #[cfg(all(unix, not(target_os = "macos")))]
                 dialog.printers.show(ui, &mut dialog.queue);
-                ui.horizontal(|ui| {
+                workspace::dialog_footer(ui, |ui| {
                     #[cfg(not(target_os = "macos"))]
-                    if ui.button(tr("Send to printer", "发送到打印机")).clicked() {
+                    if workspace::dialog_button(
+                        ui,
+                        tr("Send to printer", "发送到打印机"),
+                        true,
+                        true,
+                    )
+                    .clicked()
+                    {
                         action = Some(false);
                     }
-                    if ui
-                        .button(tr("Save print-ready PDF…", "保存打印版 PDF…"))
-                        .clicked()
+                    if workspace::dialog_button(
+                        ui,
+                        tr("Save print-ready PDF…", "保存打印版 PDF…"),
+                        cfg!(target_os = "macos"),
+                        true,
+                    )
+                    .clicked()
                     {
                         action = Some(true);
                     }
-                    ui.button(tr("Cancel", "取消")).clicked()
+                    workspace::dialog_button(ui, tr("Cancel", "取消"), false, true).clicked()
                 })
-                .inner
             });
             (!card.inner && !card.dismissed, action)
         };
@@ -3393,14 +3365,10 @@ impl<'engine> Reader<'engine> {
                     } else {
                         ui.spinner();
                     }
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            workspace::form_button(ui, tr("Cancel", "取消"), 72.0, can_cancel)
-                        })
-                        .inner
+                    workspace::dialog_footer(ui, |ui| {
+                        workspace::dialog_button(ui, tr("Cancel", "取消"), false, can_cancel)
+                            .clicked()
                     })
-                    .inner
                 },
             );
             if progress.dismissed || progress.inner {
@@ -3410,68 +3378,123 @@ impl<'engine> Reader<'engine> {
         }
     }
 
-    fn show_batch_export(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
-        if self.job.is_some() {
-            return;
-        }
-        let Some(mut export) = self.batch_options.take() else {
-            return;
-        };
+    fn show_export_form(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+        let tool = self.workspace;
         let mut submit = false;
-        ui.scope(|ui| {
-            workspace::tool_intro(ui, self.workspace);
-            let source = self.tool_source(ui, context);
-            let all = tr("All Pages", "全部页面");
-            let custom = tr("Selected Pages", "指定页码");
-            workspace::form_label(ui, tr("Export Pages", "导出页面"));
-            let range_label = if export.custom_range { custom } else { all };
-            workspace::form_combo(ui, "batch-range", range_label, |ui| {
-                workspace::field_option(ui, &mut export.custom_range, false, all);
-                workspace::field_option(ui, &mut export.custom_range, true, custom);
-            });
-            if export.custom_range {
-                ui.add_space(12.0);
-                workspace::form_label(ui, tr("Page Range", "页码范围"));
-                workspace::form_text(ui, &mut export.range, "1–3, 5");
-                workspace::form_hint(
+        tool_form(ui, tool, &Palette::new(context), |ui| {
+            if tool == Tool::Organize {
+                if workspace::text_action(
                     ui,
-                    tr(
-                        "Enter page numbers or ranges. Pages are exported once.",
-                        "输入单个页码或页码范围，每个页面只导出一次。",
-                    ),
-                );
+                    tr("Back to thumbnails", "返回缩略图"),
+                    false,
+                    self.modal_allowed(),
+                )
+                .clicked()
+                {
+                    self.organize_grid.manual = false;
+                    return;
+                }
+                ui.add_space(12.);
             }
-            submit = workspace::form_submit(
-                ui,
-                self.workspace,
-                source && (!export.custom_range || !export.range.trim().is_empty()),
-            );
+            workspace::tool_intro(ui, tool);
+            if tool == Tool::Office {
+                self.show_office_tool(ui, context);
+            } else if self.pdf_tool.is_some() {
+                ui.add_enabled_ui(self.modal_allowed(), |ui| self.show_pdf_tool(ui, context));
+            } else {
+                self.show_batch_export(ui, context);
+            }
+            let ready = match tool {
+                Tool::Office => self.office_source.is_some(),
+                Tool::Images => {
+                    matches!(&self.pdf_tool, Some(PdfTool::Images {inputs, ..}) if !inputs.is_empty())
+                }
+                _ => {
+                    self.source_document().is_some()
+                        && !self
+                            .batch_options
+                            .as_ref()
+                            .is_some_and(|o| o.custom_range && o.range.trim().is_empty())
+                }
+            };
+            ui.add_space(15.);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().button_padding = egui::vec2(12., 6.);
+                submit = workspace::ToolFooter::button(
+                    ui,
+                    tool.export_action(),
+                    true,
+                    ready && self.workspace_can_switch(),
+                );
+            });
+            ui.add_space(18.);
         });
         if submit {
-            if let Some(index) = self.source_index() {
-                let name = &self.documents[index].path;
-                let stem = name
-                    .file_stem()
-                    .unwrap_or(name.as_os_str())
-                    .to_string_lossy();
-                let dialog = if let Some(ext) = export.format.extension() {
-                    FileDialog::files(export.format.label(), &[ext])
-                        .save(format!("{stem}-export.{ext}"))
-                } else {
-                    FileDialog::folder()
-                };
-                self.choose_file(dialog, |reader, ctx, path| {
-                    if let Some(options) = reader.batch_options.take() {
-                        let result = reader.start_batch_export(ctx, &options, path);
-                        reader.batch_options = Some(options);
-                        result?;
-                        reader.choose_workspace(Tool::Reader);
-                    }
-                    Ok(())
-                });
+            if tool == Tool::Office {
+                if let Some(source) = self.office_source.clone() {
+                    self.convert_office_document(context, source);
+                }
+            } else if self.pdf_tool.is_some() {
+                self.choose_tool_output();
+            } else {
+                self.choose_batch_output();
             }
         }
-        self.batch_options = Some(export);
+    }
+
+    fn show_batch_export(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+        self.tool_source(ui, context);
+        let Some(export) = self.batch_options.as_mut() else {
+            return;
+        };
+        let all = tr("All Pages", "全部页面");
+        let custom = tr("Selected Pages", "指定页码");
+        workspace::form_label(ui, tr("Export Pages", "导出页面"));
+        let range_label = if export.custom_range { custom } else { all };
+        workspace::form_combo(ui, "batch-range", range_label, |ui| {
+            workspace::field_option(ui, &mut export.custom_range, false, all);
+            workspace::field_option(ui, &mut export.custom_range, true, custom);
+        });
+        if export.custom_range {
+            ui.add_space(12.0);
+            workspace::form_label(ui, tr("Page Range", "页码范围"));
+            workspace::form_text(ui, &mut export.range, "1–3, 5");
+            workspace::form_hint(
+                ui,
+                tr(
+                    "Enter page numbers or ranges. Pages are exported once.",
+                    "输入单个页码或页码范围，每个页面只导出一次。",
+                ),
+            );
+        }
+    }
+
+    fn choose_batch_output(&mut self) {
+        let Some(export) = self.batch_options.as_ref() else {
+            return;
+        };
+        if let Some(index) = self.source_index() {
+            let name = &self.documents[index].path;
+            let stem = name
+                .file_stem()
+                .unwrap_or(name.as_os_str())
+                .to_string_lossy();
+            let dialog = if let Some(ext) = export.format.extension() {
+                FileDialog::files(export.format.label(), &[ext])
+                    .save(format!("{stem}-export.{ext}"))
+            } else {
+                FileDialog::folder()
+            };
+            self.choose_file(dialog, |reader, ctx, path| {
+                if let Some(options) = reader.batch_options.take() {
+                    let result = reader.start_batch_export(ctx, &options, path);
+                    reader.batch_options = Some(options);
+                    result?;
+                    reader.choose_workspace(Tool::Reader);
+                }
+                Ok(())
+            });
+        }
     }
 
     fn show_office_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
@@ -3523,11 +3546,6 @@ impl<'engine> Reader<'engine> {
                 self.office_source = None;
             }
             ui.separator();
-        }
-        if workspace::form_submit(ui, Tool::Office, self.office_source.is_some()) {
-            if let Some(source) = self.office_source.clone() {
-                self.convert_office_document(context, source);
-            }
         }
     }
 
@@ -3583,14 +3601,9 @@ impl<'engine> Reader<'engine> {
                     tr("Official LibreOffice download", "LibreOffice 官方下载"),
                     "https://www.libreoffice.org/download/",
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let retry = workspace::form_button(ui, tr("Retry", "重试"), 72.0, true);
-                    let cancel = workspace::form_button(ui, tr("Cancel", "取消"), 72.0, true);
-                    (retry, cancel)
-                })
-                .inner
-            })
-            .inner
+            });
+            let (retry, cancel) = workspace::confirm_buttons(ui, tr("Retry", "重试"), true);
+            (retry.clicked(), cancel)
         });
         let (retry, cancel) = card.inner;
         let visible = !card.dismissed;
@@ -3698,7 +3711,14 @@ impl<'engine> Reader<'engine> {
         Ok(())
     }
 
-    fn tool_source(&mut self, ui: &mut egui::Ui, context: &egui::Context) -> bool {
+    fn empty_pdf_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+        tool_form(ui, self.workspace, &Palette::new(context), |ui| {
+            workspace::tool_intro(ui, self.workspace);
+            ui.add_enabled_ui(self.modal_allowed(), |ui| self.tool_source(ui, context));
+        });
+    }
+
+    fn tool_source(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
         if let Some(path) = drop_tool_input(context, |path| {
             path.extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
@@ -3712,61 +3732,82 @@ impl<'engine> Reader<'engine> {
         ) {
             self.choose_document();
         }
+        if self.source_index().is_none()
+            && self.active_document().is_some()
+            && workspace::current_pdf_choice(ui, self.workspace_can_switch())
+        {
+            self.use_current_pdf();
+            context.request_repaint();
+            return;
+        }
         let name = self
             .source_document()
             .and_then(|open| open.path.file_name())
             .map(|name| name.to_string_lossy().into_owned());
         if let Some(name) = name {
-            ui.horizontal(|ui| {
-                ui.label(tr("Source PDF:", "源 PDF："));
-                ui.add(egui::Label::new(name).truncate());
-            });
+            let clear = ui
+                .horizontal(|ui| {
+                    ui.label(tr("Source PDF:", "源 PDF："));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let clear = workspace::clear_button(ui, 28.).clicked();
+                        ui.add(egui::Label::new(name).truncate());
+                        clear
+                    })
+                    .inner
+                })
+                .inner;
+            if clear {
+                self.reset_workspace();
+                context.request_repaint();
+                return;
+            }
             ui.separator();
             ui.add_space(12.0);
         }
-        self.source_index().is_some()
+    }
+
+    pub(super) fn show_document_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        context: &egui::Context,
+        index: usize,
+        page: Option<u16>,
+    ) -> bool {
+        use workspace::DocumentAction;
+        let path = &self.documents[index].path;
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let action = ui
+            .add_enabled_ui(self.modal_allowed(), |ui| {
+                workspace::document_bar(ui, &name)
+            })
+            .inner;
+        match action {
+            Some(DocumentAction::Clear) => self.reset_workspace(),
+            Some(DocumentAction::Close) => self.request_close_tab(context, index),
+            Some(DocumentAction::Replace) => self.choose_document(),
+            Some(DocumentAction::Back) => {
+                self.activate(context, Some(index));
+                self.choose_workspace(Tool::Reader);
+                if let Some(page) = page {
+                    self.change_page(context, page);
+                }
+            }
+            None => return false,
+        }
+        context.request_repaint();
+        true
     }
 
     fn show_watermark_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
         let Some(index) = self.source_index() else {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add_space(32.0);
-                ui.vertical_centered(|ui| {
-                    let width = (ui.available_width() - 50.0).clamp(0.0, 610.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(width);
-                            workspace::tool_intro(ui, Tool::Watermark);
-                            if workspace::file_choice(
-                                ui,
-                                tr("Choose a PDF or drop it here", "选择 PDF 或拖到此处"),
-                                "",
-                            ) {
-                                self.choose_document();
-                            }
-                        },
-                    );
-                });
-            });
+            self.empty_pdf_tool(ui, context);
             return;
         };
-        let name = self.documents[index]
-            .path
-            .file_name()
-            .unwrap_or(self.documents[index].path.as_os_str())
-            .to_string_lossy();
-        let (replace, close) = super::watermark::document_bar(ui, &name);
-        if close {
-            self.request_close_tab(context, index);
-            if self.source_index().is_none() {
-                context.request_repaint();
-                return;
-            }
-        }
-        if replace {
-            self.choose_document();
+        if self.show_document_bar(ui, context, index, None) {
+            return;
         }
 
         let Some(mut form) = self.watermark.take() else {
@@ -3774,7 +3815,7 @@ impl<'engine> Reader<'engine> {
         };
 
         let open = &self.documents[index];
-        form.set_source(&open.path, open.page);
+        form.set_source(&open.path, open.page, open.revision);
         use super::watermark::Action;
         match form.show(ui, &open.document, open.page) {
             Some(Action::ChoosePicture) => {
@@ -3797,13 +3838,18 @@ impl<'engine> Reader<'engine> {
                             let result = reader.save_watermark(ctx, &form, index, Some(path));
                             reader.watermark = Some(form);
                             result?;
+                            reader.choose_workspace(Tool::Reader);
                         }
                         Ok(())
                     },
                 );
             }
             Some(Action::SaveCurrent) => match self.save_watermark(context, &form, index, None) {
-                Ok(()) => {}
+                Ok(()) => {
+                    self.watermark = Some(form);
+                    self.choose_workspace(Tool::Reader);
+                    return;
+                }
                 Err(error) => self.error = Some(error),
             },
             None => {}
@@ -3827,7 +3873,6 @@ impl<'engine> Reader<'engine> {
                 .edited(engine, open.password.as_deref(), page, form.edit(&pages))?;
         if let Some(destination) = destination {
             staged.save_edited_copy(&open.path, &destination)?;
-            self.choose_workspace(Tool::Reader);
             self.notify_success(tr("Copy saved", "已保存副本"));
         } else {
             let texture =
@@ -3836,240 +3881,134 @@ impl<'engine> Reader<'engine> {
             open.accept_edit(staged, snapshot, texture, page, true);
             open.source_version = version;
             open.saved_revision = open.revision;
-            self.choose_workspace(Tool::Reader);
             self.notify_success(tr("Saved", "已保存"));
         }
         Ok(())
     }
 
     fn show_pdf_tool(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+        if matches!(
+            self.pdf_tool,
+            Some(PdfTool::Compress(_) | PdfTool::ExportPages { .. })
+        ) {
+            self.tool_source(ui, context);
+        }
         let Some(mut tool) = self.pdf_tool.take() else {
             return;
         };
-        let mut save = false;
-        ui.scope(|ui| {
-            workspace::tool_intro(ui, self.workspace);
-            let source = if matches!(
-                tool,
-                PdfTool::Compress(_) | PdfTool::ExportPages { .. } | PdfTool::Split { .. }
-            ) {
-                self.tool_source(ui, context)
-            } else {
-                false
-            };
-            match &mut tool {
-                PdfTool::ExportPages { range, rotation } => {
-                    page_range_field(ui, range);
-                    if self.workspace == Tool::Organize {
-                        ui.add_space(12.0);
-                        workspace::form_label(ui, tr("Clockwise Rotation", "顺时针旋转"));
-                        let unchanged = tr("Keep Original Orientation", "保持原方向");
-                        let label = |angle: PdfPageRenderRotation| {
-                            if angle == PdfPageRenderRotation::None {
-                                unchanged.to_owned()
-                            } else {
-                                format!("{}°", angle.as_degrees())
-                            }
-                        };
-                        workspace::form_combo(ui, "organize-rotation", label(*rotation), |ui| {
-                            for angle in pdf::ROTATIONS {
-                                workspace::field_option(ui, rotation, angle, label(angle));
-                            }
-                        });
-                    }
-                    save = workspace::form_submit(ui, self.workspace, source);
-                }
-                PdfTool::Compress(level) => {
-                    workspace::form_label(ui, tr("Compression", "压缩方式"));
-                    workspace::form_combo(ui, "compression", level.label(), |ui| {
-                        for mode in super::compress_pdf::Level::ALL {
-                            workspace::field_option(ui, level, mode, mode.label());
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.weak(level.description());
-                    save = workspace::form_submit(ui, self.workspace, source);
-                }
-                PdfTool::Split { range, size } => {
-                    page_range_field(ui, range);
+        match &mut tool {
+            PdfTool::ExportPages { range, rotation } => {
+                page_range_field(ui, range);
+                if self.workspace == Tool::Organize {
                     ui.add_space(12.0);
-                    workspace::form_label(ui, tr("Pages per File", "每份页数"));
-                    workspace::form_text(ui, size, "1");
-                    save = workspace::form_submit(ui, self.workspace, source);
-                }
-                PdfTool::Merge {
-                    paths,
-                    passwords,
-                    options,
-                } => {
-                    let dropped = context.input_mut(|input| {
-                        std::mem::take(&mut input.raw.dropped_files)
-                            .into_iter()
-                            .filter_map(|file| file.path)
-                            .filter(|path| {
-                                path.extension()
-                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-                            })
-                            .collect::<Vec<_>>()
-                    });
-                    paths.extend(dropped);
-                    if workspace::file_choice(
-                        ui,
-                        tr("Add files or drop them here", "添加文件或拖到此处"),
-                        tr(
-                            "Also adds navigation to a single PDF",
-                            "可另存单份 PDF 并添加导航",
-                        ),
-                    ) {
-                        self.choose_files(FileDialog::pdf().multiple(), |reader, _, files| {
-                            if let Some(PdfTool::Merge { paths, .. }) = &mut reader.pdf_tool {
-                                paths.extend(files);
-                            }
-                            Ok(())
-                        });
-                    }
-                    let current = self.active_document().map(|open| open.path.clone());
-                    let can_use_current =
-                        current.as_ref().is_some_and(|path| !paths.contains(path));
-                    if workspace::form_button(
-                        ui,
-                        tr("Use Current PDF", "使用正在阅读的 PDF"),
-                        177.0,
-                        can_use_current,
-                    ) {
-                        if let Some(path) = current {
-                            paths.push(path);
+                    workspace::form_label(ui, tr("Clockwise Rotation", "顺时针旋转"));
+                    let unchanged = tr("Keep Original Orientation", "保持原方向");
+                    let label = |angle: PdfPageRenderRotation| {
+                        if angle == PdfPageRenderRotation::None {
+                            unchanged.to_owned()
+                        } else {
+                            format!("{}°", angle.as_degrees())
                         }
-                    }
-                    let count = paths.len();
-                    file_order(ui, paths);
-                    if paths.len() != count {
-                        passwords.retain(|path, _| paths.contains(path));
-                    }
-                    ui.add_space(12.0);
-                    workspace::form_label(ui, tr("Bookmarks", "书签管理"));
-                    workspace::form_combo(ui, "merge-bookmarks", options.bookmarks.label(), |ui| {
-                        for mode in super::merge_pdf::Bookmarks::ALL {
-                            workspace::field_option(ui, &mut options.bookmarks, mode, mode.label());
-                        }
-                    });
-                    workspace::form_hint(
-                        ui,
-                        tr(
-                            "Bookmarks appear in the reader’s Contents sidebar.",
-                            "书签显示在阅读器侧栏的「目录」中。",
-                        ),
-                    );
-                    ui.add_space(12.0);
-                    workspace::form_label(ui, tr("Table of contents", "目录生成"));
-                    workspace::form_combo(ui, "merge-contents", options.contents.label(), |ui| {
-                        for mode in super::merge_pdf::Contents::ALL {
-                            workspace::field_option(ui, &mut options.contents, mode, mode.label());
-                        }
-                    });
-                    workspace::form_hint(
-                        ui,
-                        tr(
-                            "Insert a clickable contents page at the beginning.",
-                            "在输出 PDF 开头插入可点击的目录页。",
-                        ),
-                    );
-                    if !paths.is_empty() {
-                        egui::CollapsingHeader::new("Passwords for protected inputs").show(
-                            ui,
-                            |ui| {
-                                let mut shown = std::collections::HashSet::new();
-                                for path in paths.iter().filter(|path| shown.insert(*path)) {
-                                    ui.push_id(path, |ui| {
-                                        ui.label(path.display().to_string());
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                passwords.entry(path.clone()).or_default(),
-                                            )
-                                            .password(true),
-                                        );
-                                    });
-                                }
-                            },
-                        );
-                    }
-                    save = workspace::form_submit(ui, Tool::Merge, !paths.is_empty());
-                }
-                PdfTool::Images { inputs, paper } => {
-                    let dropped = context.input_mut(|input| {
-                        std::mem::take(&mut input.raw.dropped_files)
-                            .into_iter()
-                            .filter_map(|file| file.path)
-                            .filter(|path| super::image_convert::supports(path))
-                            .collect::<Vec<_>>()
-                    });
-                    inputs.extend(dropped);
-                    if workspace::file_choice(
-                        ui,
-                        tr("Choose or drop a file", "选择文件或拖到此处"),
-                        "JPG、JPEG、PNG",
-                    ) {
-                        self.choose_files(
-                            FileDialog::files("PNG and JPEG", super::image_convert::EXTENSIONS)
-                                .multiple(),
-                            |reader, _, files| {
-                                if let Some(PdfTool::Images { inputs, .. }) = &mut reader.pdf_tool {
-                                    inputs.extend(files);
-                                }
-                                Ok(())
-                            },
-                        );
-                    }
-                    file_order(ui, inputs);
-                    ui.add_space(12.0);
-                    workspace::form_label(ui, tr("Paper Size", "纸张尺寸"));
-                    let label = |size: super::image_convert::Paper| match size {
-                        super::image_convert::Paper::Original => tr("Fit Images", "适合图片尺寸"),
-                        _ => size.label(),
                     };
-                    workspace::form_combo(ui, "images-paper-size", label(*paper), |ui| {
-                        for size in super::image_convert::Paper::ALL {
-                            workspace::field_option(ui, paper, size, label(size));
+                    workspace::form_combo(ui, "organize-rotation", label(*rotation), |ui| {
+                        for angle in pdf::ROTATIONS {
+                            workspace::field_option(ui, rotation, angle, label(angle));
                         }
                     });
-                    save = workspace::form_submit(ui, self.workspace, !inputs.is_empty());
                 }
             }
-        });
-
-        if save {
-            let dialog = match &tool {
-                PdfTool::Split { .. } => FileDialog::folder(),
-                PdfTool::ExportPages { .. } => FileDialog::pdf().save("selected-pages.pdf"),
-                PdfTool::Merge { .. } => FileDialog::pdf().save("merged.pdf"),
-                PdfTool::Images { .. } => FileDialog::pdf().save("images.pdf"),
-                PdfTool::Compress(_) => {
-                    let Some(open) = self.source_document() else {
-                        self.pdf_tool = Some(tool);
-                        return;
-                    };
-                    FileDialog::pdf().save(super::compress_pdf::output_name(&open.path))
+            PdfTool::Compress(level) => {
+                workspace::form_label(ui, tr("Compression", "压缩方式"));
+                workspace::form_combo(ui, "compression", level.label(), |ui| {
+                    for mode in super::compress_pdf::Level::ALL {
+                        workspace::field_option(ui, level, mode, mode.label());
+                    }
+                });
+                ui.add_space(8.0);
+                ui.weak(level.description());
+            }
+            PdfTool::Split(_) | PdfTool::Merge { .. } => {
+                unreachable!("handled by thumbnail workspaces")
+            }
+            PdfTool::Images { inputs, paper } => {
+                let dropped = context.input_mut(|input| {
+                    std::mem::take(&mut input.raw.dropped_files)
+                        .into_iter()
+                        .filter_map(|file| file.path)
+                        .filter(|path| super::image_convert::supports(path))
+                        .collect::<Vec<_>>()
+                });
+                inputs.extend(dropped);
+                if workspace::file_choice(
+                    ui,
+                    tr("Choose or drop a file", "选择文件或拖到此处"),
+                    "JPG、JPEG、PNG",
+                ) {
+                    self.choose_files(
+                        FileDialog::files("PNG and JPEG", super::image_convert::EXTENSIONS)
+                            .multiple(),
+                        |reader, _, files| {
+                            if let Some(PdfTool::Images { inputs, .. }) = &mut reader.pdf_tool {
+                                inputs.extend(files);
+                            }
+                            Ok(())
+                        },
+                    );
                 }
-            };
-            self.choose_file(dialog, |reader, ctx, path| {
-                let Some(tool) = reader.pdf_tool.take() else {
-                    return Ok(());
+                if !inputs.is_empty() && workspace::clear_button(ui, 28.).clicked() {
+                    self.reset_workspace();
+                    context.request_repaint();
+                    return;
+                }
+                file_order(ui, inputs);
+                ui.add_space(12.0);
+                workspace::form_label(ui, tr("Paper Size", "纸张尺寸"));
+                let label = |size: super::image_convert::Paper| match size {
+                    super::image_convert::Paper::Original => tr("Fit Images", "适合图片尺寸"),
+                    _ => size.label(),
                 };
-                if let Err(error) = reader.write_pdf_tool_output(ctx, &tool, path) {
-                    reader.pdf_tool = Some(tool);
-                    return Err(error);
-                }
-                if matches!(tool, PdfTool::Merge { .. } | PdfTool::Compress(_))
-                    && reader.job.is_some()
-                {
-                    reader.retry_tool = Some(reader.workspace);
-                }
-                reader.pdf_tool = Some(tool);
-                reader.choose_workspace(Tool::Reader);
-                Ok(())
-            });
+                workspace::form_combo(ui, "images-paper-size", label(*paper), |ui| {
+                    for size in super::image_convert::Paper::ALL {
+                        workspace::field_option(ui, paper, size, label(size));
+                    }
+                });
+            }
         }
         self.pdf_tool = Some(tool);
+    }
+
+    fn choose_tool_output(&mut self) {
+        let Some(tool) = self.pdf_tool.as_ref() else {
+            return;
+        };
+        let dialog = match tool {
+            PdfTool::Split(_) => FileDialog::folder(),
+            PdfTool::ExportPages { .. } => FileDialog::pdf().save("selected-pages.pdf"),
+            PdfTool::Merge { .. } => FileDialog::pdf().save("merged.pdf"),
+            PdfTool::Images { .. } => FileDialog::pdf().save("images.pdf"),
+            PdfTool::Compress(_) => {
+                let Some(open) = self.source_document() else {
+                    return;
+                };
+                FileDialog::pdf().save(super::compress_pdf::output_name(&open.path))
+            }
+        };
+        self.choose_file(dialog, |reader, ctx, path| {
+            let Some(tool) = reader.pdf_tool.take() else {
+                return Ok(());
+            };
+            if let Err(error) = reader.write_pdf_tool_output(ctx, &tool, path) {
+                reader.pdf_tool = Some(tool);
+                return Err(error);
+            }
+            if matches!(tool, PdfTool::Merge { .. } | PdfTool::Compress(_)) && reader.job.is_some()
+            {
+                reader.retry_tool = Some(reader.workspace);
+            }
+            reader.pdf_tool = Some(tool);
+            reader.choose_workspace(Tool::Reader);
+            Ok(())
+        });
     }
 
     fn write_pdf_tool_output(
@@ -4078,21 +4017,9 @@ impl<'engine> Reader<'engine> {
         tool: &PdfTool,
         output: PathBuf,
     ) -> Result<(), String> {
-        if let PdfTool::Split { range, size } = tool {
+        if let PdfTool::Split(settings) = tool {
             let open = self.source_document().ok_or("Open a PDF first.")?;
-            let pages = pdfsee::pages::parse(range, usize::from(open.document.page_count()))?;
-            let size = size
-                .trim()
-                .parse::<std::num::NonZeroUsize>()
-                .ok()
-                .filter(|size| size.get() <= 10_000)
-                .ok_or_else(|| {
-                    tr(
-                        "Enter 1 to 10,000 pages per file.",
-                        "每份页数应在 1 至 10000 之间。",
-                    )
-                    .to_owned()
-                })?;
+            let plan = settings.build(open.document.page_count())?;
             let stem = open
                 .path
                 .file_stem()
@@ -4101,8 +4028,8 @@ impl<'engine> Reader<'engine> {
             let destination = output.join(format!("{stem}-parts"));
             let engine = self.engine.map_err(str::to_owned)?;
             let request = batch_export::SplitRequest {
-                pages,
-                size,
+                pages: plan.pages,
+                ends: plan.ends,
                 destination,
             };
             self.job = Some(batch_export::start_split(
@@ -4163,7 +4090,7 @@ impl<'engine> Reader<'engine> {
                 )?);
                 Ok(())
             }
-            PdfTool::Split { .. } => unreachable!(),
+            PdfTool::Split(_) => unreachable!(),
             PdfTool::ExportPages { range, rotation } => {
                 let open = self.source_document().ok_or("Open a PDF first.")?;
                 let pages = pdfsee::pages::parse(range, usize::from(open.document.page_count()))?;
@@ -4199,7 +4126,7 @@ impl<'engine> Reader<'engine> {
                 self.job = Some(super::merge_pdf::start(
                     Arc::clone(engine),
                     inputs,
-                    *options,
+                    options.clone(),
                     output.to_path_buf(),
                     context.clone(),
                 )?);
@@ -4282,7 +4209,6 @@ impl<'engine> Reader<'engine> {
             MenuCommand::Reader(action) => self.run_reader_action(context, action),
             MenuCommand::AddWatermark => {
                 if self.active.is_some() {
-                    self.tool_sources.insert(Tool::Watermark, self.active);
                     self.choose_workspace(Tool::Watermark);
                 }
             }
@@ -4623,10 +4549,7 @@ impl<'engine> Reader<'engine> {
             ui.set_width(318.0);
             workspace::dialog_heading(ui, title);
             ui.add_space(6.0);
-            let field = ui.add_sized(
-                [318.0, 28.0],
-                egui::TextEdit::singleline(&mut dialog.input).hint_text(format!("1–{count}")),
-            );
+            let field = workspace::form_text(ui, &mut dialog.input, &format!("1–{count}"));
             if std::mem::take(&mut dialog.focus) {
                 field.request_focus();
             }
@@ -4640,17 +4563,11 @@ impl<'engine> Reader<'engine> {
                     tr("Enter a valid page number.", "请输入有效的页码。"),
                 );
             }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let submitted = workspace::form_button(ui, command, 76.0, true)
-                        || ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    let cancel = workspace::form_button(ui, tr("Cancel", "取消"), 72.0, true);
-                    (submitted, cancel)
-                })
-                .inner
-            })
-            .inner
+            let (submit, cancel) = workspace::confirm_buttons(ui, command, true);
+            (
+                submit.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)),
+                cancel,
+            )
         });
         let (submitted, cancel) = card.inner;
         let visible = !cancel && !card.dismissed;
@@ -4910,8 +4827,7 @@ impl eframe::App for Reader<'_> {
                                     workspace::button_surface(
                                         association::prompt_button(
                                             ui,
-                                            egui::RichText::new(tr("Set as default", "设为默认"))
-                                                .strong()
+                                            egui::RichText::new(tr("Set as default", "设为默认")).font(workspace::action_font(ui,true))
                                                 .color(egui::Color32::WHITE),
                                         ),
                                         palette.primary,
@@ -5337,11 +5253,7 @@ impl eframe::App for Reader<'_> {
         } else {
             palette.paper
         };
-        let margin = if self.workspace == Tool::Watermark {
-            0
-        } else {
-            6
-        };
+        let margin = self.workspace_margin();
         egui::CentralPanel::default()
             .frame(palette.frame(surface, margin, margin))
             .show(context, |ui| {
@@ -5353,43 +5265,18 @@ impl eframe::App for Reader<'_> {
                     self.show_watermark_tool(ui, context);
                     return;
                 }
-                if matches!(self.workspace, Tool::Organize | Tool::Extract) && self.job.is_none() {
+                if self.workspace == Tool::Merge && self.job.is_none() {
+                    self.show_merge_workspace(ui, context);
+                    return;
+                }
+                if matches!(self.workspace, Tool::Organize | Tool::Extract | Tool::Split)
+                    && self.job.is_none()
+                {
                     self.show_page_workspace(ui, context);
                     return;
                 }
                 if self.workspace != Tool::Reader && self.job.is_none() {
-                    egui::ScrollArea::vertical()
-                        .id_salt(self.workspace)
-                        .show(ui, |ui| {
-                            ui.add_space(26.0);
-                            ui.vertical_centered(|ui| {
-                                let width = (ui.available_width() - 38.0).clamp(0.0, 610.0);
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(width, 200.0),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.set_width(width);
-                                        ui.spacing_mut().interact_size.y = 27.0;
-                                        let field = &mut ui.visuals_mut().widgets.inactive;
-                                        field.weak_bg_fill = palette.paper;
-                                        field.bg_fill = palette.paper;
-                                        field.bg_stroke = egui::Stroke::new(1.0, palette.rule);
-                                        field.corner_radius = 5.into();
-
-                                        if self.pdf_tool.is_some() {
-                                            self.show_pdf_tool(ui, context);
-                                        } else if self.batch_options.is_some() {
-                                            self.show_batch_export(ui, context);
-                                        } else {
-                                            workspace::tool_intro(ui, self.workspace);
-                                            if self.workspace == Tool::Office {
-                                                self.show_office_tool(ui, context);
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-                        });
+                    self.show_export_form(ui, context);
                     return;
                 }
                 if let Some(index) = self.active {
@@ -5949,6 +5836,35 @@ impl eframe::App for Reader<'_> {
     }
 }
 
+fn tool_form(
+    ui: &mut egui::Ui,
+    tool: Tool,
+    palette: &Palette,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::ScrollArea::vertical().id_salt(tool).show(ui, |ui| {
+        ui.add_space(26.0);
+        ui.vertical_centered(|ui| {
+            let width = (ui.available_width() - 38.0).clamp(0.0, 610.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 200.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().interact_size.y = 27.0;
+                    let field = &mut ui.visuals_mut().widgets.inactive;
+                    field.weak_bg_fill = palette.paper;
+                    field.bg_fill = palette.paper;
+                    field.bg_stroke = egui::Stroke::new(1.0, palette.rule);
+                    field.corner_radius = 5.into();
+
+                    contents(ui);
+                },
+            );
+        });
+    });
+}
+
 fn drop_tool_input(
     context: &egui::Context,
     accepts: impl Fn(&std::path::Path) -> bool,
@@ -6377,6 +6293,139 @@ fn native_about_menu_reopens_while_a_merge_form_is_open() {
     assert!(!reader.editing_allowed());
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires PDFium 7350"]
+fn reader_context_menu_lists_actual_page_annotations() {
+    let engine = pdf::test_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("annotations.pdf");
+    let mut doc = engine.create_new_pdf().unwrap();
+    let font = doc.fonts_mut().helvetica();
+    use pdfium_render::prelude::{PdfPageObjectsCommon, PdfPagePaperSize, PdfPoints};
+    doc.pages_mut()
+        .create_page_at_end(PdfPagePaperSize::a4())
+        .unwrap()
+        .objects_mut()
+        .create_text_object(
+            PdfPoints::new(40.),
+            PdfPoints::new(440.),
+            "Review",
+            font,
+            PdfPoints::new(20.),
+        )
+        .unwrap();
+    doc.save_to_file(&path).unwrap();
+    let ctx = egui::Context::default();
+    crate::localization::install_fonts(&ctx);
+    workspace::install_styles(&ctx);
+    let _ = ctx.run(
+        egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+    reader.open(&ctx, path, None);
+    let rectangles = reader
+        .active_document()
+        .unwrap()
+        .document
+        .search_hits(0, "Review")
+        .unwrap()
+        .remove(0);
+    reader
+        .apply_edit(
+            &ctx,
+            pdf::Edit::Highlight {
+                rectangles: &rectangles,
+                color: highlight::Color::Green,
+            },
+        )
+        .unwrap();
+    reader
+        .apply_edit(
+            &ctx,
+            pdf::Edit::AddNote {
+                point: (120, 150),
+                text: "Check dates",
+            },
+        )
+        .unwrap();
+    let mut frame = |events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900., 780.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = ui.allocate_response(ui.available_size(), egui::Sense::click());
+                    menu_style::popup(ctx, || {
+                        response.context_menu(|ui| reader.edit_menu(ui, ctx))
+                    });
+                });
+                reader.show_edit_dialog(ctx);
+            },
+        )
+    };
+    let find = |output: &egui::FullOutput, label: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    };
+    let click = |pos, button, pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(vec![]);
+    let pos = egui::pos2(90., 100.);
+    frame(vec![
+        egui::Event::PointerMoved(pos),
+        click(pos, egui::PointerButton::Secondary, true),
+    ]);
+    frame(vec![click(pos, egui::PointerButton::Secondary, false)]);
+    let menu = find(&frame(vec![]), tr("Page annotations…", "页面批注…"));
+    frame(vec![
+        egui::Event::PointerMoved(menu),
+        click(menu, egui::PointerButton::Primary, true),
+    ]);
+    frame(vec![click(menu, egui::PointerButton::Primary, false)]);
+    frame(vec![]);
+    let list = frame(vec![]);
+    let highlight = find(&list, "Review");
+    let note = find(&list, "Check dates");
+    let close = find(&list, tr("Close", "关闭"));
+    assert!(close.x > note.x && close.y > note.y);
+    frame(vec![
+        egui::Event::PointerMoved(highlight),
+        click(highlight, egui::PointerButton::Primary, true),
+    ]);
+    frame(vec![click(highlight, egui::PointerButton::Primary, false)]);
+    find(&frame(vec![]), tr("Highlight color", "高亮颜色"));
+    let note = find(&frame(vec![]), "Check dates");
+    frame(vec![
+        egui::Event::PointerMoved(note),
+        click(note, egui::PointerButton::Primary, true),
+    ]);
+    frame(vec![click(note, egui::PointerButton::Primary, false)]);
+    find(&frame(vec![]), tr("Update note", "保存便签"));
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn native_quit_works_while_an_annotation_popup_is_open() {
@@ -6385,6 +6434,8 @@ fn native_quit_works_while_an_annotation_popup_is_open() {
     let context = egui::Context::default();
     let mut reader = Reader::new(Err("test"), VecDeque::new(), None, &context);
     reader.edit_dialog = Some(editing::Dialog::Annotations {
+        page: 0,
+        items: Vec::new(),
         selected: None,
         text: String::new(),
     });
@@ -6445,9 +6496,9 @@ fn tool_drafts_survive_switching_and_clear_independently() {
     reader.office_source = Some("sample.docx".into());
     reader.open_images_tool(vec!["b.png".into()]);
     reader.choose_workspace(Tool::Split);
-    if let Some(PdfTool::Split { range, size }) = &mut reader.pdf_tool {
-        *range = "1-4,8".into();
-        *size = "2".into();
+    if let Some(PdfTool::Split(settings)) = &mut reader.pdf_tool {
+        settings.range = "1-4,8".into();
+        settings.size = "2".into();
     }
     let exports = [
         Tool::Pages,
@@ -6483,13 +6534,63 @@ fn tool_drafts_survive_switching_and_clear_independently() {
     assert_eq!(reader.office_source, Some("sample.docx".into()));
     reader.choose_workspace(Tool::Split);
     assert!(
-        matches!(&reader.pdf_tool, Some(PdfTool::Split {range, size}) if range == "1-4,8" && size == "2")
+        matches!(&reader.pdf_tool, Some(PdfTool::Split(settings)) if settings.range == "1-4,8" && settings.size == "2")
     );
     for (i, tool) in exports.into_iter().enumerate() {
         reader.choose_workspace(tool);
         let form = reader.batch_options.as_ref().unwrap();
         assert!(form.custom_range);
         assert_eq!(form.range, (i + 1).to_string());
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires PDFium 7350"]
+fn tool_header_keeps_feedback_and_leaves_clear_to_file_controls() {
+    let ctx = egui::Context::default();
+    super::localization::install_fonts(&ctx);
+    workspace::install_styles(&ctx);
+    let mut reader = Reader::new(Ok(pdf::test_engine()), VecDeque::new(), None, &ctx);
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        ctx.set_theme(theme);
+        for tool in [Tool::Extract, Tool::Organize, Tool::Watermark, Tool::Split] {
+            reader.choose_workspace(tool);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(430., 370.),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                reader.show_workspace_header(ctx, &Palette::new(ctx))
+            });
+            let palette = Palette::new(&ctx);
+            let buttons: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == palette.action_background
+                            && r.stroke.color == palette.action_border =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(buttons.len(), 1, "{}", tool.label());
+            assert_eq!(buttons[0].height(), workspace::HEADER_BUTTON_HEIGHT);
+            let has_label = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
+            };
+            assert!(has_label(tr("Feedback", "反馈")));
+            assert!(!has_label(tr("Clear", "清空")));
+        }
     }
 }
 
@@ -6504,7 +6605,10 @@ fn keeps_the_watermark_form_between_workspace_switches() {
     for tool in [Tool::Reader, Tool::Organize, Tool::Images] {
         reader.choose_workspace(tool);
         assert!(
-            reader.watermark.is_some(),
+            matches!(
+                reader.drafts.get(&Tool::Watermark),
+                Some(ToolDraft::Watermark(_))
+            ),
             "switching tools discarded the draft"
         );
         reader.choose_workspace(Tool::Watermark);
@@ -6579,7 +6683,7 @@ fn watermark_document_tab_closes_to_the_empty_state_and_accepts_another_pdf() {
     let _ = draw(vec![egui::Event::PointerMoved(close), pointer(true)]);
     let _ = draw(vec![pointer(false)]);
     let empty = draw(Vec::new());
-    let empty_label = tr("Choose a PDF or drop it here", "选择 PDF 或拖到此处");
+    let empty_label = tr("Choose or drop a file", "选择文件或拖到此处");
     assert!(empty.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text == empty_label
     )));
@@ -6650,7 +6754,7 @@ fn reopening_a_pdf_shows_a_toast_and_preserves_the_edited_tab() {
         );
     }
     reader.choose_workspace(Tool::Pages);
-    assert_eq!(reader.source_index(), Some(1));
+    assert_eq!(reader.source_index(), Some(0));
     assert_eq!(reader.active, Some(0));
     reader.choose_workspace(Tool::Watermark);
     assert_eq!(reader.source_index(), Some(0));
@@ -6659,7 +6763,7 @@ fn reopening_a_pdf_shows_a_toast_and_preserves_the_edited_tab() {
     assert!(!reader.active_document().unwrap().dirty());
     reader.close_tab(&context, 0);
     reader.choose_workspace(Tool::Watermark);
-    assert!(reader.source_document().is_none());
+    assert_eq!(reader.source_index(), Some(0));
     reader.choose_workspace(Tool::Pages);
     assert_eq!(reader.source_index(), Some(0));
     assert_eq!(
@@ -6942,7 +7046,23 @@ fn compact_tabs_keep_both_controls_visible_when_tabs_overflow() {
             })
             .collect::<Vec<_>>()
     };
-    let wide = controls(draw(&mut reader, 1000.0, vec![]));
+    let first = draw(&mut reader, 1000.0, vec![]);
+    let active = first
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.corner_radius.nw == 8 && r.corner_radius.sw == 0 => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("active tab");
+    let center = active.right_center() - egui::vec2(18., 0.);
+    let hover = draw(&mut reader, 1000., vec![egui::Event::PointerMoved(center)]);
+    assert!(hover.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.rect.center() == center && r.rect.size() == egui::Vec2::splat(20.) && r.corner_radius == egui::CornerRadius::same(5)
+    )));
+    let wide = controls(first);
     let compact = draw(&mut reader, 450.0, vec![]);
     assert!(compact.shapes.iter().any(|shape| match &shape.shape {
         egui::Shape::Text(text) => {
@@ -7019,6 +7139,53 @@ fn compact_tabs_keep_both_controls_visible_when_tabs_overflow() {
     assert!((reader.tab_offset - end).abs() < 1.0);
     press(&mut reader, narrow[0].center());
     assert_ne!(reader.rail_visible, initial_visibility);
+    let first = draw(&mut reader, 1000., vec![]);
+    let point = first
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("first") => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("inactive tab title");
+    let hover = draw(&mut reader, 1000., vec![egui::Event::PointerMoved(point)]);
+    let hovered_tab = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.rect.contains(point)
+                        && r.fill == Palette::new(&context).rail_hover
+                        && r.corner_radius
+                            == egui::CornerRadius {
+                                nw: 8,
+                                ne: 8,
+                                sw: 0,
+                                se: 0,
+                            } =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("whole tab hover")
+    };
+    let tab = hovered_tab(&hover);
+    let close = tab.right_center() - egui::vec2(if tab.width() < 140. { 15. } else { 18. }, 0.);
+    let over_close = draw(&mut reader, 1000., vec![egui::Event::PointerMoved(close)]);
+    assert_eq!(hovered_tab(&over_close), tab);
+    assert!(over_close.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.rect.center() == close && r.rect.size() == egui::Vec2::splat(20.) &&
+        r.fill != Palette::new(&context).rail_hover && tab.contains_rect(r.rect)
+    )));
+    let current = reader.active_document().unwrap().path.clone();
+    let _ = draw(&mut reader, 1000., vec![click(close, true)]);
+    let _ = draw(&mut reader, 1000., vec![click(close, false)]);
+    assert_eq!(reader.documents.len(), 2);
+    assert_eq!(reader.active_document().unwrap().path, current);
 }
 
 #[test]

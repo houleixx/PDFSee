@@ -266,32 +266,24 @@ impl Dialog {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
             }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let hover = &mut ui.visuals_mut().widgets.hovered;
-                    hover.bg_stroke = egui::Stroke::NONE;
-                    hover.expansion = 0.0;
-                    #[cfg(windows)]
-                    let can_start = !matches!(self.0, State::Pending(_)) && !self.confirmed_default();
-                    #[cfg(not(windows))]
-                    let can_start = matches!(self.0, State::Ready);
-                    if can_start {
-                        start = workspace::form_button(
-                            ui,
-                            #[cfg(windows)]
-                            tr("Open Settings", "打开设置"),
-                            #[cfg(not(windows))]
-                            tr("Set up association", "设置文件关联"),
-                            145.0,
-                            true,
-                        );
-                    }
-                    workspace::form_button(ui, tr("Close", "关闭"), 72.0, true)
-                })
-                .inner
+            workspace::dialog_footer(ui, |ui| {
+                #[cfg(windows)]
+                let can_start = !matches!(self.0, State::Pending(_)) && !self.confirmed_default();
+                #[cfg(not(windows))]
+                let can_start = matches!(self.0, State::Ready);
+                if can_start {
+                    start = workspace::dialog_button(
+                        ui,
+                        #[cfg(windows)]
+                        tr("Open Settings", "打开设置"),
+                        #[cfg(not(windows))]
+                        tr("Set up association", "设置文件关联"),
+                        true,
+                        true,
+                    ).clicked();
+                }
+                workspace::dialog_button(ui, tr("Close", "关闭"), false, true).clicked()
             })
-            .inner
         });
         let open = !card.inner && !card.dismissed;
         if start && open {

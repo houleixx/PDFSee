@@ -130,7 +130,10 @@ impl QueuePicker {
         );
         if self.manual {
             ui.add(
-                egui::TextEdit::singleline(queue).hint_text(tr("CUPS queue name", "CUPS 队列名称")),
+                egui::TextEdit::singleline(queue).hint_text(crate::workspace::field_hint(
+                    ui,
+                    tr("CUPS queue name", "CUPS 队列名称"),
+                )),
             );
         }
         match &self.state {

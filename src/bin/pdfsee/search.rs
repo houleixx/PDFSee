@@ -35,10 +35,9 @@ impl Search {
     ) -> Option<u16> {
         let mut destination = None;
         ui.horizontal_wrapped(|ui| {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.input)
-                    .hint_text(tr("Find in PDF", "在 PDF 中查找")),
-            );
+            let field = ui.add(egui::TextEdit::singleline(&mut self.input).hint_text(
+                crate::workspace::field_hint(ui, tr("Find in PDF", "在 PDF 中查找")),
+            ));
             if std::mem::take(&mut self.focus) {
                 field.request_focus();
             }

@@ -340,9 +340,12 @@ impl Session {
                         *seconds += 1;
                     }
                 });
-            let done =
-                egui::Button::new(egui::RichText::new(tr("Done", "完成")).color(Color32::WHITE))
-                    .min_size(vec2(72., 32.));
+            let done = egui::Button::new(
+                egui::RichText::new(tr("Done", "完成"))
+                    .font(workspace::action_font(ui, true))
+                    .color(Color32::WHITE),
+            )
+            .min_size(vec2(72., 32.));
             if ui
                 .add(workspace::button_surface(
                     done,

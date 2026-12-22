@@ -282,10 +282,10 @@ impl Tool {
             &[
                 Self::Merge,
                 Self::Split,
-                Self::Compress,
                 Self::Extract,
                 Self::Organize,
                 Self::Watermark,
+                Self::Compress,
             ],
         ),
         (
@@ -325,15 +325,15 @@ impl Tool {
             Self::Reader => "",
             Self::Merge => tr(
                 "Combine multiple PDFs into one file.",
-                "按列表顺序把多份 PDF 合成一份。",
+                "拖动缩略图调整文件顺序，合并为一份 PDF。",
             ),
             Self::Compress => tr(
                 "Save a smaller copy and keep text searchable.",
                 "另存较小的副本，保留已有的可搜索文字。",
             ),
             Self::Split => tr(
-                "Split a PDF into files with a fixed number of pages.",
-                "按每份页数拆分 PDF。",
+                "Split manually, by page count or by range.",
+                "手动设置分割线，或按页数、页码范围拆分 PDF。",
             ),
             Self::Extract => tr(
                 "Save a selected range as a new PDF.",
@@ -375,20 +375,20 @@ impl Tool {
         }
     }
 
-    pub fn export_action(self) -> (&'static str, f32) {
+    pub fn export_action(self) -> &'static str {
         match self {
             Self::Reader | Self::Watermark => unreachable!("this workspace has its own actions"),
-            Self::Merge => (tr("Merge and Save", "合并并保存"), 128.0),
-            Self::Compress => (tr("Compress and Save", "压缩并另存为"), 168.0),
-            Self::Split => (tr("Choose Folder and Split", "选择目录并拆分"), 192.0),
-            Self::Extract => (tr("Extract and Save", "提取并保存"), 150.0),
-            Self::Organize => (tr("Save Organized PDF", "保存整理后的 PDF"), 176.0),
-            Self::Pages => (tr("Choose Folder and Export", "选择目录并导出"), 204.0),
-            Self::LongImage => (tr("Save Long Image", "保存长图"), 140.0),
-            Self::ImagePdf => (tr("Save Image-only PDF", "保存纯图 PDF"), 170.0),
-            Self::Slides => (tr("Save PowerPoint", "保存 PPT"), 146.0),
-            Self::Word => (tr("Save Word Document", "保存 Word"), 170.0),
-            Self::Images | Self::Office => (tr("Convert and Save", "转换并保存"), 150.0),
+            Self::Merge => tr("Merge and Save", "合并并保存"),
+            Self::Compress => tr("Compress and Save", "压缩并另存为"),
+            Self::Split => tr("Split and save", "拆分并保存"),
+            Self::Extract => tr("Extract and Save", "提取并保存"),
+            Self::Organize => tr("Save Organized PDF", "保存整理后的 PDF"),
+            Self::Pages => tr("Choose Folder and Export", "选择目录并导出"),
+            Self::LongImage => tr("Save Long Image", "保存长图"),
+            Self::ImagePdf => tr("Save Image-only PDF", "保存纯图 PDF"),
+            Self::Slides => tr("Save PowerPoint", "保存 PPT"),
+            Self::Word => tr("Save Word Document", "保存 Word"),
+            Self::Images | Self::Office => tr("Convert and Save", "转换并保存"),
         }
     }
 
@@ -597,9 +597,205 @@ fn rgb(value: u32) -> Color32 {
     Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }
 
+pub(super) fn clear_button(ui: &mut Ui, height: f32) -> egui::Response {
+    ui.add(outline_button(
+        tr("Clear", "清空"),
+        &Palette::new(ui.ctx()),
+        egui::vec2(56., height),
+    ))
+    .on_hover_text(tr(
+        "Clear this tool’s files and settings without closing reader tabs",
+        "清空当前工具的文件和设置，保留阅读器标签",
+    ))
+}
+
+pub(super) enum DocumentAction {
+    Clear,
+    Close,
+    Replace,
+    Back,
+}
+
+pub(super) fn document_bar(ui: &mut Ui, name: &str) -> Option<DocumentAction> {
+    let palette = Palette::new(ui.ctx());
+    file_bar(ui, |ui| {
+        ui.horizontal(|ui| {
+            let replace_label = tr("Replace PDF…", "更换 PDF…");
+            let replace_width = ui
+                .painter()
+                .layout_no_wrap(
+                    replace_label.to_owned(),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    palette.label,
+                )
+                .size()
+                .x
+                + 20.0;
+            let height = 26.0;
+            let back_label = tr("Back to Reader", "返回阅读器");
+            let back_width = ui
+                .painter()
+                .layout_no_wrap(
+                    back_label.to_owned(),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    palette.label,
+                )
+                .size()
+                .x
+                + 20.;
+            let actions_width = replace_width + 56. + ui.spacing().item_spacing.x;
+            let compact = ui.available_width() < actions_width + back_width + 160.;
+            let reserved = if compact { 30. } else { back_width };
+            let name_font = egui::TextStyle::Body.resolve(ui.style());
+            let name_width = ui
+                .painter()
+                .layout_no_wrap(name.to_owned(), name_font.clone(), palette.label)
+                .size()
+                .x
+                .ceil()
+                .min(
+                    (ui.available_width()
+                        - actions_width
+                        - reserved
+                        - 58.
+                        - 2. * ui.spacing().item_spacing.x)
+                        .clamp(0.0, 340.0),
+                );
+            let (tab, _) =
+                ui.allocate_exact_size(egui::vec2(name_width + 58.0, height), egui::Sense::hover());
+            ui.painter().rect_filled(tab, 6, palette.panel);
+            let badge = egui::Rect::from_center_size(
+                egui::pos2(tab.left() + 16.0, tab.center().y),
+                egui::vec2(21.0, 15.0),
+            );
+            ui.painter().rect_filled(badge, 3, palette.accent);
+            ui.painter().text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                "PDF",
+                egui::FontId::proportional(9.0),
+                palette.paper,
+            );
+            let name_rect = egui::Rect::from_min_size(
+                tab.min + egui::vec2(32.0, 0.0),
+                egui::vec2(name_width, height),
+            );
+            let mut name_layout = egui::text::LayoutJob::simple(
+                name.to_owned(),
+                name_font,
+                palette.label,
+                name_width,
+            );
+            name_layout.wrap.max_rows = 1;
+            name_layout.wrap.break_anywhere = true;
+            let galley = ui.painter().layout_job(name_layout);
+            let ink_center = galley.rows.first().map_or(galley.size().y * 0.5, |row| {
+                row.visuals.mesh_bounds.center().y
+            });
+            ui.painter().with_clip_rect(name_rect).galley(
+                egui::pos2(name_rect.left(), name_rect.center().y - ink_center),
+                galley,
+                palette.label,
+            );
+            ui.interact(
+                name_rect,
+                ui.id().with("tool-source-name"),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(name);
+            let close_rect = egui::Rect::from_center_size(
+                egui::pos2(tab.right() - 13.0, tab.center().y),
+                Vec2::splat(22.0),
+            );
+            let close = ui
+                .put(close_rect, egui::Button::new("×").frame(false))
+                .on_hover_text(tr("Close PDF", "关闭 PDF"))
+                .clicked();
+            let clear = clear_button(ui, height).clicked();
+            let replace = ui
+                .add(outline_button(
+                    replace_label,
+                    &palette,
+                    egui::vec2(replace_width, height),
+                ))
+                .clicked();
+            let back = reader_return(ui, compact);
+            if close {
+                Some(DocumentAction::Close)
+            } else if clear {
+                Some(DocumentAction::Clear)
+            } else if replace {
+                Some(DocumentAction::Replace)
+            } else if back {
+                Some(DocumentAction::Back)
+            } else {
+                None
+            }
+        })
+        .inner
+    })
+}
+
+pub(super) fn reader_return(ui: &mut Ui, compact: bool) -> bool {
+    let label = tr("Back to Reader", "返回阅读器");
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if compact {
+            control(ui, Tool::Reader.icon(), label).clicked()
+        } else {
+            let p = Palette::new(ui.ctx());
+            let width = ui
+                .painter()
+                .layout_no_wrap(
+                    label.into(),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    p.label,
+                )
+                .size()
+                .x
+                + 20.;
+            ui.add(outline_button(label, &p, egui::vec2(width, 26.)))
+                .clicked()
+        }
+    })
+    .inner
+}
+
+pub(super) fn file_bar<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let action = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(13, 7))
+        .show(ui, contents)
+        .inner;
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        ui.cursor().top(),
+        Stroke::new(1., Palette::new(ui.ctx()).rule),
+    );
+    action
+}
+
+pub(super) fn page_grid_frame() -> egui::Frame {
+    egui::Frame::new().inner_margin(egui::Margin {
+        top: 8,
+        ..egui::Margin::same(TOOL_CONTENT_MARGIN)
+    })
+}
+
+pub(super) fn outline_button<'a>(
+    label: &'a str,
+    palette: &Palette,
+    size: egui::Vec2,
+) -> impl egui::Widget + 'a {
+    button_surface(
+        egui::Button::new(label).min_size(size),
+        palette.action_background,
+        egui::Stroke::new(1.0, palette.action_border),
+    )
+}
+
+pub const TOOL_CONTENT_MARGIN: i8 = 18;
 pub const HEADER_BUTTON_HEIGHT: f32 = 24.0;
 pub const BUTTON_CORNER_RADIUS: u8 = 6;
-const FORM_BUTTON_HEIGHT: f32 = 28.0;
+pub(super) const DIALOG_BUTTON_HEIGHT: f32 = 32.0;
 
 fn shade_button(fill: Color32, strength: f32) -> Color32 {
     let shade = |channel: u8| (f32::from(channel) * strength).round() as u8;
@@ -663,23 +859,27 @@ pub fn button_focus(ui: &Ui, response: &egui::Response, radius: u8) {
     }
 }
 
-pub fn action(
-    ui: &mut Ui,
-    icon: &'static [u8],
-    label: &str,
-    size: Vec2,
-    accent_icon: bool,
+pub(super) fn action_font(ui: &Ui, primary: bool) -> egui::FontId {
+    if primary {
+        if let Some(font) = ui
+            .style()
+            .text_styles
+            .get(&egui::TextStyle::Name("primary-action".into()))
+        {
+            return font.clone();
+        }
+    }
+    egui::TextStyle::Button.resolve(ui.style())
+}
+
+fn action_colors(
+    palette: &Palette,
+    dark: bool,
     primary: bool,
-) -> egui::Response {
-    let palette = Palette::new(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let enabled = ui.is_enabled();
-    let (fill, ink, border) = if !enabled {
-        let ink = if ui.visuals().dark_mode {
-            rgb(0xa9a5a5)
-        } else {
-            rgb(0x575c61)
-        };
+    enabled: bool,
+) -> (Color32, Color32, Stroke) {
+    if !enabled {
+        let ink = if dark { rgb(0xa9a5a5) } else { rgb(0x575c61) };
         (palette.panel, ink, Stroke::new(1.0, palette.action_border))
     } else if primary {
         (palette.primary, Color32::WHITE, Stroke::NONE)
@@ -689,7 +889,178 @@ pub fn action(
             palette.action_ink,
             Stroke::new(1.0, palette.action_border),
         )
-    };
+    }
+}
+
+/// The tool body may already have the standard inset. Keep the divider and
+/// button baseline anchored to the panel regardless of the scrolling content.
+pub(super) struct ToolFooter {
+    bounds: egui::Rect,
+    compact: bool,
+}
+
+impl ToolFooter {
+    const BUTTON_HEIGHT: f32 = 34.;
+    const PADDING: f32 = 10.;
+    const STATUS_HEIGHT: f32 = 22.;
+
+    pub fn new(ui: &Ui, inset: i8) -> Self {
+        let mut bounds = ui.max_rect().expand(f32::from(inset));
+        let compact = bounds.width() < 550.;
+        bounds.min.y = bounds.bottom()
+            - Self::BUTTON_HEIGHT
+            - 2. * Self::PADDING
+            - if compact { Self::STATUS_HEIGHT } else { 0. };
+        Self { bounds, compact }
+    }
+
+    pub fn body_height(&self, ui: &Ui) -> f32 {
+        (self.bounds.top() - ui.cursor().top() - ui.spacing().item_spacing.y).max(0.)
+    }
+
+    pub fn show(&self, ui: &mut Ui, status: &str, buttons: impl FnOnce(&mut Ui)) {
+        let p = Palette::new(ui.ctx());
+        ui.painter().rect_filled(self.bounds, 0, p.paper);
+        ui.painter().hline(
+            self.bounds.x_range(),
+            self.bounds.top(),
+            Stroke::new(1., p.rule),
+        );
+        let content = self
+            .bounds
+            .shrink2(egui::vec2(f32::from(TOOL_CONTENT_MARGIN), Self::PADDING));
+        let mut row = content;
+        row.min.y = row.bottom() - Self::BUTTON_HEIGHT;
+        let mut actions = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        actions.spacing_mut().button_padding = egui::vec2(12., 6.);
+        actions.spacing_mut().item_spacing.x = 8.;
+        buttons(&mut actions);
+        if !status.is_empty() {
+            let mut region = content;
+            if self.compact {
+                region.max.y = row.top() - 4.;
+            } else {
+                region.max.x = actions.available_rect_before_wrap().right();
+            }
+            if region.width() > 0. {
+                let mut info = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(region)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                info.add(
+                    egui::Label::new(RichText::new(status).size(12.).color(p.secondary_label))
+                        .truncate(),
+                )
+                .on_hover_text(status);
+            }
+        }
+    }
+
+    pub fn button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> bool {
+        let p = Palette::new(ui.ctx());
+        let (fill, ink, border) = action_colors(&p, ui.visuals().dark_mode, primary, enabled);
+        let button = egui::Button::new(
+            RichText::new(label)
+                .font(action_font(ui, primary))
+                .color(ink),
+        )
+        .min_size(egui::vec2(0., Self::BUTTON_HEIGHT))
+        .truncate();
+        ui.add_enabled(enabled, button_surface(button, fill, border))
+            .clicked()
+    }
+
+    pub fn save_buttons(ui: &mut Ui, can_save: bool, can_copy: bool) -> (bool, bool) {
+        let label = if ui.available_width() < 360. {
+            tr("Save changes", "保存到原文档")
+        } else {
+            tr("Save to Current Document", "保存到原文档")
+        };
+        let save = Self::button(ui, label, true, can_save);
+        let copy = Self::button(ui, tr("Save As…", "另存为…"), false, can_copy);
+        (save, copy)
+    }
+
+    pub fn export(&self, ui: &mut Ui, status: &str, tool: Tool, enabled: bool) -> bool {
+        let mut clicked = false;
+        self.show(ui, status, |ui| {
+            clicked = Self::button(ui, tool.export_action(), true, enabled);
+        });
+        clicked
+    }
+}
+
+pub(super) fn text_action(
+    ui: &mut Ui,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+) -> egui::Response {
+    let palette = Palette::new(ui.ctx());
+    let (fill, ink, border) = action_colors(
+        &palette,
+        ui.visuals().dark_mode,
+        primary,
+        enabled && ui.is_enabled(),
+    );
+    let font = action_font(ui, primary);
+    let text = RichText::new(label).font(font.clone()).color(ink);
+    // Measure and wrap with the same face used to paint the button.
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, ink)
+        .size()
+        .x;
+    let size = Vec2::new((width + 20.).max(52.), 28.);
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.add_enabled(
+                enabled,
+                button_surface(egui::Button::new(text).min_size(size), fill, border),
+            )
+        },
+    )
+    .inner
+}
+
+fn plus_bars(rect: egui::Rect, scale: f32) -> [egui::Rect; 2] {
+    // Keep both strokes on whole device pixels, even beside fractional-width text.
+    let size = rect.width() * scale;
+    let thickness = (size / 12.).round().max(1.);
+    let arm = ((size * 2. / 3. - thickness) / 2.).round();
+    let origin = (rect.center().to_vec2() * scale - Vec2::splat(thickness / 2.)).round();
+    let core = egui::Rect::from_min_size(origin.to_pos2() / scale, Vec2::splat(thickness / scale));
+    [
+        core.expand2(egui::vec2(arm / scale, 0.)),
+        core.expand2(egui::vec2(0., arm / scale)),
+    ]
+}
+
+pub(super) enum ActionStyle {
+    Normal,
+    AccentIcon,
+    Primary,
+}
+
+pub(super) fn action(
+    ui: &mut Ui,
+    icon: &'static [u8],
+    label: &str,
+    size: Vec2,
+    style: ActionStyle,
+) -> egui::Response {
+    let primary = matches!(style, ActionStyle::Primary);
+    let palette = Palette::new(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let enabled = ui.is_enabled();
+    let (fill, ink, border) = action_colors(&palette, ui.visuals().dark_mode, primary, enabled);
     let (hover, press) = button_feedback(fill, palette.rail_hover, primary);
     let fill = if enabled && response.is_pointer_button_down_on() {
         press
@@ -700,22 +1071,23 @@ pub fn action(
     };
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect(rect, BUTTON_CORNER_RADIUS, fill, border, StrokeKind::Inside);
-    let font = egui::FontId::new(13.0, egui::FontFamily::Name("ui-bold".into()));
+    let font = action_font(ui, primary);
     let galley = painter.layout_no_wrap(label.to_owned(), font, ink);
     let content_left = rect.center().x - (19.0 + galley.size().x) / 2.0;
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(content_left + 7.0, rect.center().y),
         Vec2::splat(14.0),
     );
+    let tint = if matches!(style, ActionStyle::AccentIcon) && enabled {
+        palette.icon_accent
+    } else {
+        ink
+    };
     painter.image(
         texture(ui.ctx(), icon).id(),
         icon_rect,
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-        if accent_icon && enabled {
-            palette.icon_accent
-        } else {
-            ink
-        },
+        tint,
     );
     let top = rect.center().y - galley.size().y / 2.0;
     painter.galley(egui::pos2(content_left + 19.0, top), galley, ink);
@@ -983,8 +1355,7 @@ pub fn welcome(ui: &mut Ui, palette: &Palette, show_drop_frame: bool) -> (bool, 
                                         toolbar_icon!("folder-open"),
                                         tr("Choose PDF File", "选择 PDF 文件"),
                                         Vec2::new(176.0, 30.0),
-                                        false,
-                                        true,
+                                        ActionStyle::Primary,
                                     )
                                     .clicked();
                                     ui.add_space(7.0);
@@ -1051,7 +1422,7 @@ pub fn welcome(ui: &mut Ui, palette: &Palette, show_drop_frame: bool) -> (bool, 
                                     egui::pos2(rect.left() + 32.0, rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     item.label(),
-                                    egui::FontId::proportional(13.0),
+                                    action_font(ui, false),
                                     ui.visuals().text_color(),
                                 );
                                 painter.text(
@@ -1182,7 +1553,7 @@ pub fn file_choice(ui: &mut Ui, label: &str, kind: &str) -> bool {
         rect.center() + egui::vec2(0.0, offset + 25.0),
         egui::Align2::CENTER_CENTER,
         label,
-        egui::FontId::new(13.0, egui::FontFamily::Name("ui-bold".into())),
+        action_font(ui, true),
         palette.accent,
     );
     ui.painter().text(
@@ -1233,7 +1604,31 @@ pub fn form_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> egui::Resp
     .inner
 }
 
-pub fn form_text(ui: &mut Ui, value: &mut String, placeholder: &str) {
+// Plain hint strings inherit override_text_color in egui, just like typed text.
+pub(super) fn field_hint(ui: &Ui, text: impl Into<String>) -> RichText {
+    let color = if ui.visuals().dark_mode {
+        rgb(0x999da3)
+    } else {
+        rgb(0x707378)
+    };
+    RichText::new(text).color(color)
+}
+
+pub fn form_text(ui: &mut Ui, value: &mut String, placeholder: &str) -> egui::Response {
+    form_input(ui, value, placeholder, false, 8)
+}
+
+pub(super) fn form_password(ui: &mut Ui, value: &mut String, placeholder: &str) -> egui::Response {
+    form_input(ui, value, placeholder, true, 8)
+}
+
+pub(super) fn form_input(
+    ui: &mut Ui,
+    value: &mut String,
+    placeholder: &str,
+    masked: bool,
+    right_padding: i8,
+) -> egui::Response {
     ui.scope(|ui| {
         outlined_field_style(ui);
         let focus_border = if ui.visuals().dark_mode {
@@ -1244,14 +1639,19 @@ pub fn form_text(ui: &mut Ui, value: &mut String, placeholder: &str) {
         ui.visuals_mut().selection.stroke = Stroke::new(1.0, focus_border);
         ui.add(
             egui::TextEdit::singleline(value)
-                .hint_text(placeholder)
+                .password(masked)
+                .hint_text(field_hint(ui, placeholder))
                 .font(egui::FontId::proportional(13.0))
                 .desired_width(f32::INFINITY)
                 .min_size(egui::vec2(0.0, 28.0))
-                .margin(Margin::symmetric(8, 4))
+                .margin(Margin {
+                    right: right_padding,
+                    ..Margin::symmetric(8, 4)
+                })
                 .vertical_align(egui::Align::Center),
-        );
-    });
+        )
+    })
+    .inner
 }
 
 pub fn form_combo(
@@ -1438,9 +1838,6 @@ pub fn field_combo(
                 style.visuals.menu_corner_radius = 6.into();
                 style.visuals.window_fill = fill;
                 style.visuals.window_stroke = Stroke::new(1.0, border);
-                style
-                    .text_styles
-                    .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
             } else {
                 reader_field_style(ui);
             }
@@ -1637,7 +2034,7 @@ pub fn field_option<T: PartialEq>(
         ui,
         Some(egui::TextWrapMode::Truncate),
         (rect.width() - 27.0).max(0.0),
-        egui::FontId::proportional(13.0),
+        action_font(ui, false),
     );
     painter.galley(
         egui::pos2(rect.left() + 21.0, rect.center().y - text.size().y / 2.0),
@@ -1649,6 +2046,18 @@ pub fn field_option<T: PartialEq>(
     }
 }
 
+pub(super) fn toolbar_hint(ui: &mut Ui, palette: &Palette, text: &str) {
+    // Match the 3 pt half-height of the separator below the hint.
+    ui.add_space(3.);
+    let mut font = egui::TextStyle::Button.resolve(ui.style());
+    font.size = 12.;
+    ui.label(
+        RichText::new(text)
+            .font(font)
+            .color(palette.secondary_label.gamma_multiply(0.92)),
+    );
+}
+
 pub fn form_hint(ui: &mut Ui, text: &str) {
     let muted = if ui.visuals().dark_mode {
         rgb(0xb5b8bf)
@@ -1658,34 +2067,249 @@ pub fn form_hint(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(12.0).color(muted));
 }
 
-pub fn form_submit(ui: &mut Ui, tool: Tool, enabled: bool) -> bool {
-    let (label, width) = tool.export_action();
-    ui.add_space(15.0);
-    let size = egui::vec2(width.min(ui.available_width()), FORM_BUTTON_HEIGHT);
-    ui.add_enabled_ui(enabled, |ui| {
-        action(ui, toolbar_icon!("arrow-right"), label, size, false, false).clicked()
+pub(super) fn current_pdf_button(ui: &mut Ui, enabled: bool) -> bool {
+    text_action(
+        ui,
+        tr("Use Current PDF", "使用正在阅读的 PDF"),
+        false,
+        enabled,
+    )
+    .clicked()
+}
+
+pub(super) fn current_pdf_choice(ui: &mut Ui, enabled: bool) -> bool {
+    ui.add_space(10.);
+    let clicked = current_pdf_button(ui, enabled);
+    ui.add_space(8.);
+    clicked
+}
+
+pub(super) fn dialog_button(
+    ui: &mut Ui,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+) -> egui::Response {
+    dialog_action(ui, label, primary, enabled, false)
+}
+
+pub(super) fn discard_button(ui: &mut Ui, label: &str) -> egui::Response {
+    dialog_action(ui, label, false, true, true)
+}
+
+fn dialog_action(
+    ui: &mut Ui,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+    destructive: bool,
+) -> egui::Response {
+    let p = Palette::new(ui.ctx());
+    let (fill, ink, border) = action_colors(
+        &p,
+        ui.visuals().dark_mode,
+        primary,
+        enabled && ui.is_enabled(),
+    );
+    let ink = if destructive && ui.is_enabled() {
+        p.accent
+    } else {
+        ink
+    };
+    let font = action_font(ui, primary);
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.into(), font.clone(), ink)
+        .size()
+        .x;
+    let size = egui::vec2(
+        (width.ceil() + 28.).max(72.).min(ui.max_rect().width()),
+        DIALOG_BUTTON_HEIGHT,
+    );
+    let button = egui::Button::new(RichText::new(label).font(font).color(ink))
+        .min_size(size)
+        .truncate();
+    // Reserve the full label width before the surface creates its own UI.
+    // Otherwise a wrapping footer can place the next button outside the dialog.
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Center), |ui| {
+        ui.add_enabled(enabled, button_surface(button, fill, border))
     })
     .inner
 }
 
-pub fn form_button(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> bool {
-    let size = egui::vec2(width.min(ui.available_width()), FORM_BUTTON_HEIGHT);
-    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Center), |ui| {
-        let response = ui.add_enabled(
-            enabled,
-            egui::Button::new(
-                RichText::new(label)
-                    .size(13.0)
-                    .family(egui::FontFamily::Name("ui-bold".into())),
-            )
-            .min_size(size)
-            .truncate()
-            .corner_radius(BUTTON_CORNER_RADIUS),
-        );
-        button_focus(ui, &response, BUTTON_CORNER_RADIUS);
-        response.clicked()
-    })
+pub(super) fn dialog_footer<R>(ui: &mut Ui, buttons: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.add_space(12.);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), DIALOG_BUTTON_HEIGHT),
+        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8., 8.);
+            buttons(ui)
+        },
+    )
     .inner
+}
+
+pub(super) fn confirm_buttons(ui: &mut Ui, label: &str, enabled: bool) -> (egui::Response, bool) {
+    dialog_footer(ui, |ui| {
+        let confirm = dialog_button(ui, label, true, enabled);
+        let cancel = dialog_button(ui, tr("Cancel", "取消"), false, true).clicked();
+        (confirm, cancel)
+    })
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct ThumbnailZoom(i8);
+
+impl ThumbnailZoom {
+    fn percent(self) -> i32 {
+        100 + 15 * i32::from(self.0)
+    }
+
+    // Scale the paper, leaving the caption, padding and split handles at their
+    // original size. Reflow columns only after computing the new paper width.
+    pub fn grid(self, width: f32, tool: Tool) -> (usize, Vec2, f32) {
+        let gutter = if tool == Tool::Split { 20. } else { 0. };
+        let (minimum, max_default, padding) = if tool == Tool::Merge {
+            (156., 260., egui::vec2(34., 71.))
+        } else {
+            (135. + gutter, 250., egui::vec2(38. + gutter, 45.))
+        };
+        let normal_cols = (width / minimum).floor().max(1.);
+        let normal = (width / normal_cols)
+            .min(max_default)
+            .min(padding.x + (width - padding.x).max(0.) / 1.3);
+        let height = if tool == Tool::Merge {
+            normal * 1.08 + 58.
+        } else {
+            (normal - gutter) * 1.17 + 28.
+        };
+        let paper = (egui::vec2(normal, height) - padding).max(Vec2::splat(1.));
+        let cell = paper * (self.percent() as f32 / 100.) + padding;
+        let cols = ((width + 0.001) / cell.x).floor().max(1.) as usize;
+        (cols, cell, ((width - cell.x * cols as f32) * 0.5).max(0.))
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) -> egui::Rect {
+        let p = Palette::new(ui.ctx());
+        let label = ui.painter().layout_no_wrap(
+            tr("Thumbnails", "缩略图").into(),
+            action_font(ui, false),
+            p.label,
+        );
+        let width = label.size().x + 8. + 106.;
+        let divider = ui.available_width() >= width + 10.;
+        let (group, id) = ui.allocate_exact_size(
+            egui::vec2(width + if divider { 10. } else { 0. }, 28.),
+            egui::Sense::hover(),
+        );
+        if divider {
+            ui.painter()
+                .vline(group.left() + 2., group.y_range(), Stroke::new(1., p.rule));
+        }
+        let outer = egui::Rect::from_min_max(group.right_top() - egui::vec2(106., 0.), group.max);
+        ui.painter().galley(
+            egui::pos2(
+                outer.left() - 8. - label.size().x,
+                group.center().y - label.size().y / 2.,
+            ),
+            label,
+            p.label,
+        );
+        let edges = [
+            outer.left(),
+            outer.left() + 28.,
+            outer.right() - 28.,
+            outer.right(),
+        ];
+        let mut next = self.0;
+        for (i, tip) in [
+            tr("Smaller thumbnails", "缩小缩略图"),
+            tr("Reset thumbnails to 100%", "恢复默认缩略图大小"),
+            tr("Larger thumbnails", "放大缩略图"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rect = egui::Rect::from_x_y_ranges(edges[i]..=edges[i + 1], outer.y_range());
+            let enabled = ui.is_enabled()
+                && match i {
+                    0 => self.0 > -2,
+                    2 => self.0 < 2,
+                    _ => true,
+                };
+            let response = ui.interact(
+                rect,
+                id.id.with(i),
+                if enabled {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
+            );
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip));
+            let painter = ui.painter().with_clip_rect(rect);
+            let fill = if !enabled {
+                p.panel
+            } else if response.is_pointer_button_down_on() {
+                p.selected
+            } else if response.hovered() {
+                p.rail_hover
+            } else {
+                p.action_background
+            };
+            painter.rect_filled(outer, BUTTON_CORNER_RADIUS, fill);
+            let ink = if enabled {
+                p.action_ink
+            } else {
+                p.secondary_label
+            };
+            if i == 1 {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}%", self.percent()),
+                    action_font(ui, false),
+                    ink,
+                );
+            } else {
+                let [horizontal, vertical] = plus_bars(
+                    egui::Rect::from_center_size(rect.center(), Vec2::splat(16.)),
+                    ui.ctx().pixels_per_point(),
+                );
+                painter.rect_filled(horizontal, 0, ink);
+                if i == 2 {
+                    painter.rect_filled(vertical, 0, ink);
+                }
+            }
+            if enabled {
+                if response.clicked() {
+                    next = match i {
+                        0 => self.0 - 1,
+                        2 => self.0 + 1,
+                        _ => 0,
+                    };
+                }
+                button_focus(ui, &response, 4);
+                response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+            }
+        }
+        self.0 = next;
+        for x in [edges[1], edges[2]] {
+            ui.painter()
+                .vline(x, outer.y_range(), Stroke::new(1., p.rule));
+        }
+        ui.painter().rect_stroke(
+            outer,
+            BUTTON_CORNER_RADIUS,
+            Stroke::new(1., p.action_border),
+            StrokeKind::Inside,
+        );
+        outer
+    }
 }
 
 /// Mutually exclusive choices share one outline and one divider per boundary.
@@ -1733,7 +2357,10 @@ pub fn segments<T: PartialEq + Copy>(
         } else {
             palette.label
         };
-        let font = egui::FontId::proportional(if size.y >= 35. { 14. } else { 13. });
+        let font = egui::FontId::new(
+            if size.y >= 35. { 14. } else { 13. },
+            action_font(ui, false).family,
+        );
         let text = painter.layout_no_wrap(label.to_owned(), font, ink);
         if text.size().x > width - 4. {
             response.clone().on_hover_text(label);
@@ -1767,6 +2394,215 @@ pub fn segments<T: PartialEq + Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_actions_share_size_alignment_and_disabled_state() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        install_styles(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            for enabled in [true, false] {
+                let mut confirm = egui::Rect::NOTHING;
+                let mut cancel = egui::Rect::NOTHING;
+                let output = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(300.);
+                        let right = ui.max_rect().right();
+                        dialog_footer(ui, |ui| {
+                            let response = dialog_button(ui, "完成", true, enabled);
+                            assert_eq!(response.enabled(), enabled);
+                            confirm = response.rect;
+                            cancel = dialog_button(ui, "取消", false, true).rect;
+                        });
+                        assert_eq!(confirm.right(), right);
+                    });
+                });
+                let p = Palette::new(&ctx);
+                assert_eq!(confirm.height(), DIALOG_BUTTON_HEIGHT);
+                assert_eq!(confirm.y_range(), cancel.y_range());
+                assert_eq!(confirm.left() - cancel.right(), 8.);
+                for rect in [confirm, cancel] {
+                    let button = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(r) if r.rect == rect => Some(r),
+                            _ => None,
+                        })
+                        .expect("dialog button");
+                    assert_eq!(
+                        button.corner_radius,
+                        egui::CornerRadius::same(BUTTON_CORNER_RADIUS)
+                    );
+                    assert_eq!(button.fill == p.primary, rect == confirm && enabled);
+                    if rect == cancel {
+                        assert_eq!(button.stroke.color, p.action_border);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn action_weights_follow_role_for_mixed_labels() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        install_styles(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    dialog_heading(ui, "整理 PDF");
+                    text_action(ui, "旋转 90°", false, true);
+                    text_action(ui, "添加 PDF", false, true);
+                    ToolFooter::button(ui, "另存为…", false, true);
+                    ToolFooter::button(ui, "保存 PDF", true, false);
+                    confirm_buttons(ui, "插入页面", true);
+                });
+            });
+            for (label, family) in [
+                ("整理 PDF", "ui-bold"),
+                ("旋转 90°", "dialog-body"),
+                ("添加 PDF", "dialog-body"),
+                ("另存为…", "dialog-body"),
+                ("保存 PDF", "ui-medium"),
+                ("插入页面", "ui-medium"),
+            ] {
+                let actual = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(&t.galley.job.sections[0].format.font_id.family)
+                    }
+                    _ => None,
+                });
+                assert_eq!(
+                    actual,
+                    Some(&egui::FontFamily::Name(family.into())),
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnail_zoom_wraps_resets_and_stops_at_limits() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let mut zoom = ThumbnailZoom::default();
+            let mut draw = |events| {
+                let mut rect = egui::Rect::NOTHING;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(350., 150.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.allocate_exact_size(egui::vec2(250., 28.), egui::Sense::hover());
+                                rect = zoom.show(ui);
+                            });
+                        });
+                    },
+                );
+                (rect, zoom.percent())
+            };
+            let (rect, percent) = draw(vec![]);
+            assert_eq!(percent, 100);
+            assert!(rect.top() >= 28. && rect.right() <= 350.);
+            for (dx, expected) in [
+                (39., 115),
+                (39., 130),
+                (39., 130),
+                (0., 100),
+                (-39., 85),
+                (-39., 70),
+                (-39., 70),
+                (0., 100),
+            ] {
+                let pos = rect.center() + egui::vec2(dx, 0.);
+                let click = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                draw(vec![egui::Event::PointerMoved(pos), click(true)]);
+                assert_eq!(draw(vec![click(false)]).1, expected);
+            }
+        }
+        for tool in [Tool::Merge, Tool::Split, Tool::Extract, Tool::Organize] {
+            for width in [200., 298., 555., 826.] {
+                let mut last = 0.;
+                for level in -2..=2 {
+                    let (cols, cell, offset) = ThumbnailZoom(level).grid(width, tool);
+                    assert!(cell.x > last);
+                    assert!(offset + cols as f32 * cell.x <= width + 0.001);
+                    last = cell.x;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plus_strokes_match_at_fractional_display_scales() {
+        let rect = egui::Rect::from_center_size(egui::pos2(40.73, 18.), Vec2::splat(14.));
+        for scale in [1., 1.25, 1.5, 1.75, 2., 3.] {
+            let [h, v] = plus_bars(rect, scale);
+            assert!((h.height() - v.width()).abs() < 0.001);
+            assert!((h.width() - v.height()).abs() < 0.001);
+            for bar in [h, v] {
+                for edge in [bar.left(), bar.right(), bar.top(), bar.bottom()] {
+                    let px = edge * scale;
+                    assert!((px - px.round()).abs() < 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_fields_distinguish_examples_from_entered_text() {
+        let ctx = egui::Context::default();
+        install_styles(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.visuals_mut().override_text_color = Some(Palette::new(ctx).label);
+                    reader_field_style(ui);
+                    form_text(ui, &mut String::new(), "1-3, 5");
+                    form_text(ui, &mut "1-3, 5".to_owned(), "1-3, 5");
+                });
+            });
+            let colors: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "1-3, 5" => {
+                        let ink = t.galley.job.sections[0].format.color;
+                        Some(if ink == Color32::PLACEHOLDER {
+                            t.fallback_color
+                        } else {
+                            ink
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(colors.len(), 2);
+            if theme == egui::Theme::Dark {
+                assert!(colors[0].r() < colors[1].r(), "{colors:?}");
+            } else {
+                assert!(colors[0].r() > colors[1].r(), "{colors:?}");
+            }
+        }
+    }
 
     #[test]
     fn dialog_corner_closes_only_cancellable_dialogs() {
@@ -1975,6 +2811,75 @@ mod tests {
         let (_, fills, hover) = frame(rect.center());
         assert_eq!(fills, [hover]);
         assert!(frame(outside).1.is_empty());
+    }
+
+    #[test]
+    fn tool_footers_align_across_panel_insets_and_window_sizes() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        install_styles(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            for width in [350., 826.] {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 370.));
+                for inset in [0, TOOL_CONTENT_MARGIN] {
+                    let output = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let p = Palette::new(ctx);
+                            egui::CentralPanel::default()
+                                .frame(p.frame(p.paper, inset, inset))
+                                .show(ctx, |ui| {
+                                    let footer = ToolFooter::new(ui, inset);
+                                    footer.show(ui, "Status", |ui| {
+                                        ToolFooter::save_buttons(ui, true, true);
+                                    });
+                                });
+                        },
+                    );
+                    let p = Palette::new(&ctx);
+                    let button = |fill| {
+                        output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                egui::Shape::Rect(r)
+                                    if r.fill == fill && r.rect.height() == 34. =>
+                                {
+                                    Some(r.rect)
+                                }
+                                _ => None,
+                            })
+                            .unwrap()
+                    };
+                    let save = button(p.primary);
+                    let copy = button(p.action_background);
+                    assert_eq!(save.right(), width - 18.);
+                    assert_eq!(save.bottom(), screen.bottom() - 10.);
+                    assert_eq!(save.left() - copy.right(), 8.);
+                    assert_eq!(save.y_range(), copy.y_range());
+                    let status = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.text() == "Status" => {
+                                Some(t.visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert!((status.left() - 18.).abs() < 2.);
+                    if width < 550. {
+                        assert!(status.bottom() < save.top());
+                    } else {
+                        assert!(status.right() < copy.left());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

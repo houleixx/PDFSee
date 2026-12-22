@@ -5,6 +5,52 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
+pub(super) fn apply_opening_password(
+    document: &mut lopdf::Document,
+    snapshot: &[u8],
+    password: Option<&str>,
+) -> Result<(), String> {
+    use lopdf::{
+        encryption::crypt_filters::{Aes256CryptFilter, CryptFilter},
+        EncryptionState, EncryptionVersion, Permissions,
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let permissions = document
+        .encryption_state
+        .as_ref()
+        .map_or_else(Permissions::all, EncryptionState::permissions);
+    // Permissions may require a security handler even when opening is unrestricted.
+    if password.is_some() || permissions != Permissions::all() {
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).map_err(message)?;
+        let mut owner_secret = [0; 32];
+        getrandom::fill(&mut owner_secret).map_err(message)?;
+        let owner_password = format!("{:x}", Sha256::digest(owner_secret));
+        if !document.trailer.has(b"ID") {
+            let id = lopdf::Object::string_literal(Sha256::digest(snapshot)[..16].to_vec());
+            document.trailer.set("ID", vec![id.clone(), id]);
+        }
+        if document.version.as_str() < "1.7" {
+            document.version = "1.7".into();
+        }
+        let filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+        let encryption = EncryptionState::try_from(EncryptionVersion::V5 {
+            encrypt_metadata: true,
+            crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), filter)]),
+            file_encryption_key: &key,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: &owner_password,
+            user_password: password.unwrap_or_default(),
+            permissions,
+        })
+        .map_err(message)?;
+        document.encrypt(&encryption).map_err(message)?;
+    }
+    Ok(())
+}
+
 pub fn load_engine() -> Result<Pdfium, String> {
     if let Some(path) = std::env::var_os("PDFSEE_PDFIUM_PATH") {
         return Pdfium::bind_to_library(path)
@@ -736,7 +782,11 @@ impl Edit<'_> {
     }
 }
 
+#[derive(Default)]
 pub struct Annotation {
+    pub excerpt: String,
+    pub color: Option<[u8; 3]>,
+    pub position: Option<f32>,
     pub index: usize,
     pub note: Option<String>,
     pub editable: bool,
@@ -873,6 +923,50 @@ impl<'engine> Document<'engine> {
             .last()
     }
 
+    // Only the annotations dialog needs text previews. Read the page text at
+    // most once per opening, never during repaint or ordinary note hit testing.
+    pub fn annotation_list(&self, index: u16) -> Result<Vec<Annotation>, String> {
+        let mut items = self.annotations(index)?;
+        if items.iter().all(|a| a.note.is_some()) {
+            return Ok(items);
+        }
+        let page = self.0.pages().get(index.into()).map_err(message)?;
+        let text = self.check_extraction().ok().and_then(|_| page.text().ok());
+        let annotations = page.annotations();
+        for item in items.iter_mut().filter(|a| a.note.is_none()) {
+            let Ok(mark) = annotations.get(item.index) else {
+                continue;
+            };
+            // A rendered highlight can have an appearance stream whose path
+            // fill supplies the displayed color instead of the annotation stroke.
+            item.color = mark
+                .objects()
+                .iter()
+                .find_map(|obj| obj.fill_color().ok())
+                .or_else(|| mark.stroke_color().ok())
+                .map(|c| [c.red(), c.green(), c.blue()]);
+            let bounds = mark
+                .attachment_points()
+                .first()
+                .ok()
+                .map(|q| q.to_rect())
+                .or_else(|| mark.bounds().ok());
+            if let Some(bounds) = bounds {
+                item.position = Some(1. - bounds.top().value / page.height().value.max(1.));
+                if let Some(text) = &text {
+                    item.excerpt = text
+                        .inside_rect(bounds)
+                        .trim()
+                        .chars()
+                        .take(160)
+                        .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+                        .collect();
+                }
+            }
+        }
+        Ok(items)
+    }
+
     pub fn annotations(&self, index: u16) -> Result<Vec<Annotation>, String> {
         let editable = self
             .0
@@ -893,6 +987,9 @@ impl<'engine> Document<'engine> {
                 Some(Annotation {
                     index,
                     note,
+                    excerpt: String::new(),
+                    color: None,
+                    position: None,
                     editable: editable
                         && !annotation.is_read_only()
                         && !annotation.is_locked()
@@ -1184,50 +1281,13 @@ impl<'engine> Document<'engine> {
         current_password: Option<&str>,
         password: Option<&str>,
     ) -> Result<(Self, SourceVersion), String> {
-        use lopdf::{
-            encryption::crypt_filters::{Aes256CryptFilter, CryptFilter},
-            EncryptionState, EncryptionVersion, Permissions,
-        };
-        use std::{collections::BTreeMap, sync::Arc};
-
         let snapshot = self.reader_snapshot().map_err(message)?;
         let mut document = lopdf::Document::load_mem_with_password(
             &snapshot,
             current_password.unwrap_or_default(),
         )
         .map_err(message)?;
-        let permissions = document
-            .encryption_state
-            .as_ref()
-            .map_or_else(Permissions::all, EncryptionState::permissions);
-        // Permissions may require a security handler even when opening is unrestricted.
-        if password.is_some() || permissions != Permissions::all() {
-            let mut key = [0; 32];
-            getrandom::fill(&mut key).map_err(message)?;
-            let mut owner_secret = [0; 32];
-            getrandom::fill(&mut owner_secret).map_err(message)?;
-            let owner_password = format!("{:x}", Sha256::digest(owner_secret));
-            if !document.trailer.has(b"ID") {
-                let id = lopdf::Object::string_literal(Sha256::digest(&snapshot)[..16].to_vec());
-                document.trailer.set("ID", vec![id.clone(), id]);
-            }
-            if document.version.as_str() < "1.7" {
-                document.version = "1.7".into();
-            }
-            let filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
-            let encryption = EncryptionState::try_from(EncryptionVersion::V5 {
-                encrypt_metadata: true,
-                crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), filter)]),
-                file_encryption_key: &key,
-                stream_filter: b"StdCF".to_vec(),
-                string_filter: b"StdCF".to_vec(),
-                owner_password: &owner_password,
-                user_password: password.unwrap_or_default(),
-                permissions,
-            })
-            .map_err(message)?;
-            document.encrypt(&encryption).map_err(message)?;
-        }
+        apply_opening_password(&mut document, &snapshot, password)?;
         let mut bytes = Vec::new();
         document.save_to(&mut bytes).map_err(message)?;
         if password.is_some() && Self::from_snapshot(engine, bytes.clone(), None).is_ok() {

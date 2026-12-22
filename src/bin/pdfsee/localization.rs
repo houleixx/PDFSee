@@ -173,6 +173,14 @@ fn system_is_chinese() -> bool {
         .is_some_and(|value| is_chinese(&value))
 }
 
+// Both macOS STHeiti collections list TC first, then SC.
+#[cfg(target_os = "macos")]
+fn heiti_sc(bytes: Vec<u8>) -> egui::FontData {
+    let mut font = egui::FontData::from_owned(bytes);
+    font.index = 1;
+    font
+}
+
 pub fn install_fonts(context: &egui::Context) {
     #[cfg(target_os = "macos")]
     let paths = [PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc")];
@@ -195,6 +203,9 @@ pub fn install_fonts(context: &egui::Context) {
 
     let font = paths.iter().find_map(|path| {
         let bytes = std::fs::read(path).ok()?;
+        #[cfg(target_os = "macos")]
+        let mut font = heiti_sc(bytes);
+        #[cfg(not(target_os = "macos"))]
         let mut font = egui::FontData::from_owned(bytes);
         // The standard Noto CJK collection puts Simplified Chinese after JP and KR.
         if path
@@ -221,7 +232,7 @@ pub fn install_fonts(context: &egui::Context) {
         let name = "dialog-cjk-regular";
         fonts
             .font_data
-            .insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            .insert(name.into(), Arc::new(heiti_sc(bytes)));
         if let Some(index) = dialog_body.iter().position(|font| font == "system-cjk") {
             dialog_body[index] = name.into();
         }
@@ -297,6 +308,19 @@ pub fn install_fonts(context: &egui::Context) {
         );
     }
     context.set_fonts(fonts);
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        context.style_mut_of(theme, |style| {
+            for (role, family) in [
+                (egui::TextStyle::Button, "dialog-body"),
+                (egui::TextStyle::Name("primary-action".into()), "ui-medium"),
+            ] {
+                style.text_styles.insert(
+                    role,
+                    egui::FontId::new(13., egui::FontFamily::Name(family.into())),
+                );
+            }
+        });
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -372,6 +396,25 @@ mod tests {
         let context = egui::Context::default();
         install_fonts(&context);
         let _ = context.run(egui::RawInput::default(), |context| {
+            for family in [
+                egui::FontFamily::Proportional,
+                egui::FontFamily::Name("dialog-body".into()),
+            ] {
+                for mark in ["。", "，"] {
+                    let galley = context.fonts(|fonts| {
+                        fonts.layout_no_wrap(
+                            mark.to_owned(),
+                            egui::FontId::new(40., family.clone()),
+                            egui::Color32::WHITE,
+                        )
+                    });
+                    let center = galley.rows[0].visuals.mesh_bounds.center();
+                    assert!(
+                        center.x < galley.size().x * 0.4 && center.y > galley.size().y * 0.6,
+                        "{mark} {center:?}"
+                    );
+                }
+            }
             assert!(context.fonts(|fonts| {
                 fonts.has_glyphs(&egui::FontId::proportional(14.0), "打开页面书签缩放打印")
             }));

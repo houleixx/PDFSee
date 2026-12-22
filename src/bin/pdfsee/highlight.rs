@@ -86,7 +86,7 @@ pub enum Color {
 }
 
 impl Color {
-    const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 5] = [
         Self::Yellow,
         Self::Green,
         Self::Blue,
@@ -104,7 +104,7 @@ impl Color {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Yellow => tr("Yellow", "黄色"),
             Self::Green => tr("Green", "绿色"),
@@ -133,12 +133,6 @@ impl Color {
 
     pub fn save(self, storage: &mut dyn eframe::Storage) {
         storage.set_string(STORAGE_KEY, self.key().into());
-    }
-
-    pub fn menu(ui: &mut egui::Ui, label: &str, selected: Option<Self>) -> Option<Self> {
-        ui.menu_button(label, |ui| Self::options(ui, selected))
-            .inner
-            .flatten()
     }
 
     pub fn swatch_button(ui: &mut egui::Ui, selected: Option<Self>) -> bool {

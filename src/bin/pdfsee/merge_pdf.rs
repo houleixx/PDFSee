@@ -64,10 +64,24 @@ impl Contents {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     pub bookmarks: Bookmarks,
     pub contents: Contents,
+    pub output_password: Option<String>,
+}
+
+pub fn password_error(password: &str) -> Option<&'static str> {
+    if password.trim().is_empty() {
+        Some(tr("Enter an opening password.", "请输入打开密码。"))
+    } else if password.len() > 127 || password.contains('\0') {
+        Some(tr(
+            "Use a password no longer than 127 UTF-8 bytes.",
+            "密码不能超过 127 个 UTF-8 字节，且不能含空字符。",
+        ))
+    } else {
+        None
+    }
 }
 
 pub struct Input {
@@ -180,6 +194,10 @@ pub fn merge(
     if inputs.is_empty() {
         return Err(tr("Select a PDF first.", "请至少选择一份 PDF。").into());
     }
+    let password = options.output_password.as_deref();
+    if let Some(error) = password.and_then(password_error) {
+        return Err(error.into());
+    }
     let canonical_output = output.canonicalize().ok();
     if canonical_output.as_ref().is_some_and(|output| {
         inputs
@@ -288,7 +306,7 @@ pub fn merge(
     }
     progress.check()?;
     let mut staged = pdf::stage_output(output)?;
-    if outlines.is_empty() && links.is_empty() && contents.is_empty() {
+    if password.is_none() && outlines.is_empty() && links.is_empty() && contents.is_empty() {
         merged
             .save_to_writer(staged.as_file_mut())
             .map_err(message)?;
@@ -316,7 +334,32 @@ pub fn merge(
         if !contents.is_empty() {
             write_contents(&mut document, &pages, &contents, progress)?;
         }
+        progress.check()?;
+        if password.is_some() {
+            pdf::apply_opening_password(&mut document, &bytes, password)?;
+        }
         document.save_to(staged.as_file_mut()).map_err(message)?;
+        if let Some(password) = password {
+            progress.check()?;
+            drop(document);
+            drop(bytes);
+            if !matches!(
+                Document::open(engine, staged.path(), None),
+                Err(PdfiumError::PdfiumLibraryInternalError(
+                    PdfiumInternalError::PasswordError
+                ))
+            ) || Document::open(engine, staged.path(), Some(password))
+                .map_err(message)?
+                .page_count() as usize
+                != expected_pages
+            {
+                return Err(tr(
+                    "Could not verify the protected PDF.",
+                    "无法验证加密后的 PDF，文件未保存。",
+                )
+                .into());
+            }
+        }
     }
     progress.start_commit()?;
     staged.persist(output).map_err(message)?;
@@ -737,6 +780,7 @@ pub fn verify_navigation(engine: &Arc<Pdfium>, folder: &Path, source: &Path) {
     let options = Options {
         bookmarks: Bookmarks::Group,
         contents: Contents::Title,
+        ..Default::default()
     };
     let mut wrong_password = [
         Input {
@@ -752,7 +796,7 @@ pub fn verify_navigation(engine: &Arc<Pdfium>, folder: &Path, source: &Path) {
     assert!(merge(
         engine,
         &wrong_password,
-        options,
+        options.clone(),
         &output,
         &Progress::default()
     )
@@ -760,6 +804,19 @@ pub fn verify_navigation(engine: &Arc<Pdfium>, folder: &Path, source: &Path) {
     assert_eq!(std::fs::read(&output).unwrap(), b"previous output");
     wrong_password[0].password = Some("reader".into());
 
+    let encrypted = folder.join("protected-merged.pdf");
+    for mut settings in [Options::default(), options.clone()] {
+        let toc = settings.contents != Contents::None;
+        settings.output_password = Some("merged-open".into());
+        merge(engine, &inputs, settings, &encrypted, &Progress::default()).unwrap();
+        assert!(Document::open(engine, &encrypted, None).is_err());
+        assert!(Document::open(engine, &encrypted, Some("reader")).is_err());
+        let result = Document::open(engine, &encrypted, Some("merged-open")).unwrap();
+        assert_eq!(result.page_count(), if toc { 5 } else { 4 });
+        if toc {
+            assert!(result.page_text(0).unwrap().contains("Contents"));
+        }
+    }
     let mut job = start(
         Arc::clone(engine),
         inputs,
@@ -859,6 +916,7 @@ pub fn verify_navigation(engine: &Arc<Pdfium>, folder: &Path, source: &Path) {
         Options {
             bookmarks: Bookmarks::Discard,
             contents: Contents::Filename,
+            ..Default::default()
         },
         &multipage,
         &Progress::default(),

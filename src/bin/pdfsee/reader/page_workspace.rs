@@ -8,12 +8,13 @@ pub(super) struct Grid {
     source_version: Option<pdf::SourceVersion>,
     focused: u16,
     selected: BTreeSet<u16>,
+    explicit_order: Option<Vec<u16>>,
     anchor: Option<u16>,
     range: String,
     range_error: Option<String>,
-    zoom: i8,
+    zoom: workspace::ThumbnailZoom,
     delete: Option<u16>,
-    manual: bool,
+    pub(super) manual: bool,
     preview_modal: bool,
     worker: Option<reader_render::Worker>,
     thumbnails: HashMap<u16, Option<egui::TextureHandle>>,
@@ -39,8 +40,7 @@ enum Operation {
     Save,
     SaveCopy,
     Extract,
-    Back,
-    Choose,
+    Split,
     Manual,
 }
 
@@ -82,6 +82,7 @@ impl Grid {
                 }
             } else {
                 self.selected.clear();
+                self.explicit_order = None;
                 self.range.clear();
                 self.range_error = None;
             }
@@ -89,19 +90,38 @@ impl Grid {
     }
 
     fn pick(&mut self, page: u16, extend: bool) {
-        if let Some(anchor) = self.anchor.filter(|_| extend) {
-            self.selected.extend(anchor.min(page)..=anchor.max(page));
-        } else {
-            if !self.selected.remove(&page) {
-                self.selected.insert(page);
-            }
+        let start = self.anchor.filter(|_| extend);
+        if start.is_none() {
             self.anchor = Some(page);
+        }
+        if start.is_none() && self.selected.remove(&page) {
+            if let Some(order) = &mut self.explicit_order {
+                order.retain(|&p| p != page);
+            }
+        } else {
+            let anchor = start.unwrap_or(page);
+            for p in anchor.min(page)..=anchor.max(page) {
+                if self.selected.insert(p) {
+                    if let Some(order) = &mut self.explicit_order {
+                        order.push(p);
+                    }
+                }
+            }
         }
         self.focused = page;
         self.sync_range();
     }
 
     fn sync_range(&mut self) {
+        self.range_error = None;
+        if let Some(order) = &self.explicit_order {
+            self.range = order
+                .iter()
+                .map(|p| (p + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return;
+        }
         let mut spans: Vec<(u16, u16)> = Vec::new();
         for &page in &self.selected {
             let number = page + 1;
@@ -125,10 +145,10 @@ impl Grid {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        self.range_error = None;
     }
 
     fn parse_range(&mut self, count: u16) {
+        self.explicit_order = None;
         if self.range.trim().is_empty() {
             self.selected.clear();
             self.anchor = None;
@@ -137,6 +157,10 @@ impl Grid {
         }
         match pdfsee::pages::parse(&self.range, usize::from(count)) {
             Ok(pages) => {
+                // Keep manually entered repetitions and descending ranges when adding thumbnails.
+                if pages.windows(2).any(|pair| pair[0] >= pair[1]) {
+                    self.explicit_order = Some(pages.iter().map(|&p| p as u16).collect());
+                }
                 self.selected = pages.iter().map(|&p| p as u16).collect();
                 if !self.selected.contains(&self.focused) {
                     self.focused = pages[0] as u16;
@@ -251,7 +275,7 @@ fn fit(size: egui::Vec2, bounds: egui::Vec2) -> egui::Vec2 {
     size * scale
 }
 
-fn paint_page(
+pub(super) fn paint_page(
     ui: &egui::Ui,
     bounds: egui::Rect,
     size: egui::Vec2,
@@ -260,6 +284,11 @@ fn paint_page(
 ) {
     let bounds = egui::Rect::from_center_size(bounds.center(), fit(size, bounds.size()));
     let p = ui.painter();
+    p.rect_filled(
+        bounds.translate(egui::vec2(0., 1.)).expand(1.),
+        1.,
+        egui::Color32::from_black_alpha(30),
+    );
     p.rect(
         bounds,
         2,
@@ -281,69 +310,77 @@ fn tile_gap(index: u16, pointer: egui::Pos2, tile: egui::Rect) -> u16 {
     index + u16::from(pointer.x >= tile.center().x)
 }
 
-fn button(ui: &mut egui::Ui, palette: &Palette, title: &str, primary: bool, enabled: bool) -> bool {
-    let ink = if primary {
-        egui::Color32::WHITE
-    } else {
-        palette.action_ink
-    };
-    let fill = if primary {
-        palette.primary
-    } else {
-        palette.action_background
-    };
-    let stroke = if primary {
-        egui::Stroke::NONE
-    } else {
-        egui::Stroke::new(1.0_f32, palette.action_border)
-    };
-    ui.add_enabled_ui(enabled, |ui| {
-        ui.add(workspace::button_surface(
-            egui::Button::new(egui::RichText::new(title).size(13.).strong().color(ink))
-                .min_size(egui::vec2(52., 28.)),
-            fill,
-            stroke,
-        ))
-        .clicked()
-    })
-    .inner
+fn button(ui: &mut egui::Ui, title: &str, primary: bool, enabled: bool) -> bool {
+    workspace::text_action(ui, title, primary, enabled).clicked()
 }
 
 impl Reader<'_> {
+    pub(super) fn workspace_margin(&self) -> i8 {
+        match self.workspace {
+            Tool::Watermark if self.source_document().is_some() => 0,
+            Tool::Merge if matches!(&self.pdf_tool,Some(PdfTool::Merge{paths,..}) if !paths.is_empty()) => {
+                0
+            }
+            Tool::Extract | Tool::Organize | Tool::Split
+                if self.job.is_none()
+                    && self.source_document().is_some()
+                    && !(self.workspace == Tool::Organize && self.organize_grid.manual) =>
+            {
+                0
+            }
+            _ => 6,
+        }
+    }
+
     pub(super) fn show_page_workspace(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let organize = self.workspace == Tool::Organize;
-        let palette = Palette::new(ctx);
-        let interactive = self.modal_allowed();
         if organize && self.organize_grid.manual {
-            if button(
-                ui,
-                &palette,
-                tr("Back to thumbnails", "返回缩略图"),
-                false,
-                interactive,
-            ) {
-                self.organize_grid.manual = false;
-                return;
-            }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add_enabled_ui(interactive, |ui| self.show_pdf_tool(ui, ctx));
-            });
+            self.show_export_form(ui, ctx);
             return;
         }
         let Some(index) = self.source_index().filter(|&i| i < self.documents.len()) else {
-            workspace::tool_intro(ui, self.workspace);
-            ui.add_enabled_ui(interactive, |ui| self.tool_source(ui, ctx));
+            self.empty_pdf_tool(ui, ctx);
             return;
         };
+        let page = match self.workspace {
+            Tool::Organize => self.organize_grid.focused,
+            Tool::Split => self.split_grid.focused,
+            _ => self.extract_grid.focused,
+        };
+        if self.show_document_bar(ui, ctx, index, Some(page)) {
+            return;
+        }
+        workspace::page_grid_frame().show(ui, |ui| self.show_page_grid(ui, ctx, index));
+    }
+
+    fn show_page_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, index: usize) {
+        let organize = self.workspace == Tool::Organize;
+        let palette = Palette::new(ctx);
+        let interactive = self.modal_allowed();
         let Ok(engine) = self.engine else {
             return;
         };
-        let mut grid = if organize {
+        let splitting = self.workspace == Tool::Split;
+        let mut grid = if splitting {
+            std::mem::take(&mut self.split_grid)
+        } else if organize {
             std::mem::take(&mut self.organize_grid)
         } else {
             std::mem::take(&mut self.extract_grid)
         };
         let open = &self.documents[index];
+        let mut split = match self.pdf_tool.as_mut() {
+            Some(PdfTool::Split(settings)) if splitting => {
+                if grid.source.as_ref() != Some(&open.path)
+                    || grid.revision != Some(open.revision)
+                    || grid.source_version != Some(open.source_version)
+                {
+                    settings.reset_document();
+                }
+                Some(settings)
+            }
+            _ => None,
+        };
         grid.bind(open, organize);
         grid.begin_render(ctx, engine, open);
         let count = open.document.page_count();
@@ -352,72 +389,70 @@ impl Reader<'_> {
         let mut files_dropped = None;
         let mut visible = 0..0;
         let mut preview_request = None;
-        let name = open
-            .path
-            .file_name()
-            .unwrap_or(open.path.as_os_str())
-            .to_string_lossy();
-        let title = self.workspace.label();
         let sizes = &open.page_sizes;
         let dirty = open.dirty();
         let undo = !open.undo.is_empty();
+        let footer = workspace::ToolFooter::new(ui, workspace::TOOL_CONTENT_MARGIN);
         let width = ui.available_width();
         let show_side = width >= 630.;
         ui.add_enabled_ui(interactive, |ui| {
-            ui.horizontal(|ui| {
-                if button(ui,&palette,tr("Back to Reader", "返回阅读器"),false,true) { op = Some(Operation::Back); }
-                ui.heading(title);
-                ui.label(egui::RichText::new(format!("· {name}")).color(palette.secondary_label));
-                if button(ui,&palette,tr("Change PDF", "更换 PDF"),false,true) { op = Some(Operation::Choose); }
-            });
-            ui.separator();
+            ui.spacing_mut().interact_size.y = 28.;
+            ui.spacing_mut().item_spacing = egui::vec2(6., 5.);
+            ui.visuals_mut().override_text_color = Some(palette.label);
             ui.horizontal_wrapped(|ui| {
-                if organize {
-                    if button(ui,&palette,tr("Insert pages", "插入页面"),false,true) { op = Some(Operation::Insert((grid.focused + 1).min(count))); }
-                    if button(ui,&palette,tr("Rotate 90°", "旋转 90°"),false,count > 0) { op = Some(Operation::Rotate(grid.focused)); }
-                    if button(ui,&palette,tr("Delete", "删除"),false,count > 1) { grid.delete = Some(grid.focused); }
-                    if button(ui,&palette,tr("Undo", "撤销"),false,undo)
+                if let Some(settings) = split.as_deref_mut() {
+                    settings.toolbar(ui,count);
+                } else if organize {
+                    if button(ui,tr("Insert pages", "插入页面"),false,true) { op = Some(Operation::Insert((grid.focused + 1).min(count))); }
+                    if button(ui,tr("Rotate 90°", "旋转 90°"),false,count > 0) { op = Some(Operation::Rotate(grid.focused)); }
+                    if button(ui,tr("Delete", "删除"),false,count > 1) { grid.delete = Some(grid.focused); }
+                    if button(ui,tr("Undo", "撤销"),false,undo)
                         || (interactive && undo && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))) { op = Some(Operation::Undo); }
-                    if button(ui,&palette,tr("Organize by page number…","按页码整理…"),false,true) { op = Some(Operation::Manual); }
+                    if button(ui,tr("Organize by page number…","按页码整理…"),false,true) { op = Some(Operation::Manual); }
                 } else {
-                    if button(ui,&palette,tr("Select all", "全选"),false,count > 0) {
+                    if button(ui,tr("Select all", "全选"),false,count > 0) {
+                        grid.explicit_order = None;
                         grid.selected = (0..count).collect();
                         grid.anchor = None;
                         grid.sync_range();
                     }
-                    if button(ui,&palette,tr("Clear", "清空"),false,!grid.range.is_empty()) {
+                    if button(ui,tr("Clear range", "清空页码"),false,!grid.range.is_empty()) {
+                        grid.explicit_order = None;
                         grid.selected.clear(); grid.anchor = None; grid.sync_range();
                     }
                     ui.label(tr("Page range", "页码范围"));
-                    if ui.add(egui::TextEdit::singleline(&mut grid.range).desired_width(132.)
-                        .hint_text("2, 4–5, 8")).changed() { grid.parse_range(count); }
+                    if ui.scope(|ui| {
+                        workspace::reader_field_style(ui);
+                        ui.add(egui::TextEdit::singleline(&mut grid.range)
+                            .desired_width(132.).min_size(egui::vec2(0., 28.))
+                            .font(egui::FontId::proportional(13.))
+                            .margin(egui::Margin::symmetric(8, 4))
+                            .vertical_align(egui::Align::Center)
+                            .hint_text(crate::workspace::field_hint(ui, "2, 4–5, 8"))).changed()
+                    }).inner { grid.parse_range(count); }
                 }
-                ui.separator();
-                if !show_side && button(ui,&palette,tr("Preview","预览"),false,count > 0) {
+                if !show_side && button(ui,tr("Preview","预览"),false,count > 0) {
                     grid.preview_modal = true;
                 }
-                ui.label(tr("Thumbnails", "缩略图"));
-                if button(ui,&palette,"−",false,grid.zoom > -2) { grid.zoom -= 1; }
-                if button(ui,&palette,"+",false,grid.zoom < 2) { grid.zoom += 1; }
+                grid.zoom.show(ui);
             });
+            if let Some(settings) = split.as_deref() { settings.hint(ui,&palette); }
             if let Some(error) = &grid.range_error { ui.colored_label(palette.accent,error); }
             if let Some(error) = &grid.render_error { ui.colored_label(palette.accent,error); }
             ui.separator();
             let preview_width = if show_side { (width * 0.26).clamp(174.,300.) } else { 0. };
-            let height = (ui.available_height() - if width >= 650. { 51. } else { 76. }).max(110.);
+            let height = footer.body_height(ui);
             let gap = ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
                 let grid_width = (width - preview_width - if show_side { gap } else { 0. }).max(60.);
                 ui.allocate_ui_with_layout(egui::vec2(grid_width,height), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(grid_width);
                     let area = ui.max_rect();
-                    let grid_id = ui.id().with(if organize { "organize" } else { "extract" }).with(&open.path);
+                    let grid_id = ui.id().with(self.workspace).with(&open.path);
                     #[cfg(test)]
                     { grid.widget_id = Some(grid_id); }
-                    let desired = 135. + f32::from(grid.zoom) * 22.;
-                    let cols = ((grid_width - 16.) / desired).floor().max(1.) as usize;
-                    let cell = ((grid_width - 16.) / cols as f32).clamp(37.,250.);
-                    let row_height = cell * 1.17 + 28.;
+                    let (cols, tile, offset) = grid.zoom.grid(grid_width - 16.,self.workspace);
+                    let (cell,row_height) = (tile.x,tile.y);
                     let rows = usize::from(count).div_ceil(cols);
                     let pointer = ctx.input(|i| i.pointer.hover_pos());
                     let file_hover = organize && ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -429,7 +464,7 @@ impl Reader<'_> {
                             ctx.request_repaint();
                         }
                     }
-                    egui::ScrollArea::vertical().id_salt(grid_id).max_height(height).min_scrolled_height(height)
+                    menu_style::popup(ctx, || egui::ScrollArea::vertical().id_salt(grid_id).max_height(height).min_scrolled_height(height)
                         .auto_shrink([false,false]).drag_to_scroll(false)
                         .show_rows(ui,row_height,rows,|ui,row_range| {
                             visible = row_range.start * cols..(row_range.end * cols).min(usize::from(count));
@@ -439,9 +474,10 @@ impl Reader<'_> {
                                     let n = row * cols + col;
                                     let Some(size) = sizes.get(n).copied() else { break; };
                                     let n = n as u16;
-                                    let cell_rect = egui::Rect::from_min_size(rect.min + egui::vec2(col as f32*cell,0.), egui::vec2(cell,row_height)).shrink(4.);
+                                    let mut cell_rect = egui::Rect::from_min_size(rect.min + egui::vec2(offset + col as f32*cell,0.), egui::vec2(cell,row_height)).shrink(4.);
+                                    if splitting {cell_rect.max.x -= 20.;}
                                     let response = ui.interact(cell_rect,grid_id.with(n),if organize { egui::Sense::click_and_drag() } else { egui::Sense::click() });
-                                    let selected = grid.selected.contains(&n);
+                                    let selected = if splitting {grid.focused == n} else {grid.selected.contains(&n)};
                                     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, format!("{} {}", tr("Page", "第"), n + 1)));
                                     if selected || response.hovered() {
                                         ui.painter().rect(cell_rect,6,if selected { palette.selected } else { palette.rail_hover },
@@ -449,16 +485,26 @@ impl Reader<'_> {
                                     }
                                     let paper_rect = egui::Rect::from_min_max(cell_rect.min + egui::vec2(15.,10.),cell_rect.max - egui::vec2(15.,27.));
                                     paint_page(ui,paper_rect,size,grid.thumbnails.get(&n).and_then(Option::as_ref),&palette);
-                                    ui.painter().text(egui::pos2(cell_rect.center().x,cell_rect.bottom()-14.),egui::Align2::CENTER_CENTER,
-                                        (n + 1).to_string(),egui::FontId::proportional(13.),
+                                    let (caption, skipped) = split.as_deref().map_or_else(|| ((n+1).to_string(), false), |settings| settings.caption(n));
+                                    ui.painter().with_clip_rect(ui.clip_rect().intersect(cell_rect)).text(egui::pos2(cell_rect.center().x,cell_rect.bottom()-14.),egui::Align2::CENTER_CENTER,
+                                        caption,egui::FontId::proportional(13.),
                                         if selected { palette.accent } else { palette.secondary_label });
-                                    if !organize {
+                                    if let Some(settings) = split.as_deref_mut() {
+                                        if skipped {
+                                            let paper = egui::Rect::from_center_size(paper_rect.center(), fit(size, paper_rect.size()));
+                                            ui.painter().rect_filled(paper,2,palette.rule.gamma_multiply(0.55));
+                                        }
+                                        if n+1 < count {settings.divider(ui,cell_rect,n,count,&palette);}
+                                    } else if !organize {
                                         let check = egui::Rect::from_min_size(cell_rect.right_top() + egui::vec2(-23.,5.),egui::Vec2::splat(16.));
-                                        ui.painter().rect(check,4,if selected {palette.primary} else {palette.paper},egui::Stroke::new(1.0_f32,palette.rule),egui::StrokeKind::Inside);
-                                        if selected { ui.painter().text(check.center(),egui::Align2::CENTER_CENTER,"✓",egui::FontId::proportional(12.),egui::Color32::WHITE); }
+                                        ui.painter().rect(check,4,if selected {palette.primary} else {palette.paper},egui::Stroke::new(1.25, if selected { palette.primary } else { palette.secondary_label }),egui::StrokeKind::Inside);
+                                        if selected {
+                                            let center = check.center();
+                                            ui.painter().line(vec![center + egui::vec2(-4.,0.), center + egui::vec2(-1.,3.), center + egui::vec2(4.,-3.)], egui::Stroke::new(1.6, egui::Color32::WHITE));
+                                        }
                                     }
                                     if response.clicked() {
-                                        if organize { grid.focused = n; grid.selected = [n].into_iter().collect(); }
+                                        if organize || splitting { grid.focused = n; grid.selected = [n].into_iter().collect(); }
                                         else { grid.pick(n,ctx.input(|i| i.modifiers.shift)); }
                                     }
                                     if organize && response.drag_started() {
@@ -481,19 +527,21 @@ impl Reader<'_> {
                                     }
                                     if organize {
                                         response.context_menu(|ui| {
-                                            if ui.button(tr("Insert before…","在此页前插入…")).clicked() { op = Some(Operation::Insert(n)); ui.close_menu(); }
-                                            if ui.button(tr("Insert after…","在此页后插入…")).clicked() { op = Some(Operation::Insert(n+1)); ui.close_menu(); }
-                                            if ui.button(tr("Rotate 90°","旋转 90°")).clicked() { op = Some(Operation::Rotate(n)); ui.close_menu(); }
-                                            if ui.add_enabled(count > 1,egui::Button::new(tr("Delete page","删除此页"))).clicked() { grid.delete = Some(n); ui.close_menu(); }
+                                            menu_style::rows(ui);
+                                            if ui.add(menu_style::button(ui, tr("Insert before…","在此页前插入…"),toolbar_icon!("plus"))).clicked() { op = Some(Operation::Insert(n)); ui.close_menu(); }
+                                            if ui.add(menu_style::button(ui, tr("Insert after…","在此页后插入…"),toolbar_icon!("plus"))).clicked() { op = Some(Operation::Insert(n+1)); ui.close_menu(); }
+                                            if ui.add(menu_style::button(ui, tr("Rotate 90°","旋转 90°"),toolbar_icon!("rotate-cw"))).clicked() { op = Some(Operation::Rotate(n)); ui.close_menu(); }
+                                            if ui.add_enabled(count > 1,menu_style::button(ui, tr("Delete page","删除此页"),toolbar_icon!("close"))).clicked() { grid.delete = Some(n); ui.close_menu(); }
                                         });
                                     } else if !show_side {
                                         response.context_menu(|ui| {
-                                            if ui.button(tr("Page preview", "页面预览")).clicked() { grid.focused = n; grid.preview_modal = true; ui.close_menu(); }
+                                            menu_style::rows(ui);
+                                            if ui.add(menu_style::button(ui, tr("Page preview", "页面预览"),toolbar_icon!("search"))).clicked() { grid.focused = n; grid.preview_modal = true; ui.close_menu(); }
                                         });
                                     }
                                 }
                             }
-                        });
+                        }));
                     if organize && ui.is_enabled() && pointer.is_some_and(|p| area.contains(p)) {
                         let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
                         if !dropped.is_empty() { files_dropped = Some(dropped); }
@@ -502,39 +550,36 @@ impl Reader<'_> {
                 if show_side {
                     ui.allocate_ui_with_layout(egui::vec2(preview_width,height),egui::Layout::top_down(egui::Align::Min),|ui| {
                         ui.set_width(preview_width);
-                        ui.strong(tr("Page preview", "页面预览"));
-                        ui.label(format!("{} {}",tr("Page", "页码"),grid.focused + 1));
+                        workspace::form_label(ui, &format!("{} · {} / {}", tr("Page preview", "页面预览"), grid.focused + 1, count));
                         if let Some(size) = sizes.get(usize::from(grid.focused)).copied() {
-                            preview_request = grid.paint_preview(ui, egui::vec2(preview_width,(height - 65.).max(45.)),size,&palette);
+                            preview_request = grid.paint_preview(ui, egui::vec2(preview_width,(height - 40.).max(45.)),size,&palette);
                         }
                     });
                 }
             });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("{} {} / {}",tr("Selected","已选"),grid.selected.len(),count));
-                if organize {
-                    if dirty { ui.weak(tr("Unsaved changes","有未保存的更改")); }
-                    if button(ui,&palette,tr("Save As…","另存为…"),false,true) { op = Some(Operation::SaveCopy); }
-                    if button(ui,&palette,tr("Save changes","保存更改"),true,dirty) { op = Some(Operation::Save); }
-                } else {
-                    ui.weak(tr("The original file stays unchanged.","提取不会更改原文件。"));
-                    let label = self.workspace.export_action().0;
-                    ui.add_enabled_ui(!grid.selected.is_empty() && grid.range_error.is_none(),|ui| {
-                        if workspace::action(ui,toolbar_icon!("arrow-right"),label,egui::vec2(150.,28.),false,false).clicked() {
-                            op = Some(Operation::Extract);
-                        }
-                    });
+            if let Some(settings) = split.as_deref() {
+                if settings.footer(ui, &footer, count) { op=Some(Operation::Split); }
+            } else if organize {
+                let mut status=format!("{} {} / {}",tr("Page","页码"),grid.focused+1,count);
+                if dirty {status.push_str(tr(" · Unsaved changes"," · 有未保存的更改"));}
+                footer.show(ui,&status,|ui|{
+                    let (save,copy)=workspace::ToolFooter::save_buttons(ui,dirty,true);
+                    if save { op=Some(Operation::Save); }
+                    if copy { op=Some(Operation::SaveCopy); }
+                });
+            } else {
+                let status=format!("{} {} / {} · {}",tr("Selected","已选"),grid.selected.len(),count,tr("Original unchanged","原文件保持不变"));
+                if footer.export(ui,&status,Tool::Extract,!grid.selected.is_empty() && grid.range_error.is_none()) {
+                    op=Some(Operation::Extract);
                 }
-            });
+            }
         });
         if grid.preview_modal {
             let modal = workspace::show_dialog(ctx, "page-workspace-preview", |ui| {
-                ui.heading(format!(
-                    "{} · {}",
-                    tr("Page preview", "页面预览"),
-                    grid.focused + 1
-                ));
+                workspace::dialog_heading(
+                    ui,
+                    &format!("{} · {}", tr("Page preview", "页面预览"), grid.focused + 1),
+                );
                 let screen = ctx.screen_rect();
                 if let Some(size) = sizes.get(usize::from(grid.focused)).copied() {
                     preview_request = grid.paint_preview(
@@ -547,7 +592,9 @@ impl Reader<'_> {
                         &palette,
                     );
                 }
-                button(ui, &palette, tr("Close", "关闭"), false, true)
+                workspace::dialog_footer(ui, |ui| {
+                    workspace::dialog_button(ui, tr("Close", "关闭"), false, true).clicked()
+                })
             });
             if modal.dismissed || modal.inner {
                 grid.preview_modal = false;
@@ -555,20 +602,11 @@ impl Reader<'_> {
         }
         grid.queue(visible, preview_request);
         if let Some(page) = grid.delete {
-            let modal = workspace::show_dialog(ctx, "confirm-organize-delete", |ui| {
-                ui.heading(tr("Delete page?", "删除页面？"));
-                ui.label(format!("{} {}", tr("Page", "页码"), page + 1));
-                ui.horizontal(|ui| {
-                    let cancel = button(ui, &palette, tr("Cancel", "取消"), false, true);
-                    let delete = button(ui, &palette, tr("Delete", "删除"), true, true);
-                    (cancel, delete)
-                })
-                .inner
-            });
-            if modal.inner.1 {
+            let mut open = true;
+            if editing::confirm_delete_page(ctx, page, &mut open) {
                 op = Some(Operation::Delete(page));
-            }
-            if modal.dismissed || modal.inner.0 || modal.inner.1 {
+                grid.delete = None;
+            } else if !open {
                 grid.delete = None;
             }
         }
@@ -606,17 +644,6 @@ impl Reader<'_> {
                     grid.suspend();
                     Ok(())
                 }
-                Operation::Choose => {
-                    self.choose_document();
-                    Ok(())
-                }
-                Operation::Back => {
-                    self.activate(ctx, Some(index));
-                    self.choose_workspace(Tool::Reader);
-                    self.change_page(ctx, grid.focused);
-                    grid.suspend();
-                    Ok(())
-                }
                 Operation::Insert(gap) => {
                     self.choose_insert_at(index, gap);
                     Ok(())
@@ -649,6 +676,10 @@ impl Reader<'_> {
                     });
                     Ok(())
                 }
+                Operation::Split => {
+                    self.choose_tool_output();
+                    Ok(())
+                }
                 Operation::Extract => {
                     let pages = pdfsee::pages::parse(&grid.range, usize::from(count));
                     pages.map(|pages| {
@@ -679,7 +710,9 @@ impl Reader<'_> {
             };
             self.error = result.err();
         }
-        if organize {
+        if splitting {
+            self.split_grid = grid;
+        } else if organize {
             self.organize_grid = grid;
         } else {
             self.extract_grid = grid;
@@ -690,6 +723,15 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_selection_keeps_explicit_order_and_duplicates() {
+        let mut grid = Grid::default();
+        grid.range = "3,1,1".into();
+        grid.parse_range(3);
+        grid.pick(1, false);
+        assert_eq!(pdfsee::pages::parse(&grid.range, 3).unwrap(), [2, 0, 0, 1]);
+    }
 
     #[test]
     fn thumbnail_selection_exports_source_order_and_shift_range() {
@@ -742,13 +784,44 @@ mod interaction_tests {
         doc.save_to_file(path).unwrap();
     }
 
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn custom_paper_survives_save_near_a4() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("sample.png");
+        image::RgbImage::new(32, 32).save(&png).unwrap();
+        let mut doc = engine.create_new_pdf().unwrap();
+        let width = 210.5 * 72.0 / 25.4;
+        let height = 297.5 * 72.0 / 25.4;
+        crate::image_convert::insert(
+            &mut doc,
+            0,
+            &[png],
+            crate::image_convert::InsertPaper::Fixed { width, height },
+            || Ok(()),
+            || {},
+        )
+        .unwrap();
+        let output = dir.path().join("custom.pdf");
+        doc.save_to_file(&output).unwrap();
+        let saved = pdf::Document::open(engine, &output, None).unwrap();
+        let (w, h) = saved.page_size(0).unwrap();
+        assert!(
+            (w - width).abs() < 0.01 && (h - height).abs() < 0.01,
+            "saved {} × {} mm",
+            w * 25.4 / 72.,
+            h * 25.4 / 72.
+        );
+    }
+
     fn frame(
         reader: &mut Reader<'_>,
         ctx: &egui::Context,
         events: Vec<egui::Event>,
         modifiers: egui::Modifiers,
-    ) {
-        let _ = ctx.run(
+    ) -> egui::FullOutput {
+        ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -760,10 +833,506 @@ mod interaction_tests {
                 ..Default::default()
             },
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| reader.show_page_workspace(ui, ctx));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if reader.workspace == Tool::Merge {
+                        reader.show_merge_workspace(ui, ctx)
+                    } else if reader.workspace == Tool::Watermark {
+                        reader.show_watermark_tool(ui, ctx);
+                    } else if !matches!(
+                        reader.workspace,
+                        Tool::Extract | Tool::Organize | Tool::Split
+                    ) {
+                        reader.show_export_form(ui, ctx);
+                    } else {
+                        reader.show_page_workspace(ui, ctx)
+                    }
+                });
                 reader.show_insert_pages(ctx);
             },
+        )
+    }
+
+    fn click_clear(reader: &mut Reader<'_>, ctx: &egui::Context) {
+        let none = egui::Modifiers::NONE;
+        let output = frame(reader, ctx, vec![], none);
+        let center = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("file action")
+        };
+        let clear = center(tr("Clear", "清空"));
+        if reader.workspace == Tool::Extract {
+            let replace = center(tr("Replace PDF…", "更换 PDF…"));
+            assert!(clear.x < replace.x && (clear.y - replace.y).abs() < 2.);
+        }
+        click(reader, ctx, clear, none);
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn sidebar_follows_tabs_and_restores_each_documents_work() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("first.pdf");
+        let b = dir.path().join("second.pdf");
+        fixture(engine, &a, &[400., 410., 420.]);
+        fixture(engine, &b, &[510., 520.]);
+        let ctx = test_context();
+        let mut r = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        let draw = |r: &mut Reader<'_>| {
+            frame(r, &ctx, vec![], egui::Modifiers::NONE);
+        };
+        r.open(&ctx, a.clone(), None);
+        r.choose_workspace(Tool::Extract);
+        draw(&mut r);
+        r.extract_grid.range = "3,1".into();
+        r.extract_grid.parse_range(3);
+        r.choose_workspace(Tool::Split);
+        draw(&mut r);
+        let Some(PdfTool::Split(split)) = &mut r.pdf_tool else {
+            panic!()
+        };
+        split.mode = split::Mode::Ranges;
+        split.ranges = "1-2,3".into();
+        split.plan = None;
+        r.choose_workspace(Tool::Pages);
+        r.batch_options.as_mut().unwrap().range = "2-3".into();
+        r.choose_workspace(Tool::Reader);
+        r.open(&ctx, b, None);
+        for tool in [
+            Tool::Extract,
+            Tool::Split,
+            Tool::Organize,
+            Tool::Watermark,
+            Tool::Compress,
+            Tool::Pages,
+            Tool::ImagePdf,
+            Tool::LongImage,
+            Tool::Word,
+            Tool::Slides,
+        ] {
+            r.choose_workspace(tool);
+            assert_eq!(r.source_index(), Some(1));
+            assert_eq!(r.source_document().unwrap().document.page_count(), 2);
+            if let Some(batch) = &r.batch_options {
+                assert!(batch.range.is_empty());
+            }
+        }
+        r.choose_workspace(Tool::Extract);
+        draw(&mut r);
+        assert!(r.extract_grid.range.is_empty());
+        r.extract_grid.range = "2".into();
+        r.extract_grid.parse_range(2);
+        r.choose_workspace(Tool::Split);
+        draw(&mut r);
+        assert!(matches!(&r.pdf_tool, Some(PdfTool::Split(s)) if s.ranges.is_empty()));
+        // Replacing a tool's PDF with an already open document restores its draft.
+        r.open(&ctx, a, None);
+        draw(&mut r);
+        assert_eq!(r.source_index(), Some(0));
+        assert!(
+            matches!(&r.pdf_tool,Some(PdfTool::Split(s)) if s.ranges=="1-2,3" && s.build(3).unwrap().ends==[2,3])
         );
+        r.choose_workspace(Tool::Pages);
+        assert_eq!(r.batch_options.as_ref().unwrap().range, "2-3");
+        r.choose_workspace(Tool::Extract);
+        draw(&mut r);
+        assert_eq!(r.extract_grid.range, "3,1");
+        click_clear(&mut r, &ctx);
+        assert!(r.source_index().is_none());
+        assert_eq!(r.documents.len(), 2);
+        r.choose_workspace(Tool::Reader);
+        r.choose_workspace(Tool::Extract);
+        draw(&mut r);
+        assert!(r.source_index().is_none());
+        r.activate(&ctx, Some(1));
+        draw(&mut r);
+        assert_eq!(r.extract_grid.range, "2");
+        r.activate(&ctx, Some(0));
+        draw(&mut r);
+        assert!(r.source_index().is_none());
+        assert!(r.extract_grid.range.is_empty());
+        r.close_tab(&ctx, 0);
+        assert!(r.source_index().is_none());
+        r.use_current_pdf();
+        draw(&mut r);
+        assert_eq!(r.source_index(), Some(0));
+        assert_eq!(r.extract_grid.range, "2");
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn cleared_tools_share_the_current_pdf_action() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current.pdf");
+        fixture(engine, &path, &[410.]);
+        let ctx = test_context();
+        workspace::install_styles(&ctx);
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, path, None);
+        let none = egui::Modifiers::NONE;
+        let mut expected = None;
+        for tool in [
+            Tool::Merge,
+            Tool::Split,
+            Tool::Extract,
+            Tool::Organize,
+            Tool::Watermark,
+            Tool::Compress,
+            Tool::Pages,
+            Tool::LongImage,
+            Tool::ImagePdf,
+            Tool::Slides,
+            Tool::Word,
+        ] {
+            reader.choose_workspace(tool);
+            reader.reset_workspace();
+            reader.choose_workspace(tool);
+            reader.choose_workspace(Tool::Reader);
+            reader.choose_workspace(tool);
+            reader.choose_workspace(tool);
+            assert_eq!(reader.workspace_margin(), 6);
+            frame(&mut reader, &ctx, vec![], none);
+            let output = frame(&mut reader, &ctx, vec![], none);
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t)
+                        if t.galley.text() == tr("Use Current PDF", "使用正在阅读的 PDF") =>
+                    {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels.len(), 1, "{}", tool.label());
+            assert_eq!(
+                labels[0],
+                *expected.get_or_insert(labels[0]),
+                "{}",
+                tool.label()
+            );
+            click(&mut reader, &ctx, labels[0].center(), none);
+            if tool == Tool::Merge {
+                assert!(
+                    matches!(&reader.pdf_tool, Some(PdfTool::Merge { paths, .. }) if paths.len() == 1)
+                );
+            } else {
+                assert_eq!(reader.source_index(), Some(0), "{}", tool.label());
+            }
+            reader.choose_workspace(Tool::Reader);
+            reader.choose_workspace(tool);
+            if tool != Tool::Merge {
+                assert_eq!(reader.source_index(), Some(0));
+            }
+            assert_eq!(reader.documents.len(), 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn clear_is_local_to_the_tool_tab_and_session() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("first.pdf");
+        let b = dir.path().join("second.pdf");
+        fixture(engine, &a, &[400.]);
+        fixture(engine, &b, &[510., 520.]);
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, a.clone(), None);
+        for tool in [Tool::Compress, Tool::Merge] {
+            reader.choose_workspace(tool);
+            reader.reset_workspace();
+            reader.choose_workspace(Tool::Reader);
+        }
+        reader.choose_workspace(Tool::Split);
+        assert_eq!(reader.source_index(), Some(0));
+        reader.choose_workspace(Tool::Reader);
+        reader.open(&ctx, b, None);
+        reader.choose_workspace(Tool::Compress);
+        assert_eq!(reader.source_index(), Some(1));
+        reader.choose_workspace(Tool::Merge);
+        let second = reader.active_document().unwrap().path.clone();
+        assert!(matches!(&reader.pdf_tool, Some(PdfTool::Merge {paths, ..}) if paths == &[second]));
+        reader.reset_workspace();
+        reader.choose_workspace(Tool::Reader);
+        reader.activate(&ctx, Some(0));
+        reader.choose_workspace(Tool::Merge);
+        assert!(matches!(&reader.pdf_tool, Some(PdfTool::Merge {paths, ..}) if paths.is_empty()));
+        reader.choose_workspace(Tool::Compress);
+        assert!(reader.source_index().is_none());
+        drop(reader);
+
+        let mut fresh = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        fresh.open(&ctx, a, None);
+        fresh.choose_workspace(Tool::Compress);
+        assert_eq!(fresh.source_index(), Some(0));
+        fresh.choose_workspace(Tool::Merge);
+        assert!(matches!(&fresh.pdf_tool, Some(PdfTool::Merge {paths, ..}) if paths.len() == 1));
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn compression_can_reuse_the_reader_tab_after_clear_or_tab_change() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.pdf");
+        let second = dir.path().join("second.pdf");
+        fixture(engine, &first, &[400.]);
+        fixture(engine, &second, &[510., 520.]);
+        let original = std::fs::read(&second).unwrap();
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        let use_current = |reader: &mut Reader<'_>| {
+            let none = egui::Modifiers::NONE;
+            let output = frame(reader, &ctx, vec![], none);
+            let point = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text() == tr("Use Current PDF", "使用正在阅读的 PDF") =>
+                {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            if reader.active_document().is_some() && reader.source_document().is_none() {
+                click(reader, &ctx, point.expect("current PDF button"), none);
+            } else {
+                assert!(point.is_none());
+            }
+        };
+        reader.choose_workspace(Tool::Compress);
+        use_current(&mut reader);
+        assert!(reader.source_document().is_none());
+        reader.choose_workspace(Tool::Reader);
+        reader.open(&ctx, first, None);
+        reader.choose_workspace(Tool::Compress);
+        use_current(&mut reader);
+        assert_eq!(reader.source_index(), Some(0));
+        reader.choose_workspace(Tool::Reader);
+        reader.open(&ctx, second.clone(), None);
+        reader.choose_workspace(Tool::Compress);
+        assert_eq!(reader.source_index(), Some(1));
+        reader.pdf_tool = Some(PdfTool::Compress(crate::compress_pdf::Level::Small));
+        use_current(&mut reader);
+        assert_eq!(reader.source_index(), Some(1));
+        assert!(matches!(
+            reader.pdf_tool,
+            Some(PdfTool::Compress(crate::compress_pdf::Level::Small))
+        ));
+        reader.choose_workspace(Tool::Reader);
+        reader.activate(&ctx, Some(0));
+        reader.choose_workspace(Tool::Compress);
+        assert!(matches!(
+            reader.pdf_tool,
+            Some(PdfTool::Compress(crate::compress_pdf::Level::Balanced))
+        ));
+        reader.activate(&ctx, Some(1));
+        assert!(matches!(
+            reader.pdf_tool,
+            Some(PdfTool::Compress(crate::compress_pdf::Level::Small))
+        ));
+        click_clear(&mut reader, &ctx);
+        assert!(reader.source_document().is_none());
+        use_current(&mut reader);
+        assert_eq!(reader.source_document().unwrap().document.page_count(), 2);
+        assert_eq!(reader.documents.len(), 2);
+        assert_eq!(original, std::fs::read(second).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn merge_seeds_once_and_keeps_an_explicitly_empty_list() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pdf");
+        let b = dir.path().join("b.pdf");
+        fixture(engine, &a, &[400.]);
+        fixture(engine, &b, &[500., 510.]);
+        let ctx = test_context();
+        let mut r = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        r.open(&ctx, a, None);
+        let a = r.active_document().unwrap().path.clone();
+        r.choose_workspace(Tool::Merge);
+        let paths = |r: &Reader<'_>| match &r.pdf_tool {
+            Some(PdfTool::Merge { paths, .. }) => paths.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(paths(&r), [a.clone()]);
+        r.choose_workspace(Tool::Reader);
+        r.open(&ctx, b, None);
+        let b = r.active_document().unwrap().path.clone();
+        r.choose_workspace(Tool::Merge);
+        assert_eq!(paths(&r), [a.clone()]);
+        let none = egui::Modifiers::NONE;
+        let output = frame(&mut r, &ctx, vec![], none);
+        let button = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text() == tr("Use Current PDF", "使用正在阅读的 PDF") =>
+                {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        click(&mut r, &ctx, button, none);
+        r.add_current_to_merge();
+        assert_eq!(paths(&r), [a.clone(), b.clone()]);
+        let click_action = |reader: &mut Reader<'_>, label: &str| {
+            let output = frame(reader, &ctx, vec![], none);
+            let point = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("merge toolbar action");
+            click(reader, &ctx, point, none);
+        };
+        click_action(&mut r, tr("Back to Reader", "返回阅读器"));
+        assert!(r.workspace == Tool::Reader);
+        r.choose_workspace(Tool::Merge);
+        assert_eq!(paths(&r), [a, b.clone()]);
+        click_action(&mut r, tr("Remove selected", "移除所选"));
+        assert_eq!(paths(&r), [b.clone()]);
+        click_clear(&mut r, &ctx);
+        assert!(paths(&r).is_empty());
+        r.choose_workspace(Tool::Reader);
+        assert_eq!(r.documents.len(), 2);
+        r.choose_workspace(Tool::Merge);
+        assert!(paths(&r).is_empty());
+        r.add_current_to_merge();
+        assert_eq!(paths(&r), [b]);
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn merge_drag_and_manual_split_round_trip() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pdf");
+        let b = dir.path().join("b.pdf");
+        fixture(engine, &a, &[400., 500.]);
+        fixture(engine, &b, &[600., 700., 710.]);
+        let original = std::fs::read(&a).unwrap();
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.choose_workspace(Tool::Merge);
+        let Some(PdfTool::Merge { paths, .. }) = &mut reader.pdf_tool else {
+            panic!()
+        };
+        paths.extend([a.clone(), b.clone()]);
+        let none = egui::Modifiers::NONE;
+        for _ in 0..2 {
+            frame(&mut reader, &ctx, vec![], none);
+        }
+        let from = reader.merge_grid.tiles[0].center();
+        let to = reader.merge_grid.tiles[1].right_center() - egui::vec2(20., 0.);
+        frame(
+            &mut reader,
+            &ctx,
+            vec![egui::Event::PointerMoved(from), pointer(from, true, none)],
+            none,
+        );
+        for p in [from + egui::vec2(15., 0.), to] {
+            frame(&mut reader, &ctx, vec![egui::Event::PointerMoved(p)], none);
+        }
+        frame(&mut reader, &ctx, vec![pointer(to, false, none)], none);
+        let tool = reader.pdf_tool.take().unwrap();
+        assert!(matches!(&tool,PdfTool::Merge{paths,..} if paths==&[b.clone(),a.clone()]));
+        let merged = dir.path().join("merged.pdf");
+        reader
+            .write_pdf_tool_output(&ctx, &tool, merged.clone())
+            .unwrap();
+        reader.job.take().unwrap().wait().unwrap();
+        reader.pdf_tool = Some(tool);
+        reader.choose_workspace(Tool::Reader);
+        reader.open(&ctx, merged, None);
+        reader.choose_workspace(Tool::Split);
+        for _ in 0..2 {
+            frame(&mut reader, &ctx, vec![], none);
+        }
+        let id = reader.split_grid.widget_id.unwrap();
+        for n in [0u16, 2, 2, 3] {
+            let point =
+                ctx.read_response(id.with(n)).unwrap().rect.right_center() + egui::vec2(14., 0.);
+            click(&mut reader, &ctx, point, none);
+        }
+        let tool = reader.pdf_tool.take().unwrap();
+        let PdfTool::Split(settings) = &tool else {
+            panic!()
+        };
+        assert_eq!(settings.build(5).unwrap().ends, [1, 4, 5]);
+        reader
+            .write_pdf_tool_output(&ctx, &tool, dir.path().to_owned())
+            .unwrap();
+        reader.job.take().unwrap().wait().unwrap();
+        for (part, widths) in [
+            (1, vec![600.]),
+            (2, vec![700., 710., 400.]),
+            (3, vec![500.]),
+        ] {
+            let path = dir.path().join(format!("merged-parts/part-{part:02}.pdf"));
+            let doc = pdf::Document::open(engine, &path, None).unwrap();
+            let actual: Vec<_> = (0..doc.page_count())
+                .map(|i| doc.page_size(i).unwrap().0)
+                .collect();
+            assert_eq!(actual, widths);
+        }
+        assert_eq!(original, std::fs::read(a).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn range_split_exports_only_listed_pages() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("ranges.pdf");
+        fixture(engine, &input, &[410., 420., 430., 440., 450.]);
+        let original = std::fs::read(&input).unwrap();
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, input.clone(), None);
+        reader.choose_workspace(Tool::Split);
+        frame(&mut reader, &ctx, vec![], egui::Modifiers::NONE);
+        let Some(PdfTool::Split(settings)) = &mut reader.pdf_tool else {
+            panic!()
+        };
+        settings.mode = split::Mode::Ranges;
+        settings.ranges = "1-2,5-5".into();
+        settings.plan = None;
+        frame(&mut reader, &ctx, vec![], egui::Modifiers::NONE);
+        let tool = reader.pdf_tool.take().unwrap();
+        reader
+            .write_pdf_tool_output(&ctx, &tool, dir.path().to_owned())
+            .unwrap();
+        reader.job.take().unwrap().wait().unwrap();
+        let parts = dir.path().join("ranges-parts");
+        assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 2);
+        for (part, widths) in [(1, vec![410., 420.]), (2, vec![450.])] {
+            let path = parts.join(format!("part-{part:02}.pdf"));
+            let doc = pdf::Document::open(engine, &path, None).unwrap();
+            let actual: Vec<_> = (0..doc.page_count())
+                .map(|i| doc.page_size(i).unwrap().0)
+                .collect();
+            assert_eq!(actual, widths);
+        }
+        assert_eq!(original, std::fs::read(input).unwrap());
     }
 
     fn test_context() -> egui::Context {
@@ -777,6 +1346,297 @@ mod interaction_tests {
             |_| {},
         );
         ctx
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn export_actions_follow_the_form_and_align_with_the_file_picker() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("form.pdf");
+        fixture(engine, &path, &[410.]);
+        let ctx = test_context();
+        workspace::install_styles(&ctx);
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, path, None);
+        for tool in [
+            Tool::Compress,
+            Tool::Pages,
+            Tool::LongImage,
+            Tool::ImagePdf,
+            Tool::Slides,
+            Tool::Word,
+            Tool::Office,
+            Tool::Images,
+            Tool::Organize,
+        ] {
+            reader.choose_workspace(tool);
+            for size in [egui::vec2(380., 800.), egui::vec2(800., 900.)] {
+                for loaded in [true, false] {
+                    if !loaded {
+                        reader.reset_workspace();
+                    } else if tool == Tool::Office {
+                        reader.office_source = Some(dir.path().join("document.docx"));
+                    } else if let Some(PdfTool::Images { inputs, .. }) = &mut reader.pdf_tool {
+                        inputs.push(dir.path().join("image.png"));
+                    } else {
+                        reader.use_current_pdf();
+                    }
+                    if tool == Tool::Organize {
+                        reader.organize_grid.manual = true;
+                    }
+                    let p = Palette::new(&ctx);
+                    let frame = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(p.frame(p.paper, 6, 6))
+                                .show(ctx, |ui| reader.show_export_form(ui, ctx));
+                        },
+                    );
+                    let label = frame
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == tool.export_action() => {
+                                Some(t.visual_bounding_rect().center())
+                            }
+                            _ => None,
+                        })
+                        .expect("visible export action");
+                    let button = frame
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r)
+                                if r.rect.contains(label) && r.rect.height() == 34. =>
+                            {
+                                Some(r)
+                            }
+                            _ => None,
+                        })
+                        .expect("standard primary button");
+                    let picker = frame
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r) if r.rect.height() == 90. => Some(r.rect),
+                            _ => None,
+                        })
+                        .expect("file picker");
+                    assert_eq!(button.rect.left(), picker.left());
+                    assert!(button.rect.top() > picker.bottom());
+                    assert!(button.rect.bottom() < size.y - 40.);
+                    assert_eq!(button.fill == p.primary, loaded, "{}", tool.label());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_page_tools_align_with_compress_form() {
+        let ctx = test_context();
+        let mut reader = Reader::new(Err("unused"), VecDeque::new(), None, &ctx);
+        for width in [480., 826.] {
+            let mut bounds = |tool| {
+                reader.choose_workspace(tool);
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 720.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if tool == Tool::Compress {
+                                reader.show_export_form(ui, ctx);
+                            } else {
+                                reader.show_page_workspace(ui, ctx);
+                            }
+                        });
+                    },
+                );
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(r) if r.rect.height() == 90. => Some(r.rect),
+                        _ => None,
+                    })
+                    .expect("file drop area")
+            };
+            let split = bounds(Tool::Compress);
+            assert_eq!(bounds(Tool::Split), split);
+            assert_eq!(bounds(Tool::Extract), split);
+            assert_eq!(bounds(Tool::Organize), split);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn page_tools_follow_theme_and_keep_actions_visible() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir
+            .path()
+            .join(format!("{}.pdf", "long-file-name-".repeat(10)));
+        fixture(engine, &input, &[410., 520., 630.]);
+        let png = dir.path().join("sample.png");
+        image::RgbImage::new(50, 80).save(&png).unwrap();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = test_context();
+            workspace::install_styles(&ctx);
+            let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+            ctx.set_theme(theme);
+            reader.open(&ctx, input.clone(), None);
+            for size in [
+                egui::vec2(350., 350.),
+                egui::vec2(430., 370.),
+                egui::vec2(826., 650.),
+            ] {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                for tool in [Tool::Extract, Tool::Organize, Tool::Split, Tool::Merge] {
+                    reader.choose_workspace(tool);
+                    if let Some(PdfTool::Merge { paths, .. }) = &mut reader.pdf_tool {
+                        *paths = vec![input.clone()];
+                    }
+                    if let Some(PdfTool::Split(settings)) = &mut reader.pdf_tool {
+                        settings.mode = split::Mode::Fixed;
+                        settings.plan = None;
+                    }
+                    let mut draw = || {
+                        ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                let margin = reader.workspace_margin();
+                                let palette = Palette::new(ctx);
+                                egui::CentralPanel::default()
+                                    .frame(palette.frame(palette.paper, margin, margin))
+                                    .show(ctx, |ui| {
+                                        if tool == Tool::Merge {
+                                            reader.show_merge_workspace(ui, ctx)
+                                        } else {
+                                            reader.show_page_workspace(ui, ctx)
+                                        }
+                                    });
+                            },
+                        )
+                    };
+                    draw();
+                    let output = draw();
+                    let palette = Palette::new(&ctx);
+                    assert_eq!(ctx.style().visuals.dark_mode, theme == egui::Theme::Dark);
+                    let has_fill = |color| {
+                        output.shapes.iter().any(|s| {
+                            matches!(&s.shape,
+                        egui::Shape::Rect(r) if r.fill == color)
+                        })
+                    };
+                    let first_fill = palette.action_background;
+                    let toolbar = output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r) if r.fill == first_fill => Some(r.rect),
+                            _ => None,
+                        })
+                        .expect("reader button");
+                    let inset = f32::from(workspace::TOOL_CONTENT_MARGIN);
+                    if tool == Tool::Merge {
+                        assert_eq!(toolbar.min, egui::pos2(13., 7.));
+                        let remove = output
+                            .shapes
+                            .iter()
+                            .find_map(|s| match &s.shape {
+                                egui::Shape::Text(t)
+                                    if t.galley.text() == tr("Remove selected", "移除所选") =>
+                                {
+                                    Some(t.visual_bounding_rect())
+                                }
+                                _ => None,
+                            })
+                            .expect("selection action");
+                        assert!(remove.top() > toolbar.bottom());
+                    } else {
+                        let tab = output
+                            .shapes
+                            .iter()
+                            .find_map(|s| match &s.shape {
+                                egui::Shape::Rect(r)
+                                    if r.fill == palette.panel && r.rect.height() == 26. =>
+                                {
+                                    Some(r.rect)
+                                }
+                                _ => None,
+                            })
+                            .expect("source document tab");
+                        assert_eq!(tab.min, egui::pos2(13., 7.));
+                        assert!(
+                            toolbar.left() >= tab.right()
+                                && toolbar.right() <= screen.right() - 13.
+                        );
+                        assert_eq!(toolbar.center().y, tab.center().y);
+                    }
+                    if tool == Tool::Organize {
+                        assert!(has_fill(palette.selected));
+                    }
+                    if size.x > 630. {
+                        assert!(has_fill(palette.reader));
+                    }
+                    let label = if tool == Tool::Split {
+                        tr("Split and save", "拆分并保存")
+                    } else if matches!(tool, Tool::Extract | Tool::Merge) {
+                        tool.export_action()
+                    } else {
+                        if size.x - 2. * inset < 360. {
+                            tr("Save changes", "保存到原文档")
+                        } else {
+                            tr("Save to Current Document", "保存到原文档")
+                        }
+                    };
+                    let text = output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == label => {
+                                Some(t.visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing {label} at {size:?}"));
+                    assert!(
+                        screen.shrink(inset).contains_rect(text),
+                        "{label} {text:?} outside {screen:?}"
+                    );
+                }
+            }
+            reader.choose_workspace(Tool::Organize);
+            reader
+                .prepare_insert(&ctx, 0, 1, vec![png.clone(), png.clone()])
+                .unwrap();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(680., 470.));
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| reader.show_insert_pages(ctx),
+                );
+            }
+            let confirm = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-confirm-insert")))
+                .unwrap();
+            assert!(screen.contains_rect(confirm), "{confirm:?}");
+        }
     }
 
     fn pointer(pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
@@ -809,6 +1669,55 @@ mod interaction_tests {
             vec![pointer(point, false, modifiers)],
             modifiers,
         );
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn organize_delete_dialog_keeps_cancel_left_and_deletes_only_on_confirmation() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("three.pdf");
+        fixture(engine, &input, &[410., 520., 630.]);
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, input, None);
+        reader.choose_workspace(Tool::Organize);
+        let none = egui::Modifiers::NONE;
+        frame(&mut reader, &ctx, vec![], none);
+        for confirm in [false, true] {
+            reader.organize_grid.delete = Some(1);
+            frame(&mut reader, &ctx, vec![], none);
+            frame(&mut reader, &ctx, vec![], none);
+            let output = frame(&mut reader, &ctx, vec![], none);
+            let position = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label}"))
+            };
+            let cancel = position(tr("Cancel", "取消"));
+            let delete = position(tr("Delete page", "删除页面"));
+            assert!(cancel.x < delete.x && delete.x > ctx.screen_rect().center().x);
+            assert!((cancel.y - delete.y).abs() < 2.);
+            click(
+                &mut reader,
+                &ctx,
+                if confirm { delete } else { cancel },
+                none,
+            );
+            assert!(reader.organize_grid.delete.is_none());
+            assert_eq!(
+                reader.documents[0].document.page_count(),
+                if confirm { 2 } else { 3 }
+            );
+        }
+        assert_eq!(reader.documents[0].document.page_size(1).unwrap().0, 630.);
     }
 
     #[test]
@@ -923,8 +1832,30 @@ mod interaction_tests {
         assert!(reader.insert_pages.is_some());
         assert_eq!(reader.documents[0].document.page_count(), 2);
         reader.choose_workspace(Tool::Organize);
-        // Cancel via the actual dialog, leaving both documents unchanged.
         frame(&mut reader, &ctx, vec![], egui::Modifiers::NONE);
+        let output = frame(&mut reader, &ctx, vec![], egui::Modifiers::NONE);
+        let paper_sizes = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "210 × 297 mm" => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let sizes = paper_sizes(&output);
+        assert_eq!(sizes.len(), 1);
+        click(&mut reader, &ctx, sizes[0].center(), egui::Modifiers::NONE);
+        let output = frame(&mut reader, &ctx, vec![], egui::Modifiers::NONE);
+        assert_eq!(
+            paper_sizes(&output).len(),
+            2,
+            "clicking the A4 dimensions updates the preview"
+        );
+        // Cancel via the actual dialog, leaving both documents unchanged.
         frame(
             &mut reader,
             &ctx,
