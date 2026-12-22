@@ -175,10 +175,8 @@ fn system_is_chinese() -> bool {
 
 // Both macOS STHeiti collections list TC first, then SC.
 #[cfg(target_os = "macos")]
-fn heiti_sc(bytes: Vec<u8>) -> egui::FontData {
-    let mut font = egui::FontData::from_owned(bytes);
-    font.index = 1;
-    font
+fn heiti_sc(bytes: Vec<u8>) -> Option<egui::FontData> {
+    super::system_ui_font::validated_face(bytes, 1)
 }
 
 pub fn install_fonts(context: &egui::Context) {
@@ -202,19 +200,23 @@ pub fn install_fonts(context: &egui::Context) {
     .map(PathBuf::from);
 
     let font = paths.iter().find_map(|path| {
-        let bytes = std::fs::read(path).ok()?;
         #[cfg(target_os = "macos")]
-        let mut font = heiti_sc(bytes);
-        #[cfg(not(target_os = "macos"))]
-        let mut font = egui::FontData::from_owned(bytes);
-        // The standard Noto CJK collection puts Simplified Chinese after JP and KR.
-        if path
-            .file_name()
-            .is_some_and(|name| name == "NotoSansCJK-Regular.ttc")
         {
-            font.index = 2;
+            heiti_sc(std::fs::read(path).ok()?)
         }
-        Some(font)
+        #[cfg(not(target_os = "macos"))]
+        {
+            // The standard Noto CJK collection puts Simplified Chinese after JP and KR.
+            let index = if path
+                .file_name()
+                .is_some_and(|name| name == "NotoSansCJK-Regular.ttc")
+            {
+                2
+            } else {
+                0
+            };
+            super::system_ui_font::read_face(path, index)
+        }
     });
     #[cfg(target_os = "linux")]
     let font = font.or_else(fontconfig_chinese);
@@ -228,11 +230,12 @@ pub fn install_fonts(context: &egui::Context) {
     }
     let mut dialog_body = fonts.families[&egui::FontFamily::Proportional].clone();
     #[cfg(target_os = "macos")]
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/STHeiti Light.ttc") {
+    if let Some(font) = super::system_ui_font::read_face(
+        std::path::Path::new("/System/Library/Fonts/STHeiti Light.ttc"),
+        1,
+    ) {
         let name = "dialog-cjk-regular";
-        fonts
-            .font_data
-            .insert(name.into(), Arc::new(heiti_sc(bytes)));
+        fonts.font_data.insert(name.into(), Arc::new(font));
         if let Some(index) = dialog_body.iter().position(|font| font == "system-cjk") {
             dialog_body[index] = name.into();
         }
@@ -255,10 +258,8 @@ pub fn install_fonts(context: &egui::Context) {
     let brand = PathBuf::new();
 
     let mut family = fonts.families[&egui::FontFamily::Proportional].clone();
-    if let Ok(bytes) = std::fs::read(brand) {
-        fonts
-            .font_data
-            .insert("brand".into(), Arc::new(egui::FontData::from_owned(bytes)));
+    if let Some(font) = super::system_ui_font::read_face(&brand, 0) {
+        fonts.font_data.insert("brand".into(), Arc::new(font));
         family.insert(0, "brand".into());
     }
     fonts
@@ -278,19 +279,14 @@ pub fn install_fonts(context: &egui::Context) {
     let bold = PathBuf::new();
 
     let mut family = fonts.families[&egui::FontFamily::Proportional].clone();
-    if let Ok(bytes) = std::fs::read(&bold) {
-        fonts.font_data.insert(
-            "ui-bold".into(),
-            Arc::new(egui::FontData::from_owned(bytes)),
-        );
+    if let Some(font) = super::system_ui_font::read_face(&bold, 0) {
+        fonts.font_data.insert("ui-bold".into(), Arc::new(font));
         family.insert(0, "ui-bold".into());
     }
     #[cfg(windows)]
-    if let Ok(bytes) = std::fs::read(bold.with_file_name("msyhbd.ttc")) {
+    if let Some(font) = super::system_ui_font::read_face(&bold.with_file_name("msyhbd.ttc"), 0) {
         const BOLD_CJK: &str = "system-cjk-bold";
-        fonts
-            .font_data
-            .insert(BOLD_CJK.into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.font_data.insert(BOLD_CJK.into(), Arc::new(font));
         let fallback = family
             .iter()
             .position(|name| name == "system-cjk")
@@ -350,12 +346,8 @@ fn fontconfig_chinese() -> Option<egui::FontData> {
         .parse::<u32>()
         .ok()?;
     let path = PathBuf::from(std::ffi::OsStr::from_bytes(fields.next()?));
-    let bytes = std::fs::read(path).ok()?;
     // Fontconfig encodes the named variable-font instance in the upper bits.
-    Some(egui::FontData {
-        index: index & 0xffff,
-        ..egui::FontData::from_owned(bytes)
-    })
+    super::system_ui_font::read_face(&path, index & 0xffff)
 }
 
 #[cfg(test)]
