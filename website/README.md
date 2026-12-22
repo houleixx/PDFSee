@@ -46,7 +46,7 @@ website/
     motion-cc4a19d8.js          # 功能区首次进入视口时渐显
     social-preview-*.jpg        # 中英文社交分享图（1200×630）
     hero-app-preview-*.webp     # 中英文首页阅读器截图（1296×996）
-    feature-*.webp              # 阅读、文字与批注、页面整理、转换、压缩和水印截图（1188×792）
+    feature-*.webp              # 六组功能截图，普通版 1188×792，高分屏版 2160×1440
   _worker.js                    # 版本检查和 GitHub Releases 下载代理
   _routes.json                  # 函数路由
   robots.txt
