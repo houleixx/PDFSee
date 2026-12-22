@@ -358,6 +358,86 @@ fn annotation_row(
         .clicked()
 }
 
+fn highlight_excerpt(
+    ui: &mut egui::Ui,
+    annotation: &Annotation,
+    height: f32,
+    p: &workspace::Palette,
+) {
+    let excerpt = annotation.excerpt.trim();
+    let preview = if excerpt.is_empty() {
+        tr("No text in this area", "此区域没有可提取的文字")
+    } else {
+        excerpt
+    };
+    let stripe = annotation
+        .color
+        .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+        .unwrap_or(p.rule);
+    let response = egui::Frame::new()
+        .fill(p.panel)
+        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt(("highlight-excerpt", annotation.index))
+                .max_height(height - 8.)
+                .min_scrolled_height(height - 8.)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(preview).size(13.).color(p.label))
+                            .wrap()
+                            .selectable(true),
+                    );
+                });
+        })
+        .response;
+    let rect = response.rect.shrink2(egui::vec2(0., 4.));
+    ui.painter()
+        .rect_filled(rect.with_max_x(rect.left() + 3.), 2, stripe);
+}
+
+fn note_editor(
+    ui: &mut egui::Ui,
+    annotation: &Annotation,
+    text: &mut String,
+    single_note: bool,
+    palette: &workspace::Palette,
+) {
+    // Keep the outline and vertical padding outside the scrolling text.
+    let mut frame = egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(egui::Stroke::new(1., palette.rule))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(3, 5))
+        .begin(ui);
+    let height = if single_note { 64. } else { 40. };
+    let editor = egui::ScrollArea::vertical()
+        .id_salt(("note-editor", annotation.index))
+        .min_scrolled_height(height)
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show(&mut frame.content_ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .frame(false)
+                    .interactive(annotation.editable)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(1)
+                    .min_size(egui::vec2(0., height))
+                    .font(egui::FontId::proportional(13.))
+                    .margin(egui::Margin::symmetric(4, 0))
+                    .hint_text(workspace::field_hint(ui, tr("Note text", "便签内容"))),
+            )
+        });
+    if editor.inner.has_focus() {
+        frame.frame.stroke.color = ui.visuals().selection.stroke.color;
+    }
+    frame.end(ui);
+}
+
 fn page_annotations(
     context: &egui::Context,
     page: u16,
@@ -368,6 +448,12 @@ fn page_annotations(
 ) -> Option<EditAction> {
     let p = workspace::Palette::new(context);
     let mut action = None;
+    if selection.is_none() {
+        if let Some(first) = annotations.first() {
+            *selection = Some(first.index);
+            *text = first.note.clone().unwrap_or_default();
+        }
+    }
     let card = workspace::show_dialog(context, "page-annotations", |ui| {
         ui.set_width((context.screen_rect().width() - 72.).clamp(240., 470.));
         workspace::dialog_heading(ui, tr("Page annotations", "页面批注"));
@@ -385,85 +471,92 @@ fn page_annotations(
                 .color(p.secondary_label),
         );
         ui.add_space(10.);
-        let selected_note = annotations
-            .iter()
-            .any(|a| Some(a.index) == *selection && a.note.is_some());
-        let narrow = ui.available_width() < 420.;
-        let reserved = if selected_note {
-            if narrow {
-                346.
+        // Size the list and controls for the whole page, independent of selection.
+        let details_height = if notes > 0 {
+            94.
+        } else if annotations.iter().any(|a| a.editable) {
+            if ui.available_width() < 280. {
+                66.
             } else {
-                306.
+                38.
             }
         } else {
-            222.
+            0.
         };
+        let save_note = tr("Update note", "保存便签");
+        let delete_note = tr("Delete note", "删除便签");
+        let close_label = tr("Close", "关闭");
+        let wraps = annotations.iter().any(|a| a.editable && a.note.is_some())
+            && workspace::dialog_button_width(ui, save_note, true)
+                + workspace::dialog_button_width(ui, close_label, false)
+                + workspace::dialog_button_width(ui, delete_note, false)
+                + 16.
+                > ui.available_width();
+        let extra_row = if wraps {
+            workspace::DIALOG_BUTTON_HEIGHT + 8.
+        } else {
+            0.
+        };
+        let reserved = 190. + details_height + extra_row;
         let height = (context.screen_rect().height() - reserved).clamp(
             ANNOTATION_ROW_HEIGHT,
             6. * ANNOTATION_ROW_HEIGHT + 5. * ANNOTATION_ROW_GAP,
         );
-        egui::Frame::new()
-            .fill(p.action_background)
-            .stroke(egui::Stroke::new(1., p.rule))
-            .corner_radius(8)
-            .inner_margin(4)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if annotations.is_empty() {
-                    ui.add_space(16.);
-                    ui.vertical_centered(|ui| {
-                        workspace::form_hint(
-                            ui,
-                            tr("No notes or highlights on this page", "此页没有便签或高亮"),
-                        );
-                    });
-                    ui.add_space(16.);
-                } else {
-                    ui.spacing_mut().item_spacing.y = ANNOTATION_ROW_GAP;
-                    egui::ScrollArea::vertical()
-                        .id_salt("annotation-list")
-                        .max_height(height)
-                        .auto_shrink([false, true])
-                        .show_rows(ui, ANNOTATION_ROW_HEIGHT, annotations.len(), |ui, rows| {
-                            for row in rows {
-                                let item = &annotations[row];
-                                if annotation_row(
-                                    ui,
-                                    item,
-                                    row + 1,
-                                    *selection == Some(item.index),
-                                    &p,
-                                ) && *selection != Some(item.index)
-                                {
-                                    *selection = Some(item.index);
-                                    *text = item.note.clone().unwrap_or_default();
-                                }
-                            }
+        let single_note = annotations.len() == 1 && notes == 1;
+        if !single_note {
+            egui::Frame::new()
+                .fill(p.action_background)
+                .stroke(egui::Stroke::new(1., p.rule))
+                .corner_radius(8)
+                .inner_margin(4)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if annotations.is_empty() {
+                        ui.add_space(16.);
+                        ui.vertical_centered(|ui| {
+                            workspace::form_hint(
+                                ui,
+                                tr("No notes or highlights on this page", "此页没有便签或高亮"),
+                            );
                         });
-                }
-            });
+                        ui.add_space(16.);
+                    } else {
+                        ui.spacing_mut().item_spacing.y = ANNOTATION_ROW_GAP;
+                        egui::ScrollArea::vertical()
+                            .id_salt("annotation-list")
+                            .max_height(height)
+                            .auto_shrink([false, true])
+                            .show_rows(ui, ANNOTATION_ROW_HEIGHT, annotations.len(), |ui, rows| {
+                                for row in rows {
+                                    let item = &annotations[row];
+                                    if annotation_row(
+                                        ui,
+                                        item,
+                                        row + 1,
+                                        *selection == Some(item.index),
+                                        &p,
+                                    ) && *selection != Some(item.index)
+                                    {
+                                        *selection = Some(item.index);
+                                        *text = item.note.clone().unwrap_or_default();
+                                    }
+                                }
+                            });
+                    }
+                });
+        }
+        let details_top = ui.next_widget_position().y;
         let selected = annotations.iter().find(|a| Some(a.index) == *selection);
         if let Some(annotation) = selected {
-            ui.add_space(10.);
+            if !single_note {
+                ui.add_space(10.);
+            }
             if annotation.note.is_some() {
                 workspace::form_label(ui, tr("Note text", "便签内容"));
-                egui::ScrollArea::vertical()
-                    .id_salt(("note-editor", annotation.index))
-                    .max_height(76.)
-                    .show(ui, |ui| {
-                        workspace::outlined_field_style(ui);
-                        ui.add(
-                            egui::TextEdit::multiline(text)
-                                .interactive(annotation.editable)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(3)
-                                .font(egui::FontId::proportional(13.))
-                                .margin(egui::Margin::symmetric(8, 6))
-                                .hint_text(workspace::field_hint(ui, tr("Note text", "便签内容"))),
-                        );
-                    });
+                note_editor(ui, annotation, text, single_note, &p);
             } else if annotation.editable {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.;
                     ui.label(tr("Highlight color", "高亮颜色"));
                     for color in highlight::Color::ALL {
                         let [r, g, b] = color.rgb();
@@ -498,35 +591,50 @@ fn page_annotations(
                     }
                 });
             }
+            if notes > 0 && annotation.note.is_none() {
+                // Mixed lists share the note editor’s space with the highlight excerpt.
+                let height = details_top + details_height
+                    - ui.next_widget_position().y
+                    - ui.spacing().item_spacing.y;
+                if height >= 24. {
+                    highlight_excerpt(ui, annotation, height, &p);
+                }
+            }
+        }
+        if !single_note {
+            ui.add_space((details_top + details_height - ui.next_widget_position().y).max(0.));
         }
         let editable = selected.filter(|a| a.editable);
-        workspace::dialog_footer(ui, |ui| {
+        let footer_top = ui.next_widget_position().y;
+        let closed = workspace::dialog_footer(ui, |ui| {
             if let Some(note) = editable.filter(|a| a.note.is_some()) {
-                if workspace::dialog_button(
-                    ui,
-                    tr("Update note", "保存便签"),
-                    true,
-                    !text.trim().is_empty(),
-                )
-                .clicked()
+                if workspace::dialog_button(ui, save_note, true, !text.trim().is_empty()).clicked()
                 {
                     action = Some(EditAction::UpdateNote(note.index, text.trim().to_owned()));
                 }
-                if workspace::dialog_button(ui, tr("Move note…", "移动便签…"), false, true)
-                    .clicked()
-                {
-                    action = Some(EditAction::MoveNote(note.index));
-                }
             }
-            let close = workspace::dialog_button(ui, tr("Close", "关闭"), false, true).clicked();
+            let close = workspace::dialog_button(ui, close_label, false, true).clicked();
             if let Some(annotation) = editable {
-                if workspace::discard_button(ui, tr("Remove annotation", "删除批注")).clicked()
-                {
+                let label = if annotation.note.is_some() {
+                    delete_note
+                } else {
+                    tr("Remove annotation", "删除批注")
+                };
+                if workspace::discard_button(ui, label).clicked() {
                     action = Some(EditAction::RemoveAnnotation(annotation.index));
                 }
             }
             close
-        })
+        });
+        if wraps {
+            let bottom = footer_top
+                + 12.
+                + workspace::DIALOG_BUTTON_HEIGHT
+                + extra_row
+                + ui.spacing().item_spacing.y;
+            ui.add_space((bottom - ui.next_widget_position().y).max(0.));
+        }
+        closed
     });
     *open = !card.inner && !card.dismissed;
     if *open {
@@ -611,15 +719,14 @@ fn annotation_button(ui: &mut egui::Ui, label: &str, pencil: bool) -> bool {
 pub enum EditAction {
     AddNote((i32, i32), String),
     UpdateNote(usize, String),
-    MoveNote(usize),
     RecolorHighlight(usize, highlight::Color),
     RemoveAnnotation(usize),
     DeletePage(u16),
 }
 
 impl EditAction {
-    pub fn as_edit(&self) -> Option<Edit<'_>> {
-        Some(match self {
+    pub fn as_edit(&self) -> Edit<'_> {
+        match self {
             Self::AddNote(point, text) => Edit::AddNote {
                 point: *point,
                 text,
@@ -628,14 +735,13 @@ impl EditAction {
                 index: *index,
                 text,
             },
-            Self::MoveNote(_) => return None,
             Self::RecolorHighlight(index, color) => Edit::RecolorHighlight {
                 index: *index,
                 color: *color,
             },
             Self::RemoveAnnotation(index) => Edit::RemoveAnnotation { index: *index },
             Self::DeletePage(page) => Edit::DeletePage(*page),
-        })
+        }
     }
 }
 
@@ -643,7 +749,6 @@ impl EditAction {
 pub enum PageTool {
     AddText,
     AddNote,
-    MoveNote(usize),
     HighlightArea {
         anchor: Option<egui::Pos2>,
         color: highlight::Color,
@@ -662,10 +767,6 @@ pub enum PageGesture {
     },
     OpenNote(usize, egui::Rect),
     OpenHighlight(usize, egui::Pos2),
-    MoveNote {
-        index: usize,
-        point: (i32, i32),
-    },
     HighlightArea(super::pdf::SearchRect, highlight::Color),
     HighlightText(Vec<super::pdf::SearchRect>, highlight::Color, egui::Pos2),
     Error(String),
@@ -674,6 +775,29 @@ pub enum PageGesture {
         from: (i32, i32),
         to: (i32, i32),
     },
+}
+
+pub fn show_tool_status(
+    ui: &mut egui::Ui,
+    tool: &mut Option<PageTool>,
+    palette: &workspace::Palette,
+) -> bool {
+    if !matches!(tool, Some(PageTool::HighlightArea { .. })) {
+        return false;
+    }
+    let instruction = tr("Drag to highlight an area", "拖动框选高亮区域");
+    ui.horizontal_centered(|ui| {
+        ui.add(
+            workspace::image(ui.ctx(), workspace::toolbar_icon!("highlighter"), 15.)
+                .tint(palette.icon_accent),
+        );
+        ui.add(egui::Label::new(instruction).extend());
+        let cancel = egui::RichText::new(tr("Esc  Cancel", "Esc 取消")).color(palette.accent);
+        if ui.link(cancel).clicked() {
+            *tool = None;
+        }
+    });
+    true
 }
 
 impl PageTool {
@@ -685,20 +809,6 @@ impl PageTool {
         }
     }
 
-    pub fn instruction(self) -> Option<&'static str> {
-        match self {
-            Self::AddText | Self::AddNote | Self::HighlightText { .. } => None,
-            Self::MoveNote(_) => Some(tr(
-                "Click the new location for the note",
-                "点击便签的新位置",
-            )),
-            Self::HighlightArea { .. } => Some(tr(
-                "Drag across the area to highlight",
-                "在页面上拖动以高亮区域",
-            )),
-        }
-    }
-
     pub fn gesture(
         &mut self,
         ui: &egui::Ui,
@@ -706,7 +816,7 @@ impl PageTool {
         view: super::page_view::PageView,
         select: impl FnOnce(super::pdf::SearchRect) -> Result<Option<super::pdf::TextSelection>, String>,
     ) -> Option<PageGesture> {
-        let response = if matches!(self, Self::AddNote | Self::MoveNote(_)) {
+        let response = if matches!(self, Self::AddNote) {
             response.on_hover_cursor(egui::CursorIcon::Crosshair)
         } else {
             response
@@ -716,10 +826,6 @@ impl PageTool {
             Self::AddNote if response.clicked() => Some(PageGesture::AddNote {
                 point: view.pixel_at(position),
                 view,
-            }),
-            Self::MoveNote(index) if response.clicked() => Some(PageGesture::MoveNote {
-                index: *index,
-                point: view.pixel_at(position),
             }),
             Self::HighlightArea { anchor, color }
                 if response.dragged_by(egui::PointerButton::Primary)
@@ -885,6 +991,66 @@ mod tests {
     use crate::page_view::{Orientation, PageView};
 
     #[test]
+    fn page_tool_status_keeps_reader_height_and_supports_cancel() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        workspace::install_styles(&ctx);
+        let mut viewport = None;
+        let mut draw = |tool: &mut Option<PageTool>, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(340., 520.),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                let p = workspace::Palette::new(ctx);
+                egui::TopBottomPanel::bottom("workspace-status")
+                    .exact_height(29.)
+                    .frame(p.frame(p.panel, 12, 5))
+                    .show(ctx, |ui| {
+                        if !show_tool_status(ui, tool, &p) {
+                            ui.label("Ready");
+                        }
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    assert_eq!(*viewport.get_or_insert(rect), rect);
+                });
+            })
+        };
+        draw(&mut None, vec![]);
+        let mut tool = Some(PageTool::HighlightArea {
+            anchor: None,
+            color: Default::default(),
+        });
+        let frame = draw(&mut tool, vec![]);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("Esc") => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(pos.y > 491. && pos.x < 340.);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut tool, vec![egui::Event::PointerMoved(pos), click(true)]);
+        draw(&mut tool, vec![click(false)]);
+        assert!(tool.is_none());
+        draw(&mut tool, vec![]);
+    }
+
+    #[test]
     fn backdrop_preserves_note_drafts_and_delete_confirmation() {
         let annotations = vec![Annotation {
             index: 0,
@@ -909,6 +1075,152 @@ mod tests {
                 }
                 open
             });
+        }
+    }
+
+    #[test]
+    fn scrolling_note_keeps_the_entire_focused_outline_visible() {
+        for single in [false, true] {
+            let ctx = egui::Context::default();
+            workspace::install_styles(&ctx);
+            let note = Annotation {
+                editable: true,
+                ..Default::default()
+            };
+            let mut text = "Long note\n".repeat(25);
+            let mut draw = |events| {
+                let output = ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.set_width(300.);
+                            note_editor(
+                                ui,
+                                &note,
+                                &mut text,
+                                single,
+                                &workspace::Palette::new(ctx),
+                            );
+                        });
+                    },
+                );
+                let mut border = None;
+                let mut y = None;
+                for shape in output.shapes {
+                    match shape.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.stroke.width > 0.
+                                && rect.rect.width() > 290.
+                                && rect.rect.height() < 80. =>
+                        {
+                            assert!(shape.clip_rect.contains_rect(rect.rect));
+                            border = Some((rect.rect, rect.stroke.color));
+                        }
+                        egui::Shape::Text(t) if t.galley.text().starts_with("Long note") => {
+                            y = Some(t.pos.y)
+                        }
+                        _ => {}
+                    }
+                }
+                (border.unwrap(), y.unwrap())
+            };
+            let ((bounds, _), _) = draw(vec![]);
+            let pos = bounds.center();
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![egui::Event::PointerMoved(pos), click(true)]);
+            let (focused, top) = draw(vec![click(false)]);
+            assert_eq!(focused.1, ctx.style().visuals.selection.stroke.color);
+            draw(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -500.),
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            for _ in 0..30 {
+                assert_eq!(draw(vec![]).0, focused);
+            }
+            let (scrolled, y) = draw(vec![]);
+            assert!(y < top - 250.);
+            assert_eq!(focused, scrolled);
+        }
+    }
+
+    #[test]
+    fn annotation_dialog_keeps_its_bounds_when_switching_items() {
+        for width in [340., 850.] {
+            let ctx = egui::Context::default();
+            crate::localization::install_fonts(&ctx);
+            workspace::install_styles(&ctx);
+            let items = [
+                Annotation {
+                    index: 5,
+                    note: Some("test".into()),
+                    editable: true,
+                    ..Default::default()
+                },
+                Annotation {
+                    index: 8,
+                    excerpt: "Selected passage ".repeat(10),
+                    editable: true,
+                    ..Default::default()
+                },
+                Annotation {
+                    index: 10,
+                    editable: true,
+                    ..Default::default()
+                },
+                Annotation {
+                    index: 9,
+                    note: Some("long note\n".repeat(50)),
+                    editable: true,
+                    ..Default::default()
+                },
+            ];
+            let mut bounds = None;
+            for index in [None, None, Some(8), Some(10), Some(9), Some(5)] {
+                let mut selection = index;
+                let mut text = items
+                    .iter()
+                    .find(|a| Some(a.index) == index)
+                    .and_then(|a| a.note.clone())
+                    .unwrap_or_default();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 520.),
+                    )),
+                    ..Default::default()
+                };
+                let frame = ctx.run(input, |ctx| {
+                    page_annotations(ctx, 0, &items, &mut selection, &mut text, &mut true);
+                });
+                if matches!(index, Some(8 | 10)) {
+                    let expected = if index == Some(8) {
+                        items[1].excerpt.trim()
+                    } else {
+                        tr("No text in this area", "此区域没有可提取的文字")
+                    };
+                    assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == expected && t.galley.rows.len() > usize::from(index == Some(8)))));
+                }
+                if index.is_none() {
+                    assert_eq!(selection, Some(5));
+                    assert_eq!(text, "test");
+                }
+                let rect = ctx
+                    .memory(|m| m.area_rect(egui::Id::new("page-annotations")))
+                    .unwrap();
+                if index.is_some() {
+                    assert_eq!(Some(rect), bounds, "width {width}, selection {index:?}");
+                }
+                bounds = Some(rect);
+            }
         }
     }
 
@@ -954,9 +1266,8 @@ mod tests {
             let mut buttons = Vec::new();
             for label in [
                 tr("Update note", "保存便签"),
-                tr("Move note…", "移动便签…"),
                 tr("Close", "关闭"),
-                tr("Remove annotation", "删除批注"),
+                tr("Delete note", "删除便签"),
             ] {
                 let rect = frame
                     .shapes

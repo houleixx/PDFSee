@@ -911,6 +911,19 @@ mod interaction_tests {
 
     // Glyph bounds depend on the platform font. Compare the painted buttons
     // for alignment, and separately ensure their text fits inside.
+    fn assert_header_links(output: &egui::FullOutput, replace: egui::Rect) {
+        let label = |name: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        assert!(label(tr("Back to Reader", "返回阅读器")).is_none());
+        let feedback = label(tr("Feedback", "反馈")).unwrap();
+        assert!(replace.right() < feedback.left() - 21.);
+        assert!((replace.center().y - feedback.center().y).abs() < 3.);
+    }
+
     fn button_rect(output: &egui::FullOutput, label: &str, height: f32) -> egui::Rect {
         let text = output
             .shapes
@@ -1101,16 +1114,27 @@ mod interaction_tests {
             Tool::Word,
         ] {
             reader.choose_workspace(tool);
+            let title_bounds = |output: &egui::FullOutput| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == tool.label() => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .expect("workspace title")
+            };
+            let output = frame(&mut reader, &ctx, vec![], none);
+            let before = title_bounds(&output);
             if tool == Tool::Watermark {
-                let output = frame(&mut reader, &ctx, vec![], none);
                 let replace = button_rect(&output, tr("Replace PDF…", "更换 PDF…"), 26.);
-                let back = button_rect(&output, tr("Back to Reader", "返回阅读器"), 26.);
-                let feedback = button_rect(&output, tr("Feedback", "反馈"), 26.);
-                assert_eq!(replace.y_range(), feedback.y_range());
-                assert_eq!(back.y_range(), feedback.y_range());
-                assert!(replace.right() < back.left() && back.right() < feedback.left());
+                assert_header_links(&output, replace);
             }
             click_clear(&mut reader, &ctx);
+            let cleared = frame(&mut reader, &ctx, vec![], none);
+            assert_eq!(title_bounds(&cleared), before, "{}", tool.label());
             assert_eq!(reader.active, Some(0));
             assert_eq!(reader.documents.len(), 1);
             reader.choose_workspace(tool);
@@ -1822,16 +1846,8 @@ mod interaction_tests {
                         if size.x > 700. {
                             let replace =
                                 button_rect(&output, tr("Replace PDF…", "更换 PDF…"), 26.);
-                            let back =
-                                button_rect(&output, tr("Back to Reader", "返回阅读器"), 26.);
-                            let feedback = button_rect(&output, tr("Feedback", "反馈"), 26.);
-                            assert!(
-                                badge.right() < replace.left()
-                                    && replace.right() < back.left()
-                                    && back.right() < feedback.left()
-                            );
-                            assert_eq!(replace.y_range(), back.y_range());
-                            assert_eq!(back.y_range(), feedback.y_range());
+                            assert!(badge.right() < replace.left());
+                            assert_header_links(&output, replace);
                         }
                     }
                     if tool == Tool::Organize {

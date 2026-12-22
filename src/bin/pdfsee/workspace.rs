@@ -687,20 +687,15 @@ pub(super) fn form_source_removed(ui: &mut Ui, name: &str) -> bool {
 pub(super) enum DocumentAction {
     Remove,
     Replace,
-    Back,
 }
 
 pub(super) fn document_bar(ui: &mut Ui, name: &str) -> Option<DocumentAction> {
     let palette = Palette::new(ui.ctx());
     let replace_label = tr("Replace PDF…", "更换 PDF…");
-    let back_label = tr("Back to Reader", "返回阅读器");
     let height = 26.0;
     let icons_only = ui.available_width() < 300.;
     let replace_width = text_action_width(ui, replace_label, false) + 19.;
-    let back_width = text_action_width(ui, back_label, false) + 19.;
     let actions_width = if icons_only { 32. } else { replace_width };
-    let compact = ui.available_width() < actions_width + back_width + 140.;
-    let reserved = if compact { 32. } else { back_width };
     let name_font = egui::TextStyle::Body.resolve(ui.style());
     let name_width = ui
         .painter()
@@ -709,11 +704,7 @@ pub(super) fn document_bar(ui: &mut Ui, name: &str) -> Option<DocumentAction> {
         .x
         .ceil()
         .min(
-            (ui.available_width()
-                - actions_width
-                - reserved
-                - 58.
-                - 2. * ui.spacing().item_spacing.x)
+            (ui.available_width() - actions_width - 58. - 2. * ui.spacing().item_spacing.x)
                 .clamp(0.0, 340.0),
         );
     let (tab, _) =
@@ -758,25 +749,11 @@ pub(super) fn document_bar(ui: &mut Ui, name: &str) -> Option<DocumentAction> {
         Vec2::splat(22.0),
     );
     let close = source_close_button(ui, close_rect);
-    let replace = header_action(
-        ui,
-        toolbar_icon!("folder-open"),
-        replace_label,
-        icons_only,
-        true,
-    )
-    .clicked();
-    let back = ui
-        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            header_action(ui, Tool::Reader.icon(), back_label, compact, false).clicked()
-        })
-        .inner;
+    let replace = replace_pdf_button(ui, replace_label, icons_only).clicked();
     if close {
         Some(DocumentAction::Remove)
     } else if replace {
         Some(DocumentAction::Replace)
-    } else if back {
-        Some(DocumentAction::Back)
     } else {
         None
     }
@@ -816,7 +793,6 @@ pub(super) fn outline_button<'a>(
 }
 
 pub const TOOL_CONTENT_MARGIN: i8 = 18;
-pub const HEADER_BUTTON_HEIGHT: f32 = 24.0;
 pub const BUTTON_CORNER_RADIUS: u8 = 6;
 pub(super) const DIALOG_BUTTON_HEIGHT: f32 = 32.0;
 
@@ -1091,15 +1067,60 @@ fn plus_bars(rect: egui::Rect, scale: f32) -> [egui::Rect; 2] {
     ]
 }
 
-pub(super) fn header_action(
-    ui: &mut Ui,
-    icon: &'static [u8],
-    label: &str,
-    compact: bool,
-    accent: bool,
-) -> egui::Response {
+pub(super) fn feedback_link(ui: &mut Ui, compact: bool) -> egui::Response {
+    let palette = Palette::new(ui.ctx());
+    let label = tr("Feedback", "反馈");
+    let font = action_font(ui, false);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.into(), font, Color32::PLACEHOLDER);
+    let width = if compact {
+        28.
+    } else {
+        galley.size().x.ceil() + 31.
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.), egui::Sense::click());
+    let active = response.hovered() || response.has_focus() || response.is_pointer_button_down_on();
+    let ink = if active {
+        palette.icon_accent
+    } else {
+        palette.label
+    };
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14., rect.center().y),
+        Vec2::splat(16.),
+    );
+    image(ui.ctx(), toolbar_icon!("message-square-text"), 16.)
+        .tint(ink)
+        .paint_at(ui, icon);
+    if !compact {
+        let pos = egui::pos2(icon.right() + 5., rect.center().y - galley.size().y / 2.);
+        ui.painter().galley(pos, galley, ink);
+    }
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), label));
+    button_focus(ui, &response, BUTTON_CORNER_RADIUS);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if compact {
-        return control(ui, icon, label);
+        response.on_hover_text(label)
+    } else {
+        response
+    }
+}
+
+fn replace_pdf_button(ui: &mut Ui, label: &str, compact: bool) -> egui::Response {
+    let icon = toolbar_icon!("folder-open");
+    if compact {
+        let palette = Palette::new(ui.ctx());
+        let button = egui::Button::image(image(ui.ctx(), icon, 14.).tint(palette.icon_accent))
+            .min_size(Vec2::splat(26.));
+        return ui
+            .add(button_surface(
+                button,
+                palette.action_background,
+                Stroke::new(1., palette.action_border),
+            ))
+            .on_hover_text(label);
     }
     let width = text_action_width(ui, label, false) + 19.;
     action(
@@ -1107,13 +1128,12 @@ pub(super) fn header_action(
         icon,
         label,
         egui::vec2(width, 26.),
-        ActionStyle::Quiet { accent },
+        ActionStyle::AccentIcon,
     )
 }
 
 pub(super) enum ActionStyle {
     Selected,
-    Quiet { accent: bool },
     Normal,
     MirroredIcon,
     AccentIcon,
@@ -1136,15 +1156,6 @@ pub(super) fn action(
             palette.selected,
             palette.accent,
             Stroke::new(1., palette.selected_border),
-        ),
-        ActionStyle::Quiet { accent } => (
-            Color32::TRANSPARENT,
-            if accent {
-                palette.accent
-            } else {
-                palette.label
-            },
-            Stroke::NONE,
         ),
         _ => action_colors(&palette, ui.visuals().dark_mode, primary, enabled),
     };
@@ -2242,6 +2253,15 @@ pub(super) fn discard_button(ui: &mut Ui, label: &str) -> egui::Response {
     dialog_action(ui, label, false, true, true)
 }
 
+pub(super) fn dialog_button_width(ui: &Ui, label: &str, primary: bool) -> f32 {
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.into(), action_font(ui, primary), Color32::WHITE)
+        .size()
+        .x;
+    (width.ceil() + 28.).max(72.).min(ui.max_rect().width())
+}
+
 fn dialog_action(
     ui: &mut Ui,
     label: &str,
@@ -2262,13 +2282,8 @@ fn dialog_action(
         ink
     };
     let font = action_font(ui, primary);
-    let width = ui
-        .painter()
-        .layout_no_wrap(label.into(), font.clone(), ink)
-        .size()
-        .x;
     let size = egui::vec2(
-        (width.ceil() + 28.).max(72.).min(ui.max_rect().width()),
+        dialog_button_width(ui, label, primary),
         DIALOG_BUTTON_HEIGHT,
     );
     let button = egui::Button::new(RichText::new(label).font(font).color(ink))
@@ -2576,6 +2591,75 @@ pub fn segments<T: PartialEq + Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_link_keeps_its_bounds_and_responds_to_hover_and_click() {
+        let ctx = egui::Context::default();
+        install_styles(&ctx);
+        for compact in [false, true] {
+            let draw = |events| {
+                let mut bounds = egui::Rect::NOTHING;
+                let mut clicked = false;
+                let output = ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let link = feedback_link(ui, compact);
+                            bounds = link.rect;
+                            clicked = link.clicked();
+                        });
+                    },
+                );
+                (bounds, clicked, output)
+            };
+            let (bounds, _, _) = draw(vec![egui::Event::PointerGone]);
+            let pos = bounds.center();
+            let (hovered, _, output) = draw(vec![egui::Event::PointerMoved(pos)]);
+            assert_eq!(hovered, bounds);
+            assert_eq!(
+                output.platform_output.cursor_icon,
+                egui::CursorIcon::PointingHand
+            );
+            let accent = Palette::new(&ctx).icon_accent;
+            let underline = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment {stroke, points} if stroke.color == accent && points[0].y == points[1].y));
+            assert!(!underline);
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![click(true)]);
+            assert!(draw(vec![click(false)]).1);
+        }
+    }
+
+    #[test]
+    fn replace_pdf_has_a_visible_border_before_hover() {
+        let ctx = egui::Context::default();
+        install_styles(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let mut buttons = Vec::new();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for compact in [false, true] {
+                        buttons.push(replace_pdf_button(ui, "PDF", compact).rect);
+                    }
+                });
+            });
+            let palette = Palette::new(&ctx);
+            for button in buttons {
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(r) if r.rect == button && r.fill == palette.action_background
+                    && r.stroke == Stroke::new(1., palette.action_border)
+                )), "missing border at {button:?}");
+            }
+        }
+    }
 
     #[test]
     fn dialog_actions_share_size_alignment_and_disabled_state() {

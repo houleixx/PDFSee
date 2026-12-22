@@ -330,6 +330,43 @@ struct Word {
     line: [i32; 3],
 }
 
+fn cjk(character: char) -> bool {
+    matches!(character, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
+impl Word {
+    // A single OCR box can cover an unspaced Chinese line. Estimate the
+    // endpoint glyphs using half-width Latin and full-width CJK advances.
+    fn selected_part(&self, start: Option<i32>, end: Option<i32>) -> (&str, SearchRect) {
+        let [(left, top), (right, bottom)] = self.rect;
+        if (start.is_none() && end.is_none()) || !self.text.chars().any(cjk) {
+            return (&self.text, self.rect);
+        }
+        let advance = |ch: char| if ch.is_ascii() { 1_i64 } else { 2 };
+        let total: i64 = self.text.chars().map(advance).sum();
+        let edge =
+            |offset: i64| left + ((offset * i64::from(right - left) + total / 2) / total) as i32;
+        let mut offset = 0;
+        let mut first = (0, left);
+        let mut last = (self.text.len(), right);
+        for (index, ch) in self.text.char_indices() {
+            let x = edge(offset);
+            offset += advance(ch);
+            if start.is_some_and(|from| from >= x) {
+                first = (index, x);
+            }
+            if end.is_some_and(|to| to < edge(offset)) {
+                last = (index + ch.len_utf8(), edge(offset));
+                break;
+            }
+        }
+        (
+            &self.text[first.0..last.0],
+            [(first.1, top), (last.1, bottom)],
+        )
+    }
+}
+
 pub struct TextPage {
     words: Vec<Word>,
 }
@@ -389,18 +426,26 @@ impl TextPage {
         };
         let first = hit(start)?;
         let last = hit(end)?;
+        let (from, to) = if (first, start.0) <= (last, end.0) {
+            (start.0, end.0)
+        } else {
+            (end.0, start.0)
+        };
         let words = &self.words[first.min(last)..=first.max(last)];
         let mut text = String::new();
+        let mut rectangles = Vec::with_capacity(words.len());
         for (index, word) in words.iter().enumerate() {
             if index != 0 {
                 text.push_str(separator(&words[index - 1], word));
             }
-            text.push_str(&word.text);
+            let (part, rect) = word.selected_part(
+                (index == 0).then_some(from),
+                (index + 1 == words.len()).then_some(to),
+            );
+            text.push_str(part);
+            rectangles.push(rect);
         }
-        Some(TextSelection {
-            text,
-            rectangles: words.iter().map(|word| word.rect).collect(),
-        })
+        Some(TextSelection { text, rectangles })
     }
 
     pub fn find(&self, query: &str) -> Vec<Vec<SearchRect>> {
@@ -444,9 +489,6 @@ impl TextPage {
 }
 
 fn separator(left: &Word, right: &Word) -> &'static str {
-    fn cjk(character: char) -> bool {
-        matches!(character, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
-    }
     if left.line != right.line {
         "\n"
     } else if left.text.chars().last().is_some_and(cjk)
@@ -461,6 +503,22 @@ fn separator(left: &Word, right: &Word) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chinese_line_box_can_be_selected_in_either_direction() {
+        let page = TextPage {
+            words: vec![Word {
+                text: "中文高亮选择".into(),
+                rect: [(10, 10), (130, 30)],
+                line: [0; 3],
+            }],
+        };
+        for ends in [[(55, 20), (86, 20)], [(86, 20), (55, 20)]] {
+            let selection = page.select(ends).unwrap();
+            assert_eq!(selection.text, "高亮");
+            assert_eq!(selection.rectangles, [[(50, 10), (90, 30)]]);
+        }
+    }
 
     #[test]
     fn word_boxes_support_reverse_selection_and_chinese_search() {

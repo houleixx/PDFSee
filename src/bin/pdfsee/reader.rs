@@ -1372,17 +1372,21 @@ impl<'engine> Reader<'engine> {
         });
     }
 
-    fn open_page_annotations(&mut self) {
+    fn open_page_annotations(&mut self, row: usize) {
         let Some(doc) = self.active_document() else {
             return;
         };
-        match doc.document.annotation_list(doc.page) {
+        let Ok(engine) = self.engine else { return };
+        match doc.document.annotation_list(engine, doc.page) {
             Ok(items) => {
+                let current = items.get(row).or_else(|| items.last());
                 self.edit_dialog = Some(editing::Dialog::Annotations {
                     page: doc.page,
+                    selected: current.map(|item| item.index),
+                    text: current
+                        .and_then(|item| item.note.clone())
+                        .unwrap_or_default(),
                     items,
-                    selected: None,
-                    text: String::new(),
                 });
                 self.error = None;
             }
@@ -1404,18 +1408,24 @@ impl<'engine> Reader<'engine> {
             );
         let mut visible = true;
         if let Some(action) = editing::show(&mut dialog, context, &mut visible) {
-            if let editing::EditAction::MoveNote(annotation) = action {
-                if let Some(index) = self.active {
-                    self.documents[index].page_tool = Some(editing::PageTool::MoveNote(annotation));
-                }
-                self.error = None;
-                return;
-            }
-            let Some(edit) = action.as_edit() else { return };
-            match self.apply_edit(context, edit) {
+            match self.apply_edit(context, action.as_edit()) {
                 Ok(()) => {
                     if let editing::EditAction::RecolorHighlight(_, color) = action {
                         self.highlight_color = color;
+                    }
+                    if let editing::Dialog::Annotations {
+                        items, selected, ..
+                    } = &dialog
+                    {
+                        // PDFium renumbers annotations after deletion. Keep the list
+                        // position and read back the new indices and appearance.
+                        let row = items
+                            .iter()
+                            .position(|item| Some(item.index) == *selected)
+                            .unwrap_or_default();
+                        self.open_page_annotations(row);
+                        context.request_repaint();
+                        return;
                     }
                     if highlighting {
                         if let Some(index) = self.active {
@@ -1490,7 +1500,7 @@ impl<'engine> Reader<'engine> {
             .edit_dialog
             .as_ref()
             .and_then(editing::Dialog::pending_note_edit);
-        if let Some(edit) = pending.as_ref().and_then(editing::EditAction::as_edit) {
+        if let Some(edit) = pending.as_ref().map(editing::EditAction::as_edit) {
             if let Err(error) = self.apply_edit(context, edit) {
                 self.error = Some(error);
                 return;
@@ -1719,7 +1729,7 @@ impl<'engine> Reader<'engine> {
         if let Some(color) = menu_style::submenu(
             ui,
             tr("Highlight color", "高亮颜色"),
-            toolbar_icon!("highlighter"),
+            toolbar_icon!("palette"),
             |ui| highlight::Color::options(ui, Some(self.highlight_color)),
         )
         .flatten()
@@ -1760,7 +1770,7 @@ impl<'engine> Reader<'engine> {
             ))
             .clicked()
         {
-            self.open_page_annotations();
+            self.open_page_annotations(0);
             ui.close_menu();
         } else if ui
             .add_enabled(
@@ -1880,7 +1890,7 @@ impl<'engine> Reader<'engine> {
     }
 
     fn open_feedback(context: &egui::Context) {
-        context.open_url(egui::OpenUrl::new_tab("https://pdfsee.pages.dev/feedback"));
+        context.open_url(egui::OpenUrl::new_tab(super::updates::FEEDBACK_URL));
     }
 
     fn toggle_tool_sidebar(&mut self) {
@@ -1919,7 +1929,7 @@ impl<'engine> Reader<'engine> {
         };
         let compact = page_source.is_some() || merge_count.is_some();
         let header = egui::TopBottomPanel::top("workspace-header")
-            .exact_height(if compact { 46. } else { 51. })
+            .exact_height(46.)
             .show_separator_line(false)
             .frame(palette.frame(palette.paper, 12, 0))
             .show(context, |ui| {
@@ -1954,60 +1964,18 @@ impl<'engine> Reader<'engine> {
                                 tr(if count == 1 { "PDF" } else { "PDFs" }, "份 PDF")
                             ));
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if workspace::header_action(
-                                ui,
-                                toolbar_icon!("message-square-text"),
-                                tr("Feedback", "反馈"),
-                                ui.available_width() < 420.,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                Self::open_feedback(context);
-                            }
-                            if let Some(index) = page_source {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(ui.available_width(), 26.),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        self.show_document_bar(ui, context, index);
-                                    },
-                                );
-                            }
-                        });
-                        return;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let feedback = workspace::action(
-                            ui,
-                            toolbar_icon!("message-square-text"),
-                            tr("Feedback", "反馈"),
-                            egui::vec2(90.0, workspace::HEADER_BUTTON_HEIGHT),
-                            workspace::ActionStyle::Normal,
-                        );
-                        if feedback.clicked() {
+                        let icon_only = compact && ui.available_width() < 260.;
+                        if workspace::feedback_link(ui, icon_only).clicked() {
                             Self::open_feedback(context);
                         }
-                        if self.workspace == Tool::Reader {
-                            let open = ui
-                                .add_enabled_ui(
-                                    self.workspace_can_switch() && self.engine.is_ok(),
-                                    |ui| {
-                                        workspace::action(
-                                            ui,
-                                            toolbar_icon!("folder-open"),
-                                            tr("Open PDF", "打开 PDF"),
-                                            egui::vec2(103.0, workspace::HEADER_BUTTON_HEIGHT),
-                                            workspace::ActionStyle::AccentIcon,
-                                        )
-                                    },
-                                )
-                                .inner;
-                            if open.clicked() {
-                                self.choose_workspace(Tool::Reader);
-                                self.choose_document();
-                            }
+                        if let Some(index) = page_source {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 26.),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| self.show_document_bar(ui, context, index),
+                            );
                         }
                     });
                 });
@@ -3904,14 +3872,6 @@ impl<'engine> Reader<'engine> {
         match action {
             Some(DocumentAction::Remove) => self.clear_workspace(),
             Some(DocumentAction::Replace) => self.choose_document(),
-            Some(DocumentAction::Back) => {
-                let page = self.current_grid().map(|grid| grid.focused);
-                self.activate(context, Some(index));
-                self.choose_workspace(Tool::Reader);
-                if let Some(page) = page {
-                    self.change_page(context, page);
-                }
-            }
             None => return,
         }
         context.request_repaint();
@@ -5306,6 +5266,21 @@ impl eframe::App for Reader<'_> {
             .exact_height(29.0)
             .frame(palette.frame(palette.panel, 12, 5))
             .show(context, |ui| {
+                if self.workspace == Tool::Reader
+                    && self.editing_allowed()
+                    && self.edit_dialog.is_none()
+                    && self.text_editor.is_none()
+                {
+                    if let Some(index) = self.active {
+                        if editing::show_tool_status(
+                            ui,
+                            &mut self.documents[index].page_tool,
+                            &palette,
+                        ) {
+                            return;
+                        }
+                    }
+                }
                 if self.show_update_status(ui, &palette) {
                     return;
                 }
@@ -5465,16 +5440,6 @@ impl eframe::App for Reader<'_> {
                         }
                     }
 
-                    if let Some(instruction) =
-                        open.page_tool.and_then(editing::PageTool::instruction)
-                    {
-                        ui.horizontal(|ui| {
-                            ui.label(instruction);
-                            if ui.button(tr("Cancel", "取消")).clicked() {
-                                open.page_tool = None;
-                            }
-                        });
-                    }
                     let viewport = ui.available_rect_before_wrap();
                     let active_page = usize::from(open.page);
                     let (zoom_viewport, points) = self.page_layout.zoom_bounds(
@@ -5748,15 +5713,15 @@ impl eframe::App for Reader<'_> {
                                     page_gesture = clicked_highlight;
                                 } else if let Some(tool) = page_tool {
                                     page_gesture = tool.gesture(ui, response, view, |rect| {
-                                        match open.ocr.get(open.page) {
-                                            Some(ocr::Page::Text(text)) => Ok(text.select(rect)),
-                                            Some(ocr::Page::Native) | None => {
-                                                open.document.select_text(open.page, rect)
-                                            }
-                                            Some(ocr::Page::Recognizing | ocr::Page::Error(_)) => {
-                                                Ok(None)
-                                            }
-                                        }
+                                        // A broken Unicode map does not invalidate glyph positions.
+                                        // Prefer them to OCR word boxes when drawing highlights.
+                                        let native = open.document.select_text(open.page, rect)?;
+                                        Ok(native.filter(|s| !s.rectangles.is_empty()).or_else(
+                                            || match open.ocr.get(open.page) {
+                                                Some(ocr::Page::Text(text)) => text.select(rect),
+                                                _ => None,
+                                            },
+                                        ))
                                     });
                                     if page_gesture.is_some()
                                         && !matches!(tool, editing::PageTool::HighlightText { .. })
@@ -5870,11 +5835,6 @@ impl eframe::App for Reader<'_> {
             Some(editing::PageGesture::OpenNote(index, marker)) => self.open_note(index, marker),
             Some(editing::PageGesture::OpenHighlight(index, anchor)) => {
                 self.open_highlight(index, anchor, None)
-            }
-            Some(editing::PageGesture::MoveNote { index, point }) => {
-                self.error = self
-                    .apply_edit(context, pdf::Edit::MoveNote { index, point })
-                    .err();
             }
             Some(editing::PageGesture::DragNote { index, from, to }) => {
                 self.error = self
@@ -6653,7 +6613,75 @@ fn reader_context_menu_lists_actual_page_annotations() {
         click(note, egui::PointerButton::Primary, true),
     ]);
     frame(vec![click(note, egui::PointerButton::Primary, false)]);
-    find(&frame(vec![]), tr("Update note", "保存便签"));
+    let note_frame = frame(vec![]);
+    let save = find(&note_frame, tr("Update note", "保存便签"));
+    for label in [
+        tr("Move note…", "移动便签…"),
+        tr("Remove annotation", "删除批注"),
+    ] {
+        assert!(!note_frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label)));
+    }
+    let field = note_frame
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Check dates" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap();
+    frame(vec![
+        egui::Event::PointerMoved(field),
+        click(field, egui::PointerButton::Primary, true),
+    ]);
+    frame(vec![click(field, egui::PointerButton::Primary, false)]);
+    frame(vec![egui::Event::Text("!".into())]);
+    let mut press = |pos| {
+        frame(vec![
+            egui::Event::PointerMoved(pos),
+            click(pos, egui::PointerButton::Primary, true),
+        ]);
+        frame(vec![click(pos, egui::PointerButton::Primary, false)]);
+        frame(vec![])
+    };
+    let after_save = press(save);
+    find(&after_save, tr("Update note", "保存便签"));
+    let highlight = find(&after_save, "Review");
+    let after_select = press(highlight);
+    let swatch = after_select
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Circle(c) if c.fill == egui::Color32::from_rgb(157, 215, 255) => {
+                Some(c.center)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let after_color = press(swatch);
+    find(&after_color, tr("Highlight color", "高亮颜色"));
+    assert!(after_color.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.center.distance(swatch)<1. && c.radius == 11.)));
+    let delete = find(&after_color, tr("Remove annotation", "删除批注"));
+    let after_delete = press(delete);
+    find(&after_delete, tr("Update note", "保存便签"));
+    assert!(after_delete
+        .shapes
+        .iter()
+        .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains('!'))));
+    let delete_note = find(&after_delete, tr("Delete note", "删除便签"));
+    let empty = press(delete_note);
+    find(
+        &empty,
+        tr("No notes or highlights on this page", "此页没有便签或高亮"),
+    );
+    assert!(
+        matches!(&reader.edit_dialog, Some(editing::Dialog::Annotations { items, selected: None, text, .. }) if items.is_empty() && text.is_empty())
+    );
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -6785,6 +6813,7 @@ fn tool_header_keeps_feedback_and_leaves_clear_to_file_controls() {
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         ctx.set_theme(theme);
         for tool in [
+            Tool::Reader,
             Tool::Word,
             Tool::Extract,
             Tool::Organize,
@@ -6823,14 +6852,14 @@ fn tool_header_keeps_feedback_and_leaves_clear_to_file_controls() {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(buttons.len(), 1, "{}", tool.label());
-            assert_eq!(buttons[0].height(), workspace::HEADER_BUTTON_HEIGHT);
+            assert!(buttons.is_empty(), "{}", tool.label());
             let has_label = |label: &str| {
                 output
                     .shapes
                     .iter()
                     .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
             };
+            assert!(!has_label(tr("Open PDF", "打开 PDF")));
             assert!(!has_label(tr("Back to Reader", "返回阅读器")));
             assert!(has_label(tr("Feedback", "反馈")));
             assert!(!has_label(tr("Clear", "清空")));

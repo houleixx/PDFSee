@@ -720,10 +720,6 @@ pub enum Edit<'a> {
         index: usize,
         text: &'a str,
     },
-    MoveNote {
-        index: usize,
-        point: (i32, i32),
-    },
     DragNote {
         index: usize,
         from: (i32, i32),
@@ -812,6 +808,47 @@ fn new_note_bounds(
     let (x, y) = page.pixels_to_points(x, y, config)?;
     let size = PdfPoints::new(20.0);
     Ok(PdfRect::new(y - size, x, y, x + size))
+}
+
+fn excerpt_replacements<'a>(
+    doc: &lopdf::Document,
+    fonts: impl Iterator<Item = &'a lopdf::Dictionary>,
+    codes: &std::collections::HashMap<char, Option<String>>,
+) -> std::collections::HashMap<char, String> {
+    let mut replacements = std::collections::HashMap::new();
+    for font in fonts {
+        let Ok(name) = font.get(b"BaseFont").and_then(lopdf::Object::as_name) else {
+            continue;
+        };
+        if !matches!(
+            font.get(b"Encoding").and_then(lopdf::Object::as_name),
+            Ok(b"Identity-H" | b"Identity-V")
+        ) {
+            continue;
+        }
+        let candidates = codes
+            .iter()
+            .filter(|(_, source)| source.as_ref().map(String::as_bytes) == Some(name));
+        let mut candidates = candidates.peekable();
+        if candidates.peek().is_none() {
+            continue;
+        }
+        let Ok(encoding) = font.get_font_encoding(doc) else {
+            continue;
+        };
+        for (&c, _) in candidates {
+            let Ok(cid) = u16::try_from(c as u32) else {
+                continue;
+            };
+            let Ok(value) = lopdf::Document::decode_text(&encoding, &cid.to_be_bytes()) else {
+                continue;
+            };
+            if !value.is_empty() && !value.contains(char::REPLACEMENT_CHARACTER) {
+                replacements.insert(c, value);
+            }
+        }
+    }
+    replacements
 }
 
 fn rect_to_pixels(
@@ -931,7 +968,7 @@ impl<'engine> Document<'engine> {
 
     // Only the annotations dialog needs text previews. Read the page text at
     // most once per opening, never during repaint or ordinary note hit testing.
-    pub fn annotation_list(&self, index: u16) -> Result<Vec<Annotation>, String> {
+    pub fn annotation_list(&self, engine: &Pdfium, index: u16) -> Result<Vec<Annotation>, String> {
         let mut items = self.annotations(index)?;
         if items.iter().all(|a| a.note.is_some()) {
             return Ok(items);
@@ -970,7 +1007,78 @@ impl<'engine> Document<'engine> {
                 }
             }
         }
+        if let Some(text) = text {
+            self.repair_excerpts(engine, index, &text, &mut items);
+        }
         Ok(items)
+    }
+
+    fn repair_excerpts(
+        &self,
+        engine: &Pdfium,
+        index: u16,
+        text: &PdfPageText,
+        items: &mut [Annotation],
+    ) {
+        // Only consider codes in the previews. A valid occurrence or a second
+        // font using the same code makes a page-wide substitution ambiguous.
+        let mut codes = std::collections::HashMap::new();
+        for c in items.iter().flat_map(|item| item.excerpt.chars()) {
+            codes.insert(c, None::<String>);
+        }
+        if codes.is_empty() {
+            return;
+        }
+        for ch in text.chars().iter() {
+            let Some(c) = ch.unicode_char() else { continue };
+            let Some(source) = codes.get_mut(&c) else {
+                continue;
+            };
+            // pdfium-render 0.9.7 reverses FPDFText_HasUnicodeMapError.
+            if !matches!(ch.has_unicode_map_error(), Ok(false)) {
+                codes.remove(&c);
+            } else {
+                let name = ch.font_name();
+                if source.as_ref().is_some_and(|old| old != &name) {
+                    codes.remove(&c);
+                } else {
+                    *source = Some(name);
+                }
+            }
+        }
+        if !codes.values().any(Option::is_some) {
+            return;
+        }
+        // PDFium may skip a whole ToUnicode group if a range crosses a byte
+        // boundary. Read the affected page's original map with lopdf instead.
+        let Some(bytes) = self
+            .copy_pages(engine, &[index.into()])
+            .ok()
+            .and_then(|page| page.save_to_bytes().ok())
+        else {
+            return;
+        };
+        let Ok(doc) = lopdf::Document::load_mem(&bytes) else {
+            return;
+        };
+        let Some(page) = doc.page_iter().next() else {
+            return;
+        };
+        let Ok(fonts) = doc.get_page_fonts(page) else {
+            return;
+        };
+        let replacements = excerpt_replacements(&doc, fonts.into_values(), &codes);
+        for item in items {
+            let mut result = String::with_capacity(item.excerpt.len());
+            for c in item.excerpt.chars() {
+                if let Some(value) = replacements.get(&c) {
+                    result.push_str(value);
+                } else {
+                    result.push(c);
+                }
+            }
+            item.excerpt = result;
+        }
     }
 
     pub fn annotations(&self, index: u16) -> Result<Vec<Annotation>, String> {
@@ -1162,19 +1270,6 @@ impl<'engine> Document<'engine> {
                         .as_text_annotation_mut()
                         .ok_or("The selected annotation is not a note.")?;
                     note.set_contents(text).map_err(message)?;
-                }
-                Edit::MoveNote {
-                    index,
-                    point: (x, y),
-                } => {
-                    let (x, y) = page.pixels_to_points(x, y, &config).map_err(message)?;
-                    let mut annotation = page.annotations().get(index).map_err(message)?;
-                    let note = annotation
-                        .as_text_annotation_mut()
-                        .ok_or("The selected annotation is not a note.")?;
-                    let bounds = note.bounds().map_err(message)?;
-                    note.set_bounds(PdfRect::new(y - bounds.height(), x, y, x + bounds.width()))
-                        .map_err(message)?;
                 }
                 Edit::DragNote { index, from, to } => {
                     let (from_x, from_y) = page
@@ -1514,6 +1609,40 @@ pub(super) fn test_engine() -> &'static std::sync::Arc<Pdfium> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn excerpt_fallback_decodes_only_flagged_codes_from_the_matching_font() {
+        use lopdf::{dictionary, Stream};
+        let mut doc = lopdf::Document::new();
+        let cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000><FFFF>
+endcodespacerange
+3 beginbfrange
+<19ff><1a00><63cf>
+<1a4c><1a4c><641c>
+<1d3d><1d3d><670d>
+endbfrange
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end";
+        let map = doc.add_object(Stream::new(dictionary! {}, cmap.to_vec()));
+        let font = dictionary! { "Type"=>"Font", "BaseFont"=>"Subset", "Encoding"=>"Identity-H", "ToUnicode"=>map };
+        let codes = std::collections::HashMap::from([
+            ('\u{1a4c}', Some("Subset".into())),
+            ('\u{1d3d}', Some("Other".into())),
+            ('\u{19ff}', None),
+        ]);
+        let replacements = excerpt_replacements(&doc, std::iter::once(&font), &codes);
+        assert_eq!(replacements.len(), 1);
+        assert_eq!(replacements[&'\u{1a4c}'], "搜");
+    }
 
     #[test]
     #[ignore = "requires the PDFium 7350 shared library"]
@@ -1917,14 +2046,16 @@ mod tests {
             )
             .unwrap()
             .0;
+        let from = updated.reader_note_hits(0, false).unwrap()[0].bounds[0];
         let moved = updated
             .edited(
                 &engine,
                 None,
                 0,
-                Edit::MoveNote {
+                Edit::DragNote {
                     index: annotation_index,
-                    point: (right + 95, center - 25),
+                    from,
+                    to: (right + 95, center - 25),
                 },
             )
             .unwrap()

@@ -8,6 +8,8 @@ use semver::Version;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 const DEFAULT_REPOSITORY: &str = "houleixx/PDFSee";
+const WEBSITE: &str = "https://pdfsee.pages.dev/";
+pub(super) const FEEDBACK_URL: &str = "https://pdfsee.pages.dev/feedback";
 const RELEASE_MANIFEST: &str = "https://pdfsee.pages.dev/updates/latest.json";
 const IGNORE_KEY: &str = "pdfsee.ignored_update_version";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -159,7 +161,9 @@ impl About {
                 egui::vec2(ui.available_width(), workspace::DIALOG_BUTTON_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.hyperlink_to(tr("Feedback", "反馈"), "https://pdfsee.pages.dev/feedback");
+                    ui.hyperlink_to(tr("Website", "官网首页"), WEBSITE);
+                    ui.add_space(4.);
+                    ui.hyperlink_to(tr("Feedback", "反馈"), FEEDBACK_URL);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let close = workspace::dialog_button(ui, tr("Close", "关闭"), false, true)
@@ -217,10 +221,7 @@ fn show_check_status(ui: &mut egui::Ui, check: &Check) {
 pub(super) fn website_download_link(ui: &mut egui::Ui, palette: &workspace::Palette) {
     ui.scope(|ui| {
         ui.visuals_mut().hyperlink_color = palette.accent;
-        ui.hyperlink_to(
-            tr("Download from website", "官网下载"),
-            "https://pdfsee.pages.dev/",
-        );
+        ui.hyperlink_to(tr("Download from website", "官网下载"), WEBSITE);
     });
 }
 
@@ -668,6 +669,69 @@ mod tests {
         let output = click(false);
         assert!(output.platform_output.commands.iter().any(|command|
             matches!(command,egui::OutputCommand::OpenUrl(target) if target.url=="https://pdfsee.pages.dev/")));
+    }
+
+    #[test]
+    fn about_homepage_and_feedback_links_open_separate_destinations() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        workspace::install_styles(&ctx);
+        let mut about = About {
+            visible: true,
+            ignored: None,
+            check: Check::Done(Ok(Release::Current)),
+            download_error: None,
+        };
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540., 380.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    about.show(ctx);
+                },
+            )
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let output = frame(vec![]);
+        let bounds = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let home = bounds(tr("Website", "官网首页"));
+        let feedback = bounds(tr("Feedback", "反馈"));
+        assert!(home.right() < feedback.left());
+        assert!(feedback.right() < bounds(tr("Check for updates", "检查更新")).left());
+        for (pos, url) in [(home.center(), WEBSITE), (feedback.center(), FEEDBACK_URL)] {
+            let mut click = |pressed| {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ])
+            };
+            click(true);
+            assert!(click(false).platform_output.commands.iter().any(|command|
+                matches!(command, egui::OutputCommand::OpenUrl(target) if target.url == url)));
+        }
     }
 
     #[test]
