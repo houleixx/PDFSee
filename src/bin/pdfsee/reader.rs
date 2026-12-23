@@ -5290,8 +5290,14 @@ impl eframe::App for Reader<'_> {
                             }
                         });
                     });
+                    ui.clip_rect().bottom()
                 });
             let bounds = toolbar.response.rect;
+            // egui clips the panel to its previous height. Re-layout before
+            // presenting a newly wrapped row so the clear color never shows.
+            if bounds.bottom() > toolbar.inner {
+                context.request_discard("reader toolbar grew");
+            }
             context.layer_painter(toolbar.response.layer_id).hline(
                 bounds.x_range(),
                 bounds.bottom() - palette.toolbar_stroke.width / 2.0,
@@ -7282,7 +7288,7 @@ fn reader_toolbar_fits_compact_window() {
     reader.open(&context, path, None);
     reader.rail_visible = false;
     let mut frame = eframe::Frame::_new_kittest();
-    for width in [829., 800., 1000., 680.] {
+    for width in [680., 829., 800., 1000., 680.] {
         let output = context.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -7293,6 +7299,18 @@ fn reader_toolbar_fits_compact_window() {
                 ..Default::default()
             },
             |ctx| eframe::App::update(&mut reader, ctx, &mut frame),
+        );
+        // The toolbar background must cover both rows even on the first frame.
+        let toolbar =
+            egui::containers::panel::PanelState::load(&context, egui::Id::new("reader-controls"))
+                .unwrap()
+                .rect;
+        assert!(
+            output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r) if r.fill == Palette::new(&context).paper
+                    && r.rect.contains_rect(toolbar) && shape.clip_rect.contains_rect(toolbar)
+            )),
+            "toolbar clipped at width {width}: {toolbar:?}"
         );
         // The presentation button is vector drawn. The other 16 toolbar
         // buttons use 16-point images. Count the largest aligned group.

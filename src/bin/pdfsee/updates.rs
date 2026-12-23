@@ -243,24 +243,25 @@ fn update_prompt(
     let palette = workspace::Palette::new(context);
     let mut action = UpdateAction::None;
     let card = workspace::show_dialog(context, "update-available", |ui| {
-        ui.set_width((context.screen_rect().width() - 80.0).clamp(280.0, 474.0));
-        ui.horizontal_top(|ui| {
-            ui.add(workspace::image(ui.ctx(), workspace::LOGO, 50.0));
-            ui.add_space(10.0);
+        ui.set_width((context.screen_rect().width() - 80.0).clamp(280.0, 388.0));
+        ui.horizontal(|ui| {
+            ui.add(workspace::image(ui.ctx(), workspace::LOGO, 44.0));
+            ui.add_space(6.0);
             ui.vertical(|ui| {
                 workspace::dialog_heading(ui, tr("PDFSee update available", "PDFSee 有新版本"));
-                ui.label(
-                    egui::RichText::new(format!("{VERSION} → {version}"))
-                        .size(14.0)
-                        .color(palette.secondary_label),
+                ui.colored_label(
+                    palette.secondary_label,
+                    format!("{} {VERSION} → {version}", tr("Version", "版本")),
                 );
             });
         });
         ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(10.0);
         let description = if package.is_some() {
             tr(
-                "The update downloads in the background, then installation starts.",
-                "更新将在后台下载，下载完成后启动安装。",
+                "Installation starts after the background download finishes.",
+                "安装包将在后台下载，完成后启动安装。",
             )
         } else {
             tr(
@@ -268,74 +269,66 @@ fn update_prompt(
                 "请在发布页查看可用的安装包。",
             )
         };
-        ui.label(
-            egui::RichText::new(description)
-                .family(egui::FontFamily::Name("dialog-body".into()))
-                .size(14.0)
-                .color(palette.label),
-        );
+        ui.horizontal(|ui| {
+            ui.label(description);
+        });
         if let Some(error) = error {
             ui.add_space(6.0);
             ui.colored_label(ui.visuals().error_fg_color, error);
             website_download_link(ui, &palette);
         }
-        ui.add_space(12.0);
+        ui.add_space(14.0);
         ui.separator();
         ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-            let font = ui.style().text_styles[&egui::TextStyle::Body].clone();
-            if package.is_some() {
-                let label = tr("Release notes", "查看发布说明");
-                let width = ui
-                    .painter()
-                    .layout_no_wrap(label.to_owned(), font.clone(), palette.label)
-                    .size()
-                    .x
-                    + 4.0;
-                ui.add_sized(
-                    egui::vec2(width, workspace::DIALOG_BUTTON_HEIGHT),
-                    egui::Hyperlink::from_label_and_url(label, url),
-                );
-            }
-            if !ignored {
-                let label = tr("Ignore this version", "忽略此版本");
-                let width = ui
-                    .painter()
-                    .layout_no_wrap(label.to_owned(), font, palette.label)
-                    .size()
-                    .x
-                    + 4.0;
-                if ui
-                    .add_sized(
-                        egui::vec2(width, workspace::DIALOG_BUTTON_HEIGHT),
-                        egui::Link::new(label),
-                    )
-                    .clicked()
-                {
+        let label = if package.is_none() {
+            tr("Open release page", "打开发布页")
+        } else if error.is_some() {
+            tr("Retry download", "重试下载")
+        } else {
+            tr("Download and install", "下载并安装")
+        };
+        let later = tr("Later", "稍后");
+        let button_width = workspace::dialog_button_width(ui, label, true)
+            + 8.0
+            + workspace::dialog_button_width(ui, later, false);
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, workspace::DIALOG_BUTTON_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
+                if package.is_some() {
+                    ui.hyperlink_to(tr("Release notes", "发布说明"), url);
+                }
+                if !ignored && ui.link(tr("Ignore this version", "忽略此版本")).clicked() {
                     action = UpdateAction::Ignore;
                 }
-            }
-        });
-        workspace::dialog_footer(ui, |ui| {
-            let label = if package.is_none() {
-                tr("Open release page", "打开发布页")
-            } else if error.is_some() {
-                tr("Retry download", "重试下载")
-            } else {
-                tr("Download and install", "下载并安装")
-            };
-            if workspace::dialog_button(ui, label, true, true).clicked() {
-                if package.is_some() {
-                    action = UpdateAction::Download;
+                // Wrap both buttons together when the translated links need more room.
+                let remaining = ui.available_size_before_wrap().x;
+                let row_width = if remaining >= button_width {
+                    remaining
                 } else {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                }
-            }
-            if workspace::dialog_button(ui, tr("Later", "稍后"), false, true).clicked() {
-                action = UpdateAction::Dismiss;
-            }
-        });
+                    width
+                };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row_width, workspace::DIALOG_BUTTON_HEIGHT),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if workspace::dialog_button(ui, label, true, true).clicked() {
+                            if package.is_some() {
+                                action = UpdateAction::Download;
+                            } else {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                            }
+                        }
+                        if workspace::dialog_button(ui, later, false, true).clicked() {
+                            action = UpdateAction::Dismiss;
+                        }
+                    },
+                );
+            },
+        );
     });
     if card.dismissed {
         UpdateAction::Dismiss
