@@ -123,11 +123,11 @@ fn set_value(key: &str, name: Option<&str>, data: &[u16]) -> io::Result<()> {
 pub(super) fn request(action: super::Action) -> io::Result<super::Status> {
     let path = std::env::current_exe()?;
     super::resolve_windows(action, is_default(&path), || {
-        register_and_open_settings(&path)
+        open_settings(register(&path).is_ok())
     })
 }
 
-fn register_and_open_settings(path: &Path) -> io::Result<()> {
+fn register(path: &Path) -> io::Result<()> {
     let mut command = vec![u16::from(b'"')];
     command.extend(path.as_os_str().encode_wide());
     command.extend(wide("\" \"%1\""));
@@ -162,6 +162,10 @@ fn register_and_open_settings(path: &Path) -> io::Result<()> {
     )?;
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
 
+    Ok(())
+}
+
+fn open_settings(registered: bool) -> io::Result<()> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -186,8 +190,7 @@ fn register_and_open_settings(path: &Path) -> io::Result<()> {
             SW_SHOWNORMAL,
         ) as isize
     };
-    let status = open_settings("ms-settings:defaultapps?registeredAppUser=PDFSee");
-    if status > 32 {
+    if registered && open_settings("ms-settings:defaultapps?registeredAppUser=PDFSee") > 32 {
         return Ok(());
     }
     let fallback = open_settings("ms-settings:defaultapps");

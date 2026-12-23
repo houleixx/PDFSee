@@ -611,7 +611,7 @@ pub(super) struct Reader<'engine> {
     desktop_theme: crate::linux_desktop::DesktopTheme,
     #[cfg(target_os = "linux")]
     caption: crate::dde_caption::Caption,
-    association: Option<association::Dialog>,
+    association: Option<association::Request>,
     association_prompt: association::Prompt,
     about: super::updates::About,
     update_download: Option<super::update_download::Download>,
@@ -870,7 +870,6 @@ impl<'engine> Reader<'engine> {
             && self.password_prompt.is_none()
             && self.password_save.is_none()
             && self.error_notice.is_none()
-            && self.association.is_none()
             && self.office_install_prompt.is_none()
             && self.job.is_none()
             && self.print_options.is_none()
@@ -1090,6 +1089,15 @@ impl<'engine> Reader<'engine> {
         self.pdf_tool.is_none() && self.batch_options.is_none() && self.modal_allowed()
     }
 
+    fn start_association(&mut self, context: &egui::Context) {
+        if self.association.is_none() {
+            match association::Request::start(context) {
+                Ok(request) => self.association = Some(request),
+                Err(error) => self.error = Some(error),
+            }
+        }
+    }
+
     fn about_allowed(&self) -> bool {
         !self.allow_close
             && self.modal_allowed()
@@ -1103,7 +1111,6 @@ impl<'engine> Reader<'engine> {
             && self.password_prompt.is_none()
             && self.password_save.is_none()
             && self.error_notice.is_none()
-            && self.association.is_none()
             && self.office_install_prompt.is_none()
             && self.job.is_none()
             && self.print_options.is_none()
@@ -2746,6 +2753,31 @@ impl<'engine> Reader<'engine> {
         Ok(())
     }
 
+    fn poll_association(&mut self, context: &egui::Context) {
+        if !self.about_allowed() || self.about.visible || self.error.is_some() {
+            return;
+        }
+        let Some(result) = self
+            .association
+            .as_mut()
+            .and_then(|request| request.poll(context))
+        else {
+            return;
+        };
+        self.association = None;
+        match result {
+            Ok(()) => {
+                self.association_prompt.hide();
+                self.notify_success(tr("Set as default reader", "已设为默认阅读器"));
+            }
+            Err(error) => {
+                self.association_prompt.refresh(context);
+                self.error = Some(error);
+            }
+        }
+        context.request_repaint();
+    }
+
     fn notify_success(&mut self, label: impl Into<String>) {
         self.success_notice = Some((label.into(), std::time::Instant::now()));
     }
@@ -4319,6 +4351,11 @@ impl<'engine> Reader<'engine> {
                     self.about.visible = true;
                 }
             }
+            MenuCommand::Association => {
+                if self.about_allowed() {
+                    self.start_association(context);
+                }
+            }
             MenuCommand::CheckForUpdates => {
                 if self.about_allowed() {
                     self.about.check_now(context);
@@ -4337,7 +4374,6 @@ impl<'engine> Reader<'engine> {
                 self.print_options = Some(PrintOptions::default());
             }
             MenuCommand::SavePrintLayout => {}
-            MenuCommand::Association => self.association = Some(association::Dialog::default()),
         }
     }
 
@@ -4870,12 +4906,12 @@ impl eframe::App for Reader<'_> {
                         if ui
                             .add(menu_style::button(
                                 ui,
-                                tr("Default PDF reader…", "默认 PDF 阅读器…"),
+                                tr("Set as default PDF reader", "设为默认 PDF 阅读器"),
                                 toolbar_icon!("folder-open"),
                             ))
                             .clicked()
                         {
-                            self.association = Some(association::Dialog::default());
+                            self.start_association(context);
                             ui.close_menu();
                         }
                         if ui
@@ -4900,7 +4936,7 @@ impl eframe::App for Reader<'_> {
         if self.workspace != Tool::Reader || self.documents.is_empty() {
             self.show_workspace_header(context, &palette);
         }
-        if self.association_prompt.visible {
+        if self.association_prompt.visible && self.association.is_none() {
             let size = association::PROMPT_BUTTON_SIZE;
             egui::TopBottomPanel::top("default-pdf-banner")
                 .frame(palette.frame(palette.selected, 12, 6))
@@ -4956,7 +4992,7 @@ impl eframe::App for Reader<'_> {
                                 )
                                 .clicked()
                             {
-                                self.association = Some(association::Dialog::start(context));
+                                self.start_association(context);
                             }
                         });
                     });
@@ -5897,19 +5933,7 @@ impl eframe::App for Reader<'_> {
             if !annotation_panel {
                 self.show_edit_dialog(context);
             }
-            if let Some(dialog) = &mut self.association {
-                let open = dialog.show(context);
-                let confirmed = dialog.confirmed_default();
-                if confirmed && self.association_prompt.hide() {
-                    context.request_repaint();
-                }
-                if !open {
-                    self.association = None;
-                    if !confirmed {
-                        self.association_prompt.refresh(context);
-                    }
-                }
-            }
+            self.poll_association(context);
         }
         if self.about_allowed() {
             if let Some(package) = self.about.show(context) {
@@ -6462,6 +6486,55 @@ pub(super) fn verify_open_queue(
             .map(|(label, _)| label.as_str()),
         Some(tr("Saved", "已保存"))
     );
+}
+
+#[cfg(test)]
+#[test]
+fn association_runs_silently_and_waits_for_focus() {
+    let context = egui::Context::default();
+    super::localization::install_fonts(&context);
+    let mut reader = Reader::new(Err("test"), VecDeque::new(), None, &context);
+    reader.error_notice = None;
+    let (dialog, confirm) = association::Request::pending_for_test(&context);
+    reader.association = Some(dialog);
+    let frame = |reader: &mut Reader<'_>, focused| {
+        let input = egui::RawInput {
+            focused,
+            ..Default::default()
+        };
+        let output = context.run(input, |ctx| reader.poll_association(ctx));
+        assert!(output.shapes.is_empty());
+    };
+    frame(&mut reader, true);
+    assert!(reader.modal_allowed());
+    assert!(reader.success_notice.is_none());
+    confirm();
+    frame(&mut reader, false);
+    assert!(reader.success_notice.is_none());
+    frame(&mut reader, true);
+    assert_eq!(
+        reader.success_notice.take().unwrap().0,
+        tr("Set as default reader", "已设为默认阅读器")
+    );
+    assert!(reader.association.is_none());
+    frame(&mut reader, true);
+    assert!(reader.success_notice.is_none());
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn native_association_menu_preserves_pending_request_over_merge_form() {
+    let context = egui::Context::default();
+    let mut reader = Reader::new(Err("test"), VecDeque::new(), None, &context);
+    reader.error_notice = None;
+    reader.choose_workspace(Tool::Merge);
+    let (pending, confirm) = association::Request::pending_for_test(&context);
+    reader.association = Some(pending);
+    reader.handle_native_menu_command(&context, super::macos_open::MenuCommand::Association);
+    confirm();
+    let _ = context.run(Default::default(), |ctx| reader.poll_association(ctx));
+    assert!(reader.success_notice.is_some());
+    assert!(matches!(reader.pdf_tool, Some(PdfTool::Merge { .. })));
 }
 
 #[cfg(all(test, target_os = "macos"))]

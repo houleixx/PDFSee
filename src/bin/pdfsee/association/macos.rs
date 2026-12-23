@@ -56,6 +56,10 @@ static COMPLETION: CompletionBlock = CompletionBlock {
 static PENDING: Mutex<Option<Completion>> = Mutex::new(None);
 
 pub fn should_prompt() -> bool {
+    is_default() == Some(false)
+}
+
+fn is_default() -> Option<bool> {
     unsafe fn path(url: Id) -> Option<PathBuf> {
         if url.is_null() {
             return None;
@@ -71,36 +75,36 @@ pub fn should_prompt() -> bool {
         let supported: BOOL =
             msg_send![workspace, respondsToSelector:sel!(URLForApplicationToOpenContentType:)];
         if supported != YES {
-            return false;
+            return None;
         }
         let bundle: Id = msg_send![class!(NSBundle), mainBundle];
         let id: Id = msg_send![bundle, bundleIdentifier];
         if id.is_null() {
-            return false;
+            return None;
         }
         let identifier: *const c_char = msg_send![id, UTF8String];
         if identifier.is_null() || CStr::from_ptr(identifier).to_bytes() != b"com.pdfsee.desktop" {
-            return false;
+            return None;
         }
         let Some(current) =
             path(msg_send![bundle, bundleURL]).and_then(|path| path.canonicalize().ok())
         else {
-            return false;
+            return None;
         };
         if current.extension().is_none_or(|ext| ext != "app")
             || current
                 .components()
                 .any(|part| part.as_os_str() == "AppTranslocation")
         {
-            return false;
+            return None;
         }
         let handler: Id = msg_send![workspace, URLForApplicationToOpenContentType:UTTypePDF];
         if handler.is_null() {
-            return true;
+            return Some(false);
         }
         path(handler)
             .and_then(|path| path.canonicalize().ok())
-            .is_some_and(|handler| handler != current)
+            .map(|handler| handler == current)
     }
 }
 
@@ -112,6 +116,10 @@ fn instructions() -> &'static str {
 }
 
 pub fn request(completion: Completion) -> Outcome {
+    if is_default() == Some(true) {
+        completion.finish(Ok(super::Status::Confirmed));
+        return Ok(());
+    }
     // The reader invokes this from the main thread.
     unsafe {
         let workspace: Id = msg_send![class!(NSWorkspace), sharedWorkspace];

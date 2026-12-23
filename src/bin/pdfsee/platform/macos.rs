@@ -230,7 +230,7 @@ impl Registration {
                         (1isize, tr("Check for Updates…", "检查更新…"), 13),
                         (
                             2isize,
-                            tr("Set Default PDF Reader…", "设为默认 PDF 阅读器…"),
+                            tr("Set Default PDF Reader", "设为默认 PDF 阅读器"),
                             8,
                         ),
                     ] {

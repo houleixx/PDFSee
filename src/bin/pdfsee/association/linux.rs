@@ -1,4 +1,4 @@
-use super::tr;
+use super::{tr, Action, Status};
 use std::{
     env, fs,
     io::Write,
@@ -99,7 +99,68 @@ pub fn should_prompt() -> bool {
         })
 }
 
-pub fn set_default() -> Result<(), String> {
+pub(super) fn request(action: Action) -> Result<Status, String> {
+    if matches!(action, Action::Verify) {
+        let handler = xdg_mime(&["query", "default", MIME_TYPE])?;
+        let expected = if env::var_os("APPIMAGE").is_some() {
+            APPIMAGE_DESKTOP_FILE
+        } else {
+            DESKTOP_FILE
+        };
+        return Ok(if handler == expected {
+            Status::Confirmed
+        } else {
+            Status::Unchanged
+        });
+    }
+    match set_default() {
+        Ok(()) => Ok(Status::Confirmed),
+        Err(_) if open_settings() => Ok(Status::SettingsOpened),
+        Err(error) => Err(error),
+    }
+}
+
+fn settings_commands(desktop: &str) -> &'static [(&'static str, &'static [&'static str])] {
+    if crate::linux_desktop::is_deepin(desktop) {
+        return &[("dde-control-center", &["-m", "defapp"])];
+    }
+    let has = |name: &str| {
+        desktop
+            .split(':')
+            .any(|part| part.eq_ignore_ascii_case(name))
+    };
+    if has("KDE") {
+        &[
+            ("keditfiletype6", &[MIME_TYPE]),
+            ("keditfiletype5", &[MIME_TYPE]),
+            ("systemsettings", &["kcm_filetypes"]),
+        ]
+    } else if has("XFCE") {
+        &[("xfce4-mime-settings", &[])]
+    } else if has("X-Cinnamon") || has("Cinnamon") {
+        &[("cinnamon-settings", &["default"])]
+    } else if has("MATE") {
+        &[("mate-default-applications-properties", &[])]
+    } else {
+        &[("gnome-control-center", &["default-apps"])]
+    }
+}
+
+fn open_settings() -> bool {
+    let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    for &(program, args) in settings_commands(&desktop) {
+        if let Ok(mut child) = Command::new(program).args(args).spawn() {
+            // A settings window can stay open after the user returns to PDFSee.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return true;
+        }
+    }
+    false
+}
+
+fn set_default() -> Result<(), String> {
     let desktop_file = if let Some((entry, contents)) = appimage_entry() {
         let directory = entry.parent().unwrap();
         fs::create_dir_all(directory).map_err(|error| error.to_string())?;
@@ -157,6 +218,14 @@ fn xdg_mime(args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choose_desktop_settings() {
+        assert_eq!(settings_commands("DDE")[0].0, "dde-control-center");
+        assert_eq!(settings_commands("Deepin:GNOME")[0].1, &["-m", "defapp"]);
+        assert_eq!(settings_commands("ubuntu:GNOME")[0].1, &["default-apps"]);
+        assert_eq!(settings_commands("KDE")[0].1, &[MIME_TYPE]);
+    }
 
     #[test]
     fn appimage_launcher_preserves_exec_and_desktop_entry_escaping() {

@@ -1,4 +1,4 @@
-use super::{localization::tr, workspace};
+use super::localization::tr;
 use eframe::egui;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 
@@ -14,16 +14,16 @@ type Outcome<T = ()> = Result<T, String>;
 #[derive(Clone, Copy)]
 enum Action {
     Set,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", test))]
     Verify,
 }
 
 #[derive(Debug, PartialEq)]
 enum Status {
     Confirmed,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", test))]
     SettingsOpened,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", test))]
     Unchanged,
 }
 
@@ -165,131 +165,94 @@ impl Completion {
     }
 }
 
-enum State {
-    Ready,
-    Pending(Receiver<Outcome<Status>>),
-    Finished(Outcome<Status>),
+pub(super) struct Request {
+    receiver: Receiver<Outcome<Status>>,
+    #[cfg(any(windows, target_os = "linux", test))]
+    settings_opened: Option<std::time::Instant>,
+    #[cfg(any(windows, target_os = "linux", test))]
+    left_app: bool,
 }
 
-pub struct Dialog(State);
-
-impl Default for Dialog {
-    fn default() -> Self {
-        Self(State::Ready)
+impl Request {
+    fn channel(context: &egui::Context) -> (Self, Completion) {
+        let (result, receiver) = mpsc::sync_channel(1);
+        (
+            Self {
+                receiver,
+                #[cfg(any(windows, target_os = "linux", test))]
+                settings_opened: None,
+                #[cfg(any(windows, target_os = "linux", test))]
+                left_app: false,
+            },
+            Completion {
+                result,
+                context: context.clone(),
+            },
+        )
     }
-}
 
-impl Dialog {
-    pub(super) fn confirmed_default(&self) -> bool {
-        matches!(self.0, State::Finished(Ok(Status::Confirmed)))
+    #[cfg(test)]
+    pub(super) fn pending_for_test(context: &egui::Context) -> (Self, impl FnOnce()) {
+        let (pending, completion) = Self::channel(context);
+        (pending, move || completion.finish(Ok(Status::Confirmed)))
     }
 
-    pub(super) fn start(context: &egui::Context) -> Self {
+    pub(super) fn start(context: &egui::Context) -> Outcome<Self> {
         Self::begin(context, Action::Set)
     }
 
-    fn begin(context: &egui::Context, action: Action) -> Self {
-        let (result, receiver) = mpsc::sync_channel(1);
-        let completion = Completion {
-            result,
-            context: context.clone(),
-        };
-        let state = match request(completion, action) {
-            Ok(()) => State::Pending(receiver),
-            Err(error) => State::Finished(Err(error)),
-        };
-        context.request_repaint();
-        Self(state)
+    fn begin(context: &egui::Context, action: Action) -> Outcome<Self> {
+        let (pending, completion) = Self::channel(context);
+        request(completion, action)?;
+        Ok(pending)
     }
 
-    pub fn show(&mut self, context: &egui::Context) -> bool {
-        if let State::Pending(receiver) = &self.0 {
-            match receiver.try_recv() {
-                Ok(outcome) => self.0 = State::Finished(outcome),
-                Err(TryRecvError::Disconnected) => {
-                    self.0 = State::Finished(Err(tr(
-                        "Could not complete the association request.",
-                        "无法完成文件关联请求。",
-                    )
-                    .into()));
-                }
-                Err(TryRecvError::Empty) => {}
+    pub(super) fn poll(&mut self, context: &egui::Context) -> Option<Outcome> {
+        // Keep the result queued until the toast can be seen.
+        if !context.input(|i| i.focused) {
+            #[cfg(any(windows, target_os = "linux", test))]
+            {
+                self.left_app = true;
             }
+            return None;
         }
-        #[cfg(windows)]
-        if matches!(
-            self.0,
-            State::Finished(Ok(Status::SettingsOpened | Status::Unchanged))
-        ) && context.input(|i| i.events.contains(&egui::Event::WindowFocused(true)))
-        {
-            *self = Self::begin(context, Action::Verify);
-        }
-        let mut start = false;
-        let card = workspace::show_dialog(context, "default-pdf-reader", |ui| {
-            ui.set_width(390.0);
-            workspace::dialog_heading(ui, tr("Default PDF reader", "默认 PDF 阅读器"));
-            ui.add_space(5.0);
-            match &self.0 {
-                State::Ready => {
-                    #[cfg(windows)]
-                    ui.label(tr("In Windows Settings, select .pdf and choose PDFSee. Return here to check the result.", "请在 Windows 设置中选择 .pdf，设为 PDFSee。返回后将自动检查结果。"));
-                    #[cfg(not(windows))]
-                    ui.label(tr(
-                        "Use PDFSee when you open PDF files from your file manager.",
-                        "从文件管理器打开 PDF 文件时使用 PDFSee。",
-                    ));
-                }
-                State::Pending(_) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        #[cfg(windows)]
-                        ui.label(tr("Checking the default PDF reader…", "正在检查默认 PDF 阅读器…"));
-                        #[cfg(not(windows))]
-                        ui.label(tr("Opening system settings…", "正在打开系统设置…"));
-                    });
-                }
-                #[cfg(any(windows, test))]
-                State::Finished(Ok(Status::SettingsOpened)) => {
-                    ui.label(tr("Choose PDFSee for .pdf in Windows Settings. If needed, search for .pdf in Default apps.", "请在 Windows 设置中将 .pdf 设为使用 PDFSee 打开。找不到时，可在「默认应用」中搜索 .pdf。"));
-                }
-                #[cfg(any(windows, test))]
-                State::Finished(Ok(Status::Unchanged)) => {
-                    ui.label(tr("PDFSee is still not the default. Choose PDFSee for .pdf in Windows Settings.", "PDFSee 尚未设为默认。请在 Windows 设置中为 .pdf 选择 PDFSee。"));
-                }
-                State::Finished(Ok(Status::Confirmed)) => {
-                    ui.label(tr(
-                        "PDFSee is your default PDF reader.",
-                        "PDFSee 已设为默认 PDF 阅读器。",
-                    ));
-                }
-                State::Finished(Err(error)) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
+        #[cfg(any(windows, target_os = "linux", test))]
+        if let Some(opened) = self.settings_opened {
+            // Some desktops launch settings without transferring focus.
+            let timeout = std::time::Duration::from_secs(5);
+            if !self.left_app && opened.elapsed() < timeout {
+                context.request_repaint_after(timeout.saturating_sub(opened.elapsed()));
+                return None;
             }
-            workspace::dialog_footer(ui, |ui| {
-                #[cfg(windows)]
-                let can_start = !matches!(self.0, State::Pending(_)) && !self.confirmed_default();
-                #[cfg(not(windows))]
-                let can_start = matches!(self.0, State::Ready);
-                if can_start {
-                    start = workspace::dialog_button(
-                        ui,
-                        #[cfg(windows)]
-                        tr("Open Settings", "打开设置"),
-                        #[cfg(not(windows))]
-                        tr("Set up association", "设置文件关联"),
-                        true,
-                        true,
-                    ).clicked();
+            return match Self::begin(context, Action::Verify) {
+                Ok(check) => {
+                    *self = check;
+                    None
                 }
-                workspace::dialog_button(ui, tr("Close", "关闭"), false, true).clicked()
-            })
-        });
-        let open = !card.inner && !card.dismissed;
-        if start && open {
-            *self = Self::start(context);
+                Err(error) => Some(Err(error)),
+            };
         }
-        open
+        match self.receiver.try_recv() {
+            Ok(Ok(Status::Confirmed)) => Some(Ok(())),
+            #[cfg(any(windows, target_os = "linux", test))]
+            Ok(Ok(Status::SettingsOpened)) => {
+                self.settings_opened = Some(std::time::Instant::now());
+                context.request_repaint();
+                None
+            }
+            #[cfg(any(windows, target_os = "linux", test))]
+            Ok(Ok(Status::Unchanged)) => Some(Err(tr(
+                "PDFSee is still not the default. Choose PDFSee for .pdf under Open With or Default Apps.",
+                "PDFSee 尚未设为默认。请在「打开方式」或「默认应用」中为 .pdf 选择 PDFSee。",
+            ).into())),
+            Ok(Err(error)) => Some(Err(error)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(tr(
+                "Could not complete the association request.",
+                "无法完成文件关联请求。",
+            )
+            .into())),
+        }
     }
 }
 
@@ -306,7 +269,7 @@ fn request(completion: Completion, _action: Action) -> Outcome {
             #[cfg(windows)]
             let result = windows::request(_action).map_err(|error| error.to_string());
             #[cfg(target_os = "linux")]
-            let result = linux::set_default().map(|_| Status::Confirmed);
+            let result = linux::request(_action);
             #[cfg(not(any(windows, target_os = "linux")))]
             let result = Err("File association is unavailable on this operating system.".into());
             completion.finish(result);
@@ -334,7 +297,7 @@ fn prompt_buttons_center_visible_glyphs() {
                         let text = egui::RichText::new(label);
                         let button = prompt_button(ui, if primary { text.strong() } else { text });
                         bounds = ui
-                            .add(workspace::button_surface(
+                            .add(super::workspace::button_surface(
                                 button,
                                 egui::Color32::WHITE,
                                 egui::Stroke::NONE,
@@ -374,7 +337,13 @@ fn windows_settings_require_confirmation() {
     );
     let opened = resolve_windows(Action::Set, Ok(false), || Ok(())).unwrap();
     assert_eq!(opened, SettingsOpened);
-    assert!(!Dialog(State::Finished(Ok(opened))).confirmed_default());
+    let ctx = egui::Context::default();
+    let (mut pending, completion) = Request::channel(&ctx);
+    completion.finish(Ok(opened));
+    let _ = ctx.run(Default::default(), |ctx| {
+        assert!(pending.poll(ctx).is_none())
+    });
+    assert!(pending.settings_opened.is_some());
     assert_eq!(
         resolve_windows(Action::Verify, Ok(false), never_open).unwrap(),
         Unchanged
