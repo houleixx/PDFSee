@@ -273,11 +273,12 @@ impl<'engine> OpenDocument<'engine> {
         if index == self.page {
             return;
         }
-        self.texture = self
-            .page_image
-            .as_ref()
-            .cloned()
-            .map(|image| texture_from_image(context, image));
+        // Prefetched pages may only have a GPU texture. Keep it when the
+        // page ceases to be active, removing any selection overlay first.
+        self.selection.clear();
+        if self.selection_bounds.is_some() {
+            self.update_selection_texture(context);
+        }
         if let Some(previous) = self.texture.take() {
             self.adjacent_pages
                 .insert(self.page, (RenderSize::Full, Some(previous)));
@@ -293,7 +294,6 @@ impl<'engine> OpenDocument<'engine> {
         self.page = index;
         self.page_image = None;
         self.selection_bounds = None;
-        self.selection.clear();
         let page_tool = match self.page_tool {
             Some(editing::PageTool::HighlightText { color, .. }) => {
                 Some(editing::PageTool::HighlightText {
@@ -6307,6 +6307,21 @@ pub(super) fn verify_open_queue(
     let neighbor_texture_id = neighbor_texture.id();
     open.adjacent_pages
         .insert(neighbor, (RenderSize::Full, Some(neighbor_texture)));
+    // Scroll onto a prefetched page and back while both pages remain visible.
+    open.select_page(&context, neighbor);
+    open.select_page(&context, page);
+    let frame = context.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            open.paint_adjacent_page(ui, neighbor, ui.max_rect());
+        });
+    });
+    assert!(
+        frame
+            .shapes
+            .iter()
+            .any(|shape| shape.shape.texture_id() == neighbor_texture_id),
+        "visible neighbor was painted white after scrolling back"
+    );
     reader
         .apply_edit(
             &context,
