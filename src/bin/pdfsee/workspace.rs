@@ -2616,15 +2616,25 @@ pub fn segments<T: PartialEq + Copy>(
     choices: &[(T, &str)],
     size: Vec2,
 ) -> bool {
+    segments_with_widths(ui, value, choices, size, &[])
+}
+
+pub fn segments_with_widths<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    choices: &[(T, &str)],
+    size: Vec2,
+    widths: &[f32],
+) -> bool {
     let palette = Palette::new(ui.ctx());
     let (outer, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let old = *value;
-    let width = outer.width() / choices.len() as f32;
+    let equal = outer.width() / choices.len() as f32;
+    let mut left = outer.left();
     for (i, &(choice, label)) in choices.iter().enumerate() {
-        let rect = egui::Rect::from_min_size(
-            outer.min + egui::vec2(width * i as f32, 0.),
-            egui::vec2(width, size.y),
-        );
+        let width = widths.get(i).copied().unwrap_or(equal);
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(left, outer.top()), egui::vec2(width, size.y));
         let response = ui
             .interact(rect, ui.next_auto_id().with(i), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2671,13 +2681,13 @@ pub fn segments<T: PartialEq + Copy>(
                 StrokeKind::Inside,
             );
         }
+        left += width;
     }
-    for i in 1..choices.len() {
-        ui.painter().vline(
-            outer.left() + width * i as f32,
-            outer.y_range(),
-            Stroke::new(1., palette.rule),
-        );
+    left = outer.left();
+    for i in 0..choices.len().saturating_sub(1) {
+        left += widths.get(i).copied().unwrap_or(equal);
+        ui.painter()
+            .vline(left, outer.y_range(), Stroke::new(1., palette.rule));
     }
     ui.painter().rect_stroke(
         outer,

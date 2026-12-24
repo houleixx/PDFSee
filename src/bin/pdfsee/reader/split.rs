@@ -214,17 +214,14 @@ impl Settings {
             (Mode::Bookmarks, tr("Bookmarks", "按书签")),
         ];
         let font = egui::FontId::new(13., workspace::action_font(ui, false).family);
-        let min_tabs = choices
-            .iter()
-            .map(|(_, label)| {
-                ui.painter()
-                    .layout_no_wrap((*label).into(), font.clone(), ui.visuals().text_color())
-                    .size()
-                    .x
-                    + 10.
-            })
-            .fold(0., f32::max)
-            * choices.len() as f32;
+        let tab_widths = choices.map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap(label.into(), font.clone(), ui.visuals().text_color())
+                .size()
+                .x
+                + 10.
+        });
+        let min_tabs = tab_widths.iter().sum::<f32>();
         let gap = ui.spacing().item_spacing.x;
         let size_label = if short {
             tr("Pages", "每份")
@@ -241,7 +238,12 @@ impl Settings {
             .size()
             .x;
         let fixed = label_width + 66. + 2. * gap;
-        let min_fields = fixed + 88.;
+        let bookmark_width = if crate::localization::chinese_ui() {
+            184.
+        } else {
+            208.
+        };
+        let min_fields = (fixed + 88.).max(bookmark_width).max(190.);
         let full = workspace::ThumbnailZoom::toolbar_width(ui, false);
         let compact = available < min_tabs + gap + min_fields + full + 2.;
         let budget = available - gap - workspace::ThumbnailZoom::toolbar_width(ui, compact) - 2.;
@@ -253,20 +255,27 @@ impl Settings {
             available - gap
         };
         let width = mode_switch_width(available, fields - fixed - 142., min_tabs);
+        // A long label such as "Bookmarks" should not reserve its width four times.
+        let equal = width / choices.len() as f32;
+        let widths = if tab_widths.iter().all(|&w| w <= equal) || width < min_tabs {
+            [equal; 4]
+        } else {
+            tab_widths.map(|w| w + (width - min_tabs) / choices.len() as f32)
+        };
         let mut size_field = None;
         let mut range_field = None;
-        let mut changed = workspace::segments(ui, &mut self.mode, &choices, egui::vec2(width, 28.));
+        let mut changed = workspace::segments_with_widths(
+            ui,
+            &mut self.mode,
+            &choices,
+            egui::vec2(width, 28.),
+            &widths,
+        );
         let width: f32 = match self.mode {
             Mode::Manual => 124.,
             Mode::Fixed => (fields - width).clamp(min_fields, fixed + 142.),
             Mode::Ranges => 190.,
-            Mode::Bookmarks => {
-                if crate::localization::chinese_ui() {
-                    184.
-                } else {
-                    208.
-                }
-            }
+            Mode::Bookmarks => bookmark_width,
         };
         ui.allocate_ui_with_layout(
             egui::vec2(width.min(ui.max_rect().width()), 28.),
