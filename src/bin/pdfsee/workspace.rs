@@ -247,6 +247,7 @@ pub enum Tool {
     Extract,
     Organize,
     Watermark,
+    Seal,
     Pages,
     LongImage,
     ImagePdf,
@@ -286,6 +287,7 @@ impl Tool {
                 Self::Extract,
                 Self::Organize,
                 Self::Watermark,
+                Self::Seal,
                 Self::Compress,
             ],
         ),
@@ -310,6 +312,7 @@ impl Tool {
             Self::Split => tr("Split PDF", "拆分 PDF"),
             Self::Extract => tr("Extract Pages", "提取页面"),
             Self::Organize => tr("Organize Pages", "整理页面"),
+            Self::Seal => tr("Cross-page Seal", "骑缝章"),
             Self::Watermark => tr("Add Watermark", "添加水印"),
             Self::Pages => tr("PDF to Images", "PDF 逐页转图"),
             Self::LongImage => tr("PDF to Long Image", "PDF 转长图"),
@@ -343,6 +346,10 @@ impl Tool {
             Self::Organize => tr(
                 "Reorder pages and adjust their orientation.",
                 "按指定顺序重排页面，并可调整输出方向。",
+            ),
+            Self::Seal => tr(
+                "Split a seal across page edges.",
+                "将印章分片盖在多页 PDF 的边缘。",
             ),
             Self::Watermark => tr(
                 "Add a text or image watermark to PDF pages.",
@@ -379,6 +386,7 @@ impl Tool {
     pub fn export_action(self) -> &'static str {
         match self {
             Self::Reader | Self::Watermark => unreachable!("this workspace has its own actions"),
+            Self::Seal => tr("Save sealed copy", "另存盖章副本"),
             Self::Merge => tr("Merge and Save", "合并并保存"),
             Self::Compress => tr("Compress and Save", "压缩并另存为"),
             Self::Split => tr("Split and save", "拆分并保存"),
@@ -401,6 +409,7 @@ impl Tool {
             Self::Split => rail_icon!("scissors"),
             Self::Extract => rail_icon!("files"),
             Self::Organize => rail_icon!("layout-grid"),
+            Self::Seal => rail_icon!("stamp"),
             Self::Watermark => rail_icon!("watermark"),
             Self::Pages => rail_icon!("images"),
             Self::LongImage => rail_icon!("rectangle-vertical"),
@@ -618,10 +627,14 @@ fn reset_button(ui: &mut Ui, changed: bool) -> bool {
 }
 
 pub(super) fn settings_heading(ui: &mut Ui, title: &str, changed: bool) -> bool {
+    heading_with_reset(ui, form_title(title), changed)
+}
+
+pub(super) fn heading_with_reset(ui: &mut Ui, title: RichText, changed: bool) -> bool {
     let reset = ui
         .horizontal(|ui| {
             ui.set_height(RESET_SIZE.y);
-            ui.label(form_title(title));
+            ui.label(title);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 reset_button(ui, changed)
             })
@@ -1250,7 +1263,112 @@ fn selected_rail_icon(
     texture
 }
 
-pub fn rail(ui: &mut Ui, palette: &Palette, active: Tool) -> (Option<Tool>, egui::Response) {
+pub fn paint_gear(ui: &Ui, center: egui::Pos2, color: Color32) {
+    let line = Stroke::new(1.45, color);
+    ui.painter().circle_stroke(center, 2.45, line);
+    let points = (0..32)
+        .map(|n| {
+            let angle = std::f32::consts::TAU * (n as f32 - 0.5) / 32.;
+            center + Vec2::angled(angle) * if n % 4 < 2 { 8. } else { 6. }
+        })
+        .collect();
+    ui.painter().add(egui::Shape::closed_line(points, line));
+}
+
+pub(super) fn rail_background(
+    ui: &Ui,
+    palette: &Palette,
+    response: &egui::Response,
+    selected: bool,
+) -> Color32 {
+    let rect = response.rect;
+    let fill = if selected {
+        palette.selected
+    } else {
+        palette.rail_hover
+    };
+    let (hover, press) = button_feedback(fill, palette.rail_hover, false);
+    let fill = if response.is_pointer_button_down_on() {
+        press
+    } else if selected && response.hovered() {
+        hover
+    } else {
+        fill
+    };
+    if selected || response.hovered() {
+        ui.painter().rect(
+            rect,
+            7.0,
+            fill,
+            if selected {
+                Stroke::new(1.0, palette.selected_border)
+            } else {
+                Stroke::NONE
+            },
+            StrokeKind::Inside,
+        );
+    }
+    fill
+}
+
+pub(super) fn rail_item(
+    ui: &mut Ui,
+    palette: &Palette,
+    label: &str,
+    bytes: Option<&'static [u8]>,
+    selected: bool,
+) -> egui::Response {
+    let ink = if ui.visuals().dark_mode {
+        rgb(0xe8e9eb)
+    } else {
+        rgb(0x141a20)
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), egui::Sense::click());
+    let fill = rail_background(ui, palette, &response, selected);
+    let painter = ui.painter().with_clip_rect(rect);
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 15.5, rect.center().y),
+        Vec2::splat(15.0),
+    );
+    if let Some(bytes) = bytes {
+        let (icon_texture, icon, tint) = if selected {
+            let scale = ui.ctx().pixels_per_point();
+            let pixels = (icon.width() * scale).round().max(1.0) as u32;
+            let min = (icon.min.to_vec2() * scale).round() / scale;
+            (
+                selected_rail_icon(ui.ctx(), bytes, palette.icon_accent, fill, pixels),
+                egui::Rect::from_min_size(min.to_pos2(), Vec2::splat(pixels as f32 / scale)),
+                Color32::WHITE,
+            )
+        } else {
+            (texture(ui.ctx(), bytes), icon, ink)
+        };
+        painter.image(
+            icon_texture.id(),
+            icon,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            tint,
+        );
+    } else {
+        paint_gear(
+            ui,
+            icon.center(),
+            if selected { palette.icon_accent } else { ink },
+        );
+    }
+    let galley = painter.layout_no_wrap(
+        label.into(),
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+        ink,
+    );
+    let pos = egui::pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0);
+    painter.galley(pos, galley, ink);
+    button_focus(ui, &response, 7);
+    response
+}
+
+pub fn rail(ui: &mut Ui, palette: &Palette, active: Tool) -> (Option<Tool>, egui::Response, bool) {
     let mut clicked = None;
     let regular = egui::FontFamily::Proportional;
     let emphasized = egui::FontFamily::Name("ui-bold".into());
@@ -1312,78 +1430,7 @@ pub fn rail(ui: &mut Ui, palette: &Palette, active: Tool) -> (Option<Tool>, egui
                         ui.add_space(3.0);
                     }
                     let selected = tool == active;
-                    let (rect, response) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 32.0),
-                        egui::Sense::click(),
-                    );
-                    let fill = if selected {
-                        palette.selected
-                    } else {
-                        palette.rail_hover
-                    };
-                    let (hover, press) = button_feedback(fill, palette.rail_hover, false);
-                    let fill = if response.is_pointer_button_down_on() {
-                        press
-                    } else if selected && response.hovered() {
-                        hover
-                    } else {
-                        fill
-                    };
-                    if selected || response.hovered() {
-                        ui.painter().rect(
-                            rect,
-                            7.0,
-                            fill,
-                            if selected {
-                                Stroke::new(1.0, palette.selected_border)
-                            } else {
-                                Stroke::NONE
-                            },
-                            StrokeKind::Inside,
-                        );
-                    }
-                    let painter = ui.painter().with_clip_rect(rect);
-                    let icon = egui::Rect::from_center_size(
-                        egui::pos2(rect.left() + 15.5, rect.center().y),
-                        Vec2::splat(15.0),
-                    );
-                    let (icon_texture, icon, tint) = if selected {
-                        let scale = ui.ctx().pixels_per_point();
-                        let pixels = (icon.width() * scale).round().max(1.0) as u32;
-                        let min = (icon.min.to_vec2() * scale).round() / scale;
-                        (
-                            selected_rail_icon(
-                                ui.ctx(),
-                                tool.icon(),
-                                palette.icon_accent,
-                                fill,
-                                pixels,
-                            ),
-                            egui::Rect::from_min_size(
-                                min.to_pos2(),
-                                Vec2::splat(pixels as f32 / scale),
-                            ),
-                            Color32::WHITE,
-                        )
-                    } else {
-                        (texture(ui.ctx(), tool.icon()), icon, ink)
-                    };
-                    painter.image(
-                        icon_texture.id(),
-                        icon,
-                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                        tint,
-                    );
-                    let galley = painter.layout_no_wrap(
-                        tool.label().into(),
-                        egui::FontId::new(13.0, regular.clone()),
-                        ink,
-                    );
-                    let pos =
-                        egui::pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0);
-                    painter.galley(pos, galley, ink);
-                    button_focus(ui, &response, 7);
-                    if response.clicked() {
+                    if rail_item(ui, palette, tool.label(), Some(tool.icon()), selected).clicked() {
                         clicked = Some(tool);
                     }
                 }
@@ -1395,11 +1442,27 @@ pub fn rail(ui: &mut Ui, palette: &Palette, active: Tool) -> (Option<Tool>, egui
     ui.painter().text(
         egui::pos2(ui.max_rect().left() + 8.0, footer_bottom - 8.25),
         egui::Align2::LEFT_CENTER,
-        tr("Files are processed locally", "文件在本机处理"),
+        if footer.width() < 180. {
+            tr("Processed locally", "文件在本机处理")
+        } else {
+            tr("Files are processed locally", "文件在本机处理")
+        },
         egui::FontId::new(11.0, regular),
         muted,
     );
-    (clicked, brand)
+    let center = egui::pos2(footer.right() - 13., footer_bottom - 9.);
+    let gear = ui
+        .interact(
+            egui::Rect::from_center_size(center, Vec2::splat(26.)),
+            ui.id().with("settings"),
+            egui::Sense::click(),
+        )
+        .on_hover_text(tr("Settings", "设置"));
+    if gear.hovered() || gear.has_focus() {
+        ui.painter().rect_filled(gear.rect, 5, palette.rail_hover);
+    }
+    paint_gear(ui, center, ink);
+    (clicked, brand, gear.clicked())
 }
 
 pub fn welcome(ui: &mut Ui, palette: &Palette, show_drop_frame: bool) -> (bool, Option<Tool>) {
@@ -1631,6 +1694,43 @@ pub fn tool_intro(ui: &mut Ui, tool: Tool) {
     ui.add_space(16.0);
 }
 
+pub(super) fn picture_choice(ui: &mut Ui, height: f32) -> bool {
+    let palette = Palette::new(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    ui.painter().rect_filled(rect, 7., palette.panel);
+    dashed_border(ui, rect, palette.rule);
+    let label = tr("Choose an image or drop it here", "选择图片或拖到此处");
+    let title = ui
+        .painter()
+        .layout_no_wrap(label.into(), action_font(ui, true), palette.accent);
+    let start = rect.center() - egui::vec2((title.size().x + 22.) / 2., 9.);
+    ui.painter().image(
+        texture(ui.ctx(), toolbar_icon!("upload")).id(),
+        egui::Rect::from_center_size(start + egui::vec2(8., 0.), Vec2::splat(16.)),
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+        palette.accent,
+    );
+    ui.painter().galley(
+        start + egui::vec2(22., -title.size().y / 2.),
+        title,
+        palette.accent,
+    );
+    ui.painter().text(
+        rect.center() + egui::vec2(0., 10.),
+        egui::Align2::CENTER_CENTER,
+        "PNG · JPG",
+        egui::FontId::proportional(11.),
+        palette.secondary_label,
+    );
+    button_focus(ui, &response, 7);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
 pub fn file_choice(ui: &mut Ui, label: &str, kind: &str) -> bool {
     let palette = Palette::new(ui.ctx());
     let (rect, response) =
@@ -1666,7 +1766,7 @@ pub fn file_choice(ui: &mut Ui, label: &str, kind: &str) -> bool {
     clicked
 }
 
-fn form_title(text: &str) -> RichText {
+pub(super) fn form_title(text: &str) -> RichText {
     RichText::new(text)
         .size(14.0)
         .family(egui::FontFamily::Name("ui-bold".into()))

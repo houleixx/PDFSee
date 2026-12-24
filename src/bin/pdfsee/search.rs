@@ -27,7 +27,51 @@ impl Search {
         self.focus = true;
     }
 
-    pub fn show(
+    pub fn show_floating(
+        &mut self,
+        context: &egui::Context,
+        document: &Document<'_>,
+        cache: &ocr::Cache,
+        page: u16,
+        enabled: bool,
+    ) -> Option<u16> {
+        if enabled && context.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            *self = Self::default();
+            return None;
+        }
+        // An Area leaves the page viewport (and therefore fit zoom) unchanged.
+        let viewport = context.available_rect();
+        let palette = workspace::Palette::new(context);
+        let width = (viewport.width() - 24.).clamp(142., 502.);
+        egui::Area::new(egui::Id::new("document-search"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(viewport.right_top() + egui::vec2(-12., 8.))
+            .default_size(egui::vec2(width, 46.))
+            .constrain_to(viewport)
+            .show(context, |ui| {
+                palette
+                    .frame(palette.paper, 10, 8)
+                    .stroke(egui::Stroke::new(1., palette.rule))
+                    .corner_radius(10)
+                    .shadow(egui::Shadow {
+                        offset: [0, 3],
+                        blur: 12,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(35),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(width - 22.);
+                        ui.add_enabled_ui(enabled, |ui| self.show(ui, document, cache, page))
+                            .inner
+                    })
+                    .inner
+            })
+            .inner
+    }
+
+    fn show(
         &mut self,
         ui: &mut egui::Ui,
         document: &Document<'_>,
@@ -43,7 +87,7 @@ impl Search {
         let width = if stacked {
             available - 62.
         } else if inline_status {
-            (available - 320.).min(320.)
+            (available - 282.).min(320.)
         } else {
             available - 170.
         };
@@ -283,9 +327,9 @@ impl Search {
         let active = self.current_hit(page);
         for (index, hit) in self.hits.iter().enumerate() {
             let color = if active == Some(index) {
-                egui::Color32::from_rgba_unmultiplied(255, 133, 0, 175)
+                egui::Color32::from_rgba_unmultiplied(246, 139, 14, 110)
             } else {
-                egui::Color32::from_rgba_unmultiplied(255, 186, 39, 100)
+                egui::Color32::from_rgba_unmultiplied(255, 203, 45, 68)
             };
             super::selection::paint_rectangles(ui, view, hit, color);
         }
@@ -344,6 +388,102 @@ mod tests {
                     })
                 });
             });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn floating_find_does_not_resize_the_reader_or_capture_escape_after_closing() {
+        use pdfium_render::prelude::*;
+        let engine = crate::pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("find.pdf");
+        let mut pdf = engine.create_new_pdf().unwrap();
+        let font = pdf.fonts_mut().helvetica();
+        pdf.pages_mut()
+            .create_page_at_end(PdfPagePaperSize::a4())
+            .unwrap()
+            .objects_mut()
+            .create_text_object(
+                PdfPoints::new(30.),
+                PdfPoints::new(760.),
+                "Coastal Atlas and Coastal Guide",
+                font,
+                PdfPoints::new(16.),
+            )
+            .unwrap();
+        pdf.save_to_file(&path).unwrap();
+        let doc = Document::open(engine, &path, None).unwrap();
+        let hits = doc.search_hits(0, "Coastal").unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0][0][1].0 < hits[1][0][0].0);
+        for (width, theme) in [
+            (640., egui::Theme::Light),
+            (390., egui::Theme::Dark),
+            (230., egui::Theme::Light),
+        ] {
+            let ctx = egui::Context::default();
+            crate::localization::install_fonts(&ctx);
+            workspace::install_styles(&ctx);
+            ctx.set_theme(theme);
+            let mut search = Search::default();
+            let draw = |search: &mut Search, events| {
+                let mut rect = egui::Rect::NOTHING;
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width + 160., 580.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::TopBottomPanel::top("tools")
+                            .exact_height(40.)
+                            .show(ctx, |_| {});
+                        egui::SidePanel::left("navigation")
+                            .exact_width(160.)
+                            .show(ctx, |_| {});
+                        let before = ctx.available_rect();
+                        if search.visible {
+                            search.show_floating(ctx, &doc, &ocr::Cache::default(), 0, true);
+                        }
+                        assert_eq!(ctx.available_rect(), before);
+                        rect = egui::CentralPanel::default()
+                            .show(ctx, |ui| ui.max_rect())
+                            .inner;
+                    },
+                );
+                (rect, out)
+            };
+            let (initial, _) = draw(&mut search, vec![]);
+            search.open();
+            draw(&mut search, vec![]);
+            search.input = "Coastal".into();
+            search.start();
+            let (during, _) = draw(&mut search, vec![]);
+            assert_eq!(initial, during);
+            assert!(search.has_matches());
+            let overlay = ctx
+                .memory(|m| m.area_rect(egui::Id::new("document-search")))
+                .expect("floating search frame");
+            assert!(
+                initial.expand(1.).contains_rect(overlay),
+                "{initial:?} {overlay:?}"
+            );
+            let (after, _) = draw(
+                &mut search,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert_eq!(initial, after);
+            assert!(!search.visible && !search.has_matches());
         }
     }
 

@@ -40,16 +40,20 @@ pub struct About {
 
 impl About {
     pub fn new(context: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
-        let mut about = Self {
+        let mut about = Self::idle(storage);
+        about.start(context);
+        about
+    }
+
+    pub fn idle(storage: Option<&dyn eframe::Storage>) -> Self {
+        Self {
             visible: false,
             ignored: storage
                 .and_then(|storage| storage.get_string(IGNORE_KEY))
                 .and_then(|saved| Version::parse(&saved).ok()),
             check: Check::Idle,
             download_error: None,
-        };
-        about.start(context);
-        about
+        }
     }
 
     pub fn save(&self, storage: &mut dyn eframe::Storage) {
@@ -86,12 +90,12 @@ impl About {
         }
     }
 
-    pub fn show(&mut self, context: &egui::Context) -> Option<Package> {
+    fn poll(&mut self, notify: bool) {
         if let Check::Pending(result) = &self.check {
             match result.try_recv() {
                 Ok(result) => {
                     if let Ok(Release::Available { version, .. }) = &result {
-                        self.visible |= self.ignored.as_ref() != Some(version);
+                        self.visible |= notify && self.ignored.as_ref() != Some(version);
                     }
                     self.check = Check::Done(result);
                 }
@@ -101,6 +105,78 @@ impl About {
                 Err(TryRecvError::Empty) => {}
             }
         }
+    }
+
+    pub(super) fn settings_panel(&mut self, ui: &mut egui::Ui) -> bool {
+        self.poll(false);
+        let palette = workspace::Palette::new(ui.ctx());
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            ui.add(workspace::image(ui.ctx(), workspace::LOGO, 54.));
+            ui.add_space(6.);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("PDFSee").size(23.).strong());
+                ui.colored_label(
+                    palette.secondary_label,
+                    format!("{} {VERSION}", tr("Version", "版本")),
+                );
+            });
+        });
+        ui.add_space(8.);
+        ui.separator();
+        let mut open = false;
+        ui.horizontal(|ui| {
+            ui.set_height(workspace::DIALOG_BUTTON_HEIGHT);
+            ui.label(tr("Software updates", "软件更新"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if matches!(self.check, Check::Done(Ok(Release::Available { .. }))) {
+                    open = workspace::dialog_button(ui, tr("View update", "查看更新"), true, true)
+                        .clicked();
+                } else if workspace::dialog_button(
+                    ui,
+                    tr("Check for updates", "检查更新"),
+                    false,
+                    !matches!(self.check, Check::Pending(_)),
+                )
+                .clicked()
+                {
+                    self.download_error = None;
+                    self.start(ui.ctx());
+                }
+            });
+        });
+        match &self.check {
+            Check::Idle => {
+                ui.colored_label(
+                    palette.secondary_label,
+                    tr(
+                        "Check for a newer version of PDFSee.",
+                        "检查是否有新版 PDFSee 可用。",
+                    ),
+                );
+            }
+            Check::Done(Ok(Release::Available { version, .. })) => {
+                ui.colored_label(
+                    palette.accent,
+                    format!("{} {version}", tr("New version available", "发现新版本")),
+                );
+            }
+            _ => show_check_status(ui, &self.check),
+        }
+        ui.add_space(6.);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.visuals_mut().hyperlink_color = palette.accent;
+            ui.hyperlink_to(tr("Website", "官网首页"), WEBSITE);
+            ui.add_space(10.);
+            ui.hyperlink_to(tr("Feedback", "问题反馈"), FEEDBACK_URL);
+        });
+        self.visible |= open;
+        open
+    }
+
+    pub fn show(&mut self, context: &egui::Context) -> Option<Package> {
+        self.poll(true);
         if !self.visible {
             return None;
         }

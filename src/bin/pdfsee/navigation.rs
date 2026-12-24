@@ -5,12 +5,13 @@ use super::pdf::{Bookmark, Document};
 use super::workspace::Palette;
 use eframe::egui;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
 pub enum Action {
     Jump(u16),
+    Bookmark(u16),
     Move(PageMove),
     Delete(u16),
     ChooseFiles { gap: u16 },
@@ -225,6 +226,7 @@ pub struct Navigation {
     pub visible: bool,
     show_bookmarks: bool,
     bookmarks: Option<Vec<Bookmark>>,
+    collapsed: BTreeSet<usize>,
     thumbnails: BTreeMap<usize, Option<egui::TextureHandle>>,
     layout: ThumbnailLayout,
     visible_thumbnails: std::ops::Range<usize>,
@@ -237,6 +239,7 @@ impl Default for Navigation {
             visible: true,
             show_bookmarks: false,
             bookmarks: None,
+            collapsed: BTreeSet::new(),
             thumbnails: BTreeMap::new(),
             layout: ThumbnailLayout::default(),
             visible_thumbnails: 0..0,
@@ -248,6 +251,7 @@ impl Default for Navigation {
 impl Navigation {
     pub fn clear_cache(&mut self) {
         self.bookmarks = None;
+        self.collapsed.clear();
         self.thumbnails.clear();
         self.layout.offsets.clear();
         self.visible_thumbnails = 0..0;
@@ -287,7 +291,8 @@ impl Navigation {
         );
         ui.add_space(12.0 - ui.spacing().item_spacing.y);
         if self.show_bookmarks {
-            self.show_bookmarks(ui, document, page).map(Action::Jump)
+            self.show_bookmarks(ui, document, page)
+                .map(Action::Bookmark)
         } else {
             self.show_thumbnails(ui, pages, page, orientation)
         }
@@ -300,32 +305,125 @@ impl Navigation {
         page: u16,
     ) -> Option<u16> {
         let bookmarks = self.bookmarks.get_or_insert_with(|| document.bookmarks());
-        Self::show_bookmark_list(ui, bookmarks, page)
+        Self::show_bookmark_list(ui, bookmarks, page, &mut self.collapsed)
     }
 
-    fn show_bookmark_list(ui: &mut egui::Ui, bookmarks: &[Bookmark], page: u16) -> Option<u16> {
+    fn show_bookmark_list(
+        ui: &mut egui::Ui,
+        bookmarks: &[Bookmark],
+        page: u16,
+        collapsed: &mut BTreeSet<usize>,
+    ) -> Option<u16> {
         if bookmarks.is_empty() {
             ui.label(tr("No bookmarks", "没有书签"));
             return None;
         }
+        let palette = Palette::new(ui.ctx());
         let mut destination = None;
         egui::ScrollArea::vertical()
             .id_salt("bookmarks")
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                for bookmark in bookmarks {
-                    ui.horizontal(|ui| {
-                        ui.add_space(bookmark.depth.min(8) as f32 * 9.0);
-                        if ui
-                            .add_enabled_ui(bookmark.page.is_some(), |ui| {
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                ui.selectable_label(bookmark.page == Some(page), &bookmark.title)
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            destination = bookmark.page;
+                ui.spacing_mut().item_spacing.y = 3.;
+                let mut hidden_below = None;
+                for (index, bookmark) in bookmarks.iter().enumerate() {
+                    if hidden_below.is_some_and(|depth| bookmark.depth > depth) {
+                        continue;
+                    }
+                    hidden_below = None;
+                    let parent = bookmarks
+                        .get(index + 1)
+                        .is_some_and(|next| next.depth > bookmark.depth);
+                    let folded = collapsed.contains(&index);
+                    if parent && folded {
+                        hidden_below = Some(bookmark.depth);
+                    }
+                    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 32.));
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let selected = bookmark.page == Some(page);
+                    let active = parent || bookmark.page.is_some();
+                    let id = ui.make_persistent_id(("bookmark", index));
+                    let row = ui.interact(
+                        rect,
+                        id,
+                        if active {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        },
+                    );
+                    if active {
+                        super::workspace::rail_background(ui, &palette, &row, selected);
+                        super::workspace::button_focus(ui, &row, 7);
+                    }
+                    let painter = ui.painter().with_clip_rect(rect);
+                    let muted = if selected {
+                        palette.accent
+                    } else {
+                        palette.secondary_label
+                    };
+                    let indent =
+                        (bookmark.depth.min(8) as f32 * 10.).min((rect.width() - 96.).max(12.));
+                    let anchor = rect.left_center() + egui::vec2(13. + indent, 0.);
+                    if parent {
+                        let points = if folded {
+                            [(-2., -4.), (2., 0.), (-2., 4.)]
+                        } else {
+                            [(-4., -2.), (0., 2.), (4., -2.)]
+                        };
+                        painter.add(egui::Shape::line(
+                            points.map(|(x, y)| anchor + egui::vec2(x, y)).to_vec(),
+                            egui::Stroke::new(1.5, muted),
+                        ));
+                    }
+                    let mut end = rect.right() - 8.;
+                    if let Some(target) = bookmark.page {
+                        let number = painter.text(
+                            egui::pos2(end, anchor.y),
+                            egui::Align2::RIGHT_CENTER,
+                            u32::from(target) + 1,
+                            egui::FontId::proportional(11.5),
+                            muted,
+                        );
+                        end = number.left() - 7.;
+                    }
+                    let start = anchor.x + 10.;
+                    let color = if selected {
+                        palette.accent
+                    } else if active {
+                        palette.label
+                    } else {
+                        palette.secondary_label
+                    };
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        bookmark.title.replace(['\n', '\r'], " "),
+                        egui::FontId::proportional(13.),
+                        color,
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width((end - start).max(1.));
+                    let text = painter.layout_job(job);
+                    if text.elided {
+                        row.clone().on_hover_text(&bookmark.title);
+                    }
+                    painter.galley(
+                        egui::pos2(start, anchor.y - text.size().y * 0.5),
+                        text,
+                        color,
+                    );
+                    let disclosure = parent
+                        && (bookmark.page.is_none()
+                            || row.interact_pointer_pos().is_some_and(|p| p.x < start));
+                    let toggle = row.clicked() && disclosure;
+                    if toggle {
+                        if !collapsed.remove(&index) {
+                            collapsed.insert(index);
                         }
-                    });
+                        ui.ctx().request_repaint();
+                    } else if row.clicked() {
+                        destination = bookmark.page;
+                    }
                 }
             });
         destination
@@ -690,6 +788,96 @@ mod tests {
     }
 
     #[test]
+    fn contents_row_highlights_full_width_and_disclosure_does_not_jump() {
+        let entries = [
+            Bookmark {
+                title: "Chapter".into(),
+                depth: 0,
+                page: Some(1),
+            },
+            Bookmark {
+                title: "Topic".into(),
+                depth: 1,
+                page: Some(2),
+            },
+        ];
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(theme);
+            let mut collapsed = BTreeSet::new();
+            let mut draw = |click: Option<egui::Pos2>| {
+                let mut result = None;
+                let mut events = vec![];
+                if let Some(pos) = click {
+                    events.push(egui::Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        events.push(egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Default::default(),
+                        });
+                    }
+                }
+                let frame = ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(160., 240.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            result =
+                                Navigation::show_bookmark_list(ui, &entries, 2, &mut collapsed);
+                        });
+                    },
+                );
+                (result, frame.shapes)
+            };
+            draw(None);
+            let (_, shapes) = draw(None);
+            let title_x = |title: &str| {
+                shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == title => Some(t.pos.x),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(title_x("Topic") - title_x("Chapter"), 10.);
+            let border = Palette::new(&ctx).selected_border;
+            let rect = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.stroke.color == border => Some(r.rect),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(rect.size(), egui::vec2(144., 32.));
+            assert_eq!(
+                draw(Some(rect.right_center() - egui::vec2(5., 0.))).0,
+                Some(2)
+            );
+            let arrow = rect.left_center() + egui::vec2(13., -35.);
+            assert_eq!(draw(Some(arrow)).0, None);
+            assert!(!draw(None)
+                .1
+                .iter()
+                .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Topic")));
+            assert_eq!(draw(Some(arrow)).0, None);
+            assert!(draw(None)
+                .1
+                .iter()
+                .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Topic")));
+            assert_eq!(draw(Some(arrow + egui::vec2(20., 0.))).0, Some(1));
+        }
+    }
+
+    #[test]
     fn long_bookmark_keeps_the_reader_next_to_the_sidebar() {
         let context = egui::Context::default();
         let bookmarks = [Bookmark {
@@ -716,7 +904,7 @@ mod tests {
                     320.0,
                 )
                 .show(context, palette.frame(palette.panel, 8, 6), |ui| {
-                    Navigation::show_bookmark_list(ui, &bookmarks, 194);
+                    Navigation::show_bookmark_list(ui, &bookmarks, 194, &mut BTreeSet::new());
                 });
                 sidebar_edge = context.available_rect().left();
             },

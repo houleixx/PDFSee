@@ -93,6 +93,7 @@ impl<'a> Task<'a> {
                 adjacent_pages: HashMap::new(),
                 screen_pages: HashMap::new(),
                 nearby_pages: 0..0,
+                pending_bookmark: None,
                 renderer,
                 full_render_failed: false,
                 last_scroll_time: f64::NEG_INFINITY,

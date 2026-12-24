@@ -335,6 +335,33 @@ fn cjk(character: char) -> bool {
 }
 
 impl Word {
+    fn advance(ch: char) -> i64 {
+        if ch.is_ascii() {
+            1
+        } else {
+            2
+        }
+    }
+
+    // OCR can return a single box for an entire line. Use byte offsets
+    // in the same case-folded string that match_indices searched.
+    fn match_rect(&self, text: &str, start: usize, end: usize) -> SearchRect {
+        if start == 0 && end == text.len() {
+            return self.rect;
+        }
+        let [(left, top), (right, bottom)] = self.rect;
+        let width = |s: &str| s.chars().map(Self::advance).sum::<i64>();
+        let total = width(text);
+        let edge =
+            |offset: i64| left + ((offset * i64::from(right - left) + total / 2) / total) as i32;
+        let before = width(&text[..start]);
+        let x = edge(before).min(right - 1);
+        [
+            (x, top),
+            (edge(before + width(&text[start..end])).max(x + 1), bottom),
+        ]
+    }
+
     // A single OCR box can cover an unspaced Chinese line. Estimate the
     // endpoint glyphs using half-width Latin and full-width CJK advances.
     fn selected_part(&self, start: Option<i32>, end: Option<i32>) -> (&str, SearchRect) {
@@ -342,7 +369,7 @@ impl Word {
         if (start.is_none() && end.is_none()) || !self.text.chars().any(cjk) {
             return (&self.text, self.rect);
         }
-        let advance = |ch: char| if ch.is_ascii() { 1_i64 } else { 2 };
+        let advance = Self::advance;
         let total: i64 = self.text.chars().map(advance).sum();
         let edge =
             |offset: i64| left + ((offset * i64::from(right - left) + total / 2) / total) as i32;
@@ -473,7 +500,13 @@ impl TextPage {
                     .zip(&positions)
                     .filter(|(_, word)| word.start < end && start < word.end)
                     .take(remaining)
-                    .map(|(word, _)| word.rect)
+                    .map(|(word, span)| {
+                        word.match_rect(
+                            &text[span.clone()],
+                            start.saturating_sub(span.start),
+                            end.min(span.end) - span.start,
+                        )
+                    })
                     .collect();
                 if !rectangles.is_empty() {
                     remaining -= rectangles.len();
@@ -505,6 +538,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_marks_only_the_matching_characters_in_a_line_box() {
+        let page = TextPage {
+            words: vec![Word {
+                text: "百姓网搜索通服务协议".into(),
+                rect: [(10, 10), (210, 30)],
+                line: [0; 3],
+            }],
+        };
+        assert_eq!(page.find("百姓网"), vec![vec![[(10, 10), (70, 30)]]]);
+        assert_eq!(page.find("搜索通"), vec![vec![[(70, 10), (130, 30)]]]);
+        assert_eq!(page.find("协议"), vec![vec![[(170, 10), (210, 30)]]]);
+        let mixed = TextPage {
+            words: vec![Word {
+                text: "PDF百姓网PDF百姓网".into(),
+                rect: [(0, 0), (180, 20)],
+                line: [0; 3],
+            }],
+        };
+        assert_eq!(
+            mixed.find("百姓网"),
+            vec![vec![[(30, 0), (90, 20)]], vec![[(120, 0), (180, 20)]]]
+        );
+        assert_eq!(
+            mixed.find("pdf百"),
+            vec![vec![[(0, 0), (50, 20)]], vec![[(90, 0), (140, 20)]]]
+        );
+    }
+
+    #[test]
     fn chinese_line_box_can_be_selected_in_either_direction() {
         let page = TextPage {
             words: vec![Word {
@@ -531,8 +593,8 @@ mod tests {
         assert_eq!(selected.text, "跨平台识别\nPDFSee");
         assert_eq!(selected.rectangles.len(), 3);
         assert_eq!(
-            page.find("平台识").iter().map(Vec::len).collect::<Vec<_>>(),
-            [2]
+            page.find("平台识"),
+            vec![vec![[(22, 20), (43, 36)], [(44, 20), (61, 36)]]]
         );
         assert_eq!(page.find("pdfsee"), vec![vec![[(12, 40), (67, 56)]]]);
         assert!(page.select([(199, 118), (16, 23)]).is_none());

@@ -7,6 +7,7 @@ pub(super) enum Mode {
     Manual,
     Fixed,
     Ranges,
+    Bookmarks,
 }
 
 #[derive(Default)]
@@ -16,10 +17,14 @@ pub(super) struct Settings {
     pub size: String,
     pub range: String,
     pub ranges: String,
+    pub bookmarks: Option<Vec<pdf::Bookmark>>,
+    depth: usize,
+    merge_intro: bool,
     pub plan: Option<Result<Plan, String>>,
 }
 
 pub(super) struct Plan {
+    pub titles: Vec<String>,
     pub pages: Vec<usize>,
     pub ends: Vec<usize>,
     markers: Vec<bool>,
@@ -50,6 +55,7 @@ impl Settings {
     pub fn build(&self, count: u16) -> Result<Plan, String> {
         let n = usize::from(count);
         let parse = |input: &str| pdfsee::pages::parse(input, n);
+        let mut titles = Vec::new();
         let (pages, mut ends) = match self.mode {
             Mode::Manual => (
                 parse("")?,
@@ -66,6 +72,33 @@ impl Settings {
                 let pages = parse(&self.range)?;
                 let ends = (size..pages.len()).step_by(size).collect();
                 (pages, ends)
+            }
+            Mode::Bookmarks => {
+                let mut starts = std::collections::BTreeMap::new();
+                for bookmark in self
+                    .bookmarks
+                    .iter()
+                    .flatten()
+                    .filter(|b| b.depth == self.depth)
+                {
+                    if let Some(page) = bookmark.page.filter(|p| *p < count) {
+                        starts
+                            .entry(page as usize)
+                            .or_insert(bookmark.title.as_str());
+                    }
+                }
+                if starts.is_empty() {
+                    return Err(tr(
+                        "No usable bookmarks at this level.",
+                        "该层级没有可定位的书签。",
+                    )
+                    .into());
+                }
+                if !self.merge_intro {
+                    starts.entry(0).or_insert(tr("Preface", "前言"));
+                }
+                titles = starts.values().map(|title| title.to_string()).collect();
+                (parse("")?, starts.keys().skip(1).copied().collect())
             }
             Mode::Ranges => {
                 if self.ranges.split([',', '，']).any(|s| s.trim().is_empty()) {
@@ -119,6 +152,7 @@ impl Settings {
             start = end;
         }
         Ok(Plan {
+            titles,
             pages,
             ends,
             markers,
@@ -144,17 +178,30 @@ impl Settings {
     }
 
     pub fn reset_document(&mut self) {
+        self.bookmarks = None;
         self.cuts.clear();
         self.range.clear();
         self.ranges.clear();
         self.plan = None;
     }
 
-    pub fn toolbar(&mut self, ui: &mut egui::Ui, count: u16) {
+    pub fn toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        count: u16,
+        load_bookmarks: impl FnOnce() -> Vec<pdf::Bookmark>,
+    ) {
         let available = ui.available_width();
         let short = available < 800.;
         let choices = [
-            (Mode::Manual, tr("Manual", "手动拆分")),
+            (
+                Mode::Manual,
+                if short {
+                    tr("Manual", "手动")
+                } else {
+                    tr("Manual", "手动拆分")
+                },
+            ),
             (
                 Mode::Fixed,
                 if short {
@@ -163,7 +210,8 @@ impl Settings {
                     tr("Every N pages", "按页数")
                 },
             ),
-            (Mode::Ranges, tr("By range", "按范围")),
+            (Mode::Ranges, tr("Range", "按范围")),
+            (Mode::Bookmarks, tr("Bookmarks", "按书签")),
         ];
         let font = egui::FontId::new(13., workspace::action_font(ui, false).family);
         let min_tabs = choices
@@ -176,9 +224,13 @@ impl Settings {
                     + 10.
             })
             .fold(0., f32::max)
-            * 3.;
+            * choices.len() as f32;
         let gap = ui.spacing().item_spacing.x;
-        let size_label = tr("Pages per file", "每份页数");
+        let size_label = if short {
+            tr("Pages", "每份")
+        } else {
+            tr("Pages per file", "每份页数")
+        };
         let label_width = ui
             .painter()
             .layout_no_wrap(
@@ -208,6 +260,13 @@ impl Settings {
             Mode::Manual => 124.,
             Mode::Fixed => (fields - width).clamp(min_fields, fixed + 142.),
             Mode::Ranges => 190.,
+            Mode::Bookmarks => {
+                if crate::localization::chinese_ui() {
+                    184.
+                } else {
+                    208.
+                }
+            }
         };
         ui.allocate_ui_with_layout(
             egui::vec2(width.min(ui.max_rect().width()), 28.),
@@ -242,6 +301,49 @@ impl Settings {
                             tr("All pages", "全部页码"),
                         ));
                     }
+                    Mode::Bookmarks => {
+                        // Read on the selection frame so the preview never shows a temporary empty plan.
+                        if self.bookmarks.is_none() {
+                            self.bookmarks = Some(load_bookmarks());
+                            changed = true;
+                        }
+                        let old = self.depth;
+                        let label = |level: usize| {
+                            [
+                                tr("Level 1", "一级书签"),
+                                tr("Level 2", "二级书签"),
+                                tr("Level 3", "三级书签"),
+                            ][level]
+                        };
+                        workspace::field_combo(
+                            ui,
+                            "bookmark-depth",
+                            98.,
+                            label(self.depth),
+                            |ui| {
+                                for level in 0..3 {
+                                    workspace::field_option(
+                                        ui,
+                                        &mut self.depth,
+                                        level,
+                                        label(level),
+                                    );
+                                }
+                            },
+                            false,
+                        );
+                        changed |= old != self.depth;
+                        changed |= workspace::form_checkbox(
+                            ui,
+                            &mut self.merge_intro,
+                            tr("Join intro", "合并前言"),
+                        )
+                        .on_hover_text(tr(
+                            "Include pages before the first bookmark in the first chapter.",
+                            "将首个书签之前的页面并入第一章，取消勾选则单独导出。",
+                        ))
+                        .changed();
+                    }
                     Mode::Ranges => {
                         range_field = Some(field(ui, &mut self.ranges, 182., "1-3, 5"));
                     }
@@ -263,7 +365,7 @@ impl Settings {
             }
         } else if let Some(range) = range_field {
             let hint = match self.mode {
-                Mode::Manual => return,
+                Mode::Manual | Mode::Bookmarks => return,
                 Mode::Fixed => tr(
                     "Enter pages such as 1-3, 5. Leave blank for all pages.",
                     "可填页码，如 1-3, 5。留空拆分全部页面。",
@@ -387,6 +489,11 @@ impl Settings {
         } else {
             format!("{count} pages · {files} PDFs")
         };
+        if self.mode == Mode::Bookmarks {
+            if let Some(Err(reason)) = &self.plan {
+                return footer.export(ui, reason, Tool::Split, false);
+            }
+        }
         let enabled = files > 0 && (self.mode != Mode::Manual || files > 1);
         footer.export(ui, &status, Tool::Split, enabled)
     }
@@ -435,6 +542,60 @@ mod tests {
     }
 
     #[test]
+    fn switching_split_modes_keeps_preview_at_same_height() {
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        workspace::install_styles(&ctx);
+        let mut settings = Settings::new();
+        for width in [755., 960.] {
+            let mut baseline = None;
+            for mode in [
+                Mode::Manual,
+                Mode::Fixed,
+                Mode::Ranges,
+                Mode::Bookmarks,
+                Mode::Manual,
+            ] {
+                settings.mode = mode;
+                settings.plan = None;
+                let frame = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 500.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.spacing_mut().interact_size.y = 28.;
+                            ui.spacing_mut().item_spacing = egui::vec2(6., 5.);
+                            let row = ui.horizontal_wrapped(|ui| {
+                                settings.toolbar(ui, 8, || {
+                                    vec![pdf::Bookmark {
+                                        title: "Chapter".into(),
+                                        depth: 0,
+                                        page: Some(2),
+                                    }]
+                                });
+                                workspace::ThumbnailZoom::default().toolbar_end(ui, true);
+                            });
+                            assert_eq!(row.response.rect.height(), 28.);
+                            workspace::grid_toolbar_separator(ui);
+                            let top = ui.cursor().top();
+                            assert_eq!(*baseline.get_or_insert(top), top);
+                        });
+                    },
+                );
+                if mode == Mode::Bookmarks {
+                    assert!(settings.plan.as_ref().unwrap().is_ok());
+                    assert!(frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.rect.size()==egui::vec2(98.,28.))));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_size_keeps_layout_and_warning_outside_text() {
         let ctx = egui::Context::default();
         crate::localization::install_fonts(&ctx);
@@ -453,7 +614,7 @@ mod tests {
             let mut y = 0.;
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| settings.toolbar(ui, 5));
+                    ui.horizontal_wrapped(|ui| settings.toolbar(ui, 5, Vec::new));
                     y = ui.cursor().top();
                 });
             });
@@ -484,6 +645,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bookmark_parts_follow_page_order_and_preserve_intro() {
+        let mut s = Settings::new();
+        s.mode = Mode::Bookmarks;
+        assert!(s.build(8).is_err());
+        s.bookmarks = Some(
+            [
+                (0, Some(5), "C"),
+                (0, Some(2), "A"),
+                (0, Some(2), "B"),
+                (1, Some(3), "D"),
+                (0, None, "E"),
+            ]
+            .into_iter()
+            .map(|(depth, page, title)| pdf::Bookmark {
+                depth,
+                page,
+                title: title.into(),
+            })
+            .collect(),
+        );
+        let plan = s.build(8).unwrap();
+        assert_eq!(plan.ends, [2, 5, 8]);
+        assert_eq!(&plan.titles[1..], ["A", "C"]);
+        s.merge_intro = true;
+        assert_eq!(s.build(8).unwrap().ends, [5, 8]);
+        s.depth = 1;
+        assert_eq!(s.build(8).unwrap().titles, ["D"]);
     }
 
     #[test]

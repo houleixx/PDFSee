@@ -33,6 +33,10 @@ pub fn save(appearance: ThemePreference, storage: &mut dyn eframe::Storage) {
 
 pub fn apply(context: &egui::Context, appearance: ThemePreference) {
     context.set_theme(appearance);
+    apply_window(context, appearance);
+}
+
+pub fn apply_window(context: &egui::Context, appearance: ThemePreference) {
     context.send_viewport_cmd(egui::ViewportCommand::SetTheme(match appearance {
         ThemePreference::System => egui::SystemTheme::SystemDefault,
         ThemePreference::Light => egui::SystemTheme::Light,

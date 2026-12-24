@@ -350,6 +350,10 @@ impl<'engine> Document<'engine> {
         Ok(rgba_page(bitmap.as_image()?))
     }
 
+    pub fn signed(&self) -> bool {
+        !self.0.signatures().is_empty()
+    }
+
     pub fn bookmarks(&self) -> Vec<Bookmark> {
         let mut depths = std::collections::HashMap::new();
         self.0
@@ -364,6 +368,15 @@ impl<'engine> Document<'engine> {
                 let page = entry
                     .destination()
                     .and_then(|destination| destination.page_index().ok())
+                    .or_else(|| {
+                        entry
+                            .action()?
+                            .as_local_destination_action()?
+                            .destination()
+                            .ok()?
+                            .page_index()
+                            .ok()
+                    })
                     .and_then(|page| u16::try_from(page).ok())
                     .filter(|&page| page < self.page_count());
                 depths.insert(entry, depth);
@@ -508,6 +521,27 @@ impl<'engine> Document<'engine> {
 
     pub(super) fn reader_snapshot(&self) -> Result<Vec<u8>, PdfiumError> {
         self.0.save_to_bytes()
+    }
+
+    pub(super) fn watermark_snapshot(&self) -> Result<Vec<u8>, String> {
+        if !self
+            .0
+            .permissions()
+            .can_modify_document_content()
+            .map_err(message)?
+        {
+            return Err("This PDF does not allow this edit.".into());
+        }
+        self.0.save_to_bytes().map_err(message)
+    }
+
+    pub(super) fn apply_copy_plan(
+        &self,
+        plan: &super::watermark::CopyPlan,
+        pages: &[u16],
+        progress: &super::background::Progress,
+    ) -> Result<(), String> {
+        plan.apply(&self.0, pages, progress)
     }
 
     pub fn export_snapshot(&self) -> Result<Vec<u8>, String> {
@@ -739,6 +773,7 @@ pub enum Edit<'a> {
     Watermark {
         pages: &'a [u16],
         stamp: &'a super::watermark::Stamp,
+        seal: Option<&'a super::watermark::SealLayout>,
         angle: i16,
         tiled: bool,
     },
@@ -1184,11 +1219,16 @@ impl<'engine> Document<'engine> {
         if let Edit::Watermark {
             pages,
             stamp,
+            seal,
             angle,
             tiled,
         } = edit
         {
-            stamp.write(&staged, pages, angle, tiled).map_err(message)?;
+            if let Some(seal) = seal {
+                seal.write(&staged, pages, &super::background::Progress::default())?;
+            } else {
+                stamp.write(&staged, pages, angle, tiled).map_err(message)?;
+            }
             return Ok((Self(staged), undo));
         }
         if let Edit::DeletePage(page) = edit {

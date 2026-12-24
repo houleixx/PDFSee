@@ -62,6 +62,7 @@ pub struct Job {
     pub destination: Option<PathBuf>,
     pub title: &'static str,
     pub total: Option<usize>,
+    pub toast_since: Option<std::time::Instant>,
     progress: Arc<Progress>,
     thread: Option<JoinHandle<Result<(), String>>>,
 }
@@ -90,6 +91,7 @@ impl Job {
             title,
             destination,
             total,
+            toast_since: None,
             progress,
             thread: Some(thread),
         })

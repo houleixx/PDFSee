@@ -67,7 +67,7 @@ impl Language {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Preference {
     language: Language,
     env_override: Option<bool>,
@@ -96,6 +96,13 @@ impl Preference {
         storage.set_string(STORAGE_KEY, self.language.storage_value().into());
     }
 
+    pub fn current(&self) -> (Language, bool) {
+        match self.env_override {
+            Some(true) => (Language::SimplifiedChinese, true),
+            Some(false) => (Language::English, true),
+            None => (self.language, false),
+        }
+    }
     fn uses_chinese(&self) -> bool {
         self.env_override
             .unwrap_or_else(|| self.language.uses_chinese(self.system_chinese))

@@ -3,8 +3,11 @@ mod insert_pages;
 mod merge_workspace;
 mod opening;
 mod page_workspace;
+mod settings;
 mod split;
+mod windows;
 use file_picker::Dialog as FileDialog;
+pub(super) use windows::Desktop;
 mod text_edit;
 use super::text_box;
 mod presentation;
@@ -119,6 +122,7 @@ struct OpenDocument<'engine> {
     adjacent_pages: HashMap<u16, (RenderSize, Option<egui::TextureHandle>)>,
     screen_pages: HashMap<u16, reader_render::ScreenPage>,
     nearby_pages: std::ops::Range<usize>,
+    pending_bookmark: Option<(u16, std::ops::Range<usize>)>,
     renderer: Option<reader_render::Worker>,
     full_render_failed: bool,
     last_scroll_time: f64,
@@ -219,6 +223,7 @@ impl<'engine> OpenDocument<'engine> {
     }
 
     fn clear_page_caches(&mut self, pages_changed: bool) {
+        self.pending_bookmark = None;
         if pages_changed {
             self.page_sizes = self.document.reader_page_sizes();
             self.navigation.clear_cache();
@@ -269,7 +274,32 @@ impl<'engine> OpenDocument<'engine> {
         self.clear_page_caches(pages_changed);
     }
 
+    // Keep painting the current viewport until the new spread can be shown
+    // without white placeholders. Recalculate after zoom or window changes.
+    fn prepare_bookmark(&mut self, ctx: &egui::Context, stack: &PageStack, height: f32) {
+        let Some((target, _)) = self.pending_bookmark else {
+            return;
+        };
+        let top = stack
+            .offset(usize::from(target), 0.)
+            .min((stack.size.y - height).max(0.));
+        let pages = stack.visible(top, top + height);
+        if pages.clone().all(|i| self.has_bitmap(i as u16)) {
+            self.select_page(ctx, target);
+            self.scroll_to_page = true;
+            self.last_scroll_time = f64::NEG_INFINITY;
+        } else {
+            self.pending_bookmark = Some((target, pages));
+        }
+    }
+
+    fn has_bitmap(&self, page: u16) -> bool {
+        (page == self.page && self.texture.is_some())
+            || matches!(self.adjacent_pages.get(&page), Some((_, Some(_))))
+    }
+
     fn select_page(&mut self, context: &egui::Context, index: u16) {
+        self.pending_bookmark = None;
         if index == self.page {
             return;
         }
@@ -348,7 +378,25 @@ impl<'engine> OpenDocument<'engine> {
 
     fn poll_render(&mut self, context: &egui::Context) -> Option<String> {
         let (request, result) = self.renderer.as_ref()?.poll()?;
+        let pending = self
+            .pending_bookmark
+            .as_ref()
+            .is_some_and(|(_, pages)| pages.contains(&usize::from(request.page)));
+        if pending
+            && matches!(request.size, RenderSize::Full | RenderSize::Compact)
+            && !self.has_bitmap(request.page)
+        {
+            if let Err(error) = &result {
+                self.pending_bookmark = None;
+                context.request_repaint();
+                return Some(format!(
+                    "Could not render page {}: {error}",
+                    request.page + 1
+                ));
+            }
+        }
         if request.size != RenderSize::Thumbnail
+            && !pending
             && request.page != self.page
             && !self.nearby_pages.contains(&usize::from(request.page))
         {
@@ -373,13 +421,17 @@ impl<'engine> OpenDocument<'engine> {
                 }
                 Err(error) => {
                     self.full_render_failed = true;
-                    return Some(error);
+                    return Some(format!(
+                        "Could not render page {}: {error}",
+                        request.page + 1
+                    ));
                 }
             },
             size => {
                 let existing = self.adjacent_pages.get(&request.page);
-                if existing.is_none()
+                if existing.is_none_or(|(_, texture)| texture.is_none())
                     || (size == RenderSize::Full
+                        && result.is_ok()
                         && existing.is_some_and(|(size, _)| *size == RenderSize::Compact))
                 {
                     self.adjacent_pages
@@ -400,7 +452,33 @@ impl<'engine> OpenDocument<'engine> {
     ) -> Result<(), String> {
         let mut requests = Vec::new();
         let active = usize::from(self.page);
-        if visible.contains(&active) && self.texture.is_none() && !self.full_render_failed {
+        let scale = context.pixels_per_point();
+        let bitmap_size = |page: usize| {
+            let displayed = stack.rect(page, stack.size.x).size();
+            let pixels = self.orientation.displayed_size(displayed) * scale;
+            if page != active && pixels.x <= 480. && pixels.y <= 640. {
+                RenderSize::Compact
+            } else {
+                RenderSize::Full
+            }
+        };
+        let pending = self
+            .pending_bookmark
+            .as_ref()
+            .map_or(0..0, |(_, pages)| pages.clone());
+        for i in pending.clone() {
+            if !self.has_bitmap(i as u16) {
+                requests.push(RenderRequest {
+                    page: i as u16,
+                    size: bitmap_size(i),
+                });
+            }
+        }
+        if visible.contains(&active)
+            && !pending.contains(&active)
+            && self.texture.is_none()
+            && !self.full_render_failed
+        {
             requests.push(RenderRequest {
                 page: self.page,
                 size: RenderSize::Full,
@@ -412,19 +490,12 @@ impl<'engine> OpenDocument<'engine> {
         } else {
             [neighbors[1], neighbors[0]]
         };
-        let scale = context.pixels_per_point();
         let mut prefetch = Vec::new();
         for page in visible.clone().chain(neighbors.into_iter().flatten()) {
-            if page == active || page >= self.page_sizes.len() {
+            if page == active || pending.contains(&page) || page >= self.page_sizes.len() {
                 continue;
             }
-            let displayed = stack.rect(page, stack.size.x).size();
-            let pixels = self.orientation.displayed_size(displayed) * scale;
-            let size = if pixels.x <= 480.0 && pixels.y <= 640.0 {
-                RenderSize::Compact
-            } else {
-                RenderSize::Full
-            };
+            let size = bitmap_size(page);
             let page = page as u16;
             let cached = self.adjacent_pages.get(&page).map(|(size, _)| *size);
             if cached.is_none() || (size == RenderSize::Full && cached == Some(RenderSize::Compact))
@@ -603,6 +674,8 @@ pub(super) struct Reader<'engine> {
     cancel_picker: bool,
     pending_inputs: VecDeque<PathBuf>,
     presentation: presentation::Presentation,
+    pub(super) inbox: Option<crate::instance::Inbox>,
+    settings: Option<settings::Section>,
     language: Preference,
     #[cfg(target_os = "macos")]
     native_menu: Option<super::macos_open::Registration>,
@@ -622,6 +695,8 @@ pub(super) struct Reader<'engine> {
     highlight_color: highlight::Color,
     documents: Vec<OpenDocument<'engine>>,
     active: Option<usize>,
+    drag_tab: Option<PathBuf>,
+    detach: Option<(usize, egui::Pos2)>,
     tab_offset: f32,
     tab_layout: Option<(usize, f32, f32, f32)>,
     workspace: Tool,
@@ -653,6 +728,8 @@ pub(super) struct Reader<'engine> {
     merge_grid: merge_workspace::MergeGrid,
     close_request: Option<CloseRequest>,
     page_number_dialog: Option<PageNumberDialog>,
+    other_windows: bool,
+    window_paths: Arc<[PathBuf]>,
     allow_close: bool,
     error: Option<String>,
     error_notice: Option<String>,
@@ -666,8 +743,19 @@ impl<'engine> Reader<'engine> {
         storage: Option<&dyn eframe::Storage>,
         context: &egui::Context,
     ) -> Self {
-        let appearance = appearance::load(storage);
-        appearance::apply(context, appearance);
+        Self::create(engine, pending_inputs, storage, context, None)
+    }
+    fn create(
+        engine: Result<&'engine Arc<Pdfium>, &'engine str>,
+        pending_inputs: VecDeque<PathBuf>,
+        storage: Option<&dyn eframe::Storage>,
+        context: &egui::Context,
+        parent: Option<&Self>,
+    ) -> Self {
+        let appearance = parent.map_or_else(|| appearance::load(storage), |r| r.appearance);
+        if parent.is_none() {
+            appearance::apply(context, appearance);
+        }
         Self {
             engine,
             ocr_engine: ocr::Engine::find(),
@@ -680,7 +768,9 @@ impl<'engine> Reader<'engine> {
             cancel_picker: false,
             pending_inputs,
             presentation: presentation::Presentation::load(storage),
-            language: Preference::load(storage),
+            inbox: None,
+            settings: None,
+            language: parent.map_or_else(|| Preference::load(storage), |r| r.language.clone()),
             #[cfg(target_os = "macos")]
             native_menu: None,
             appearance,
@@ -690,7 +780,11 @@ impl<'engine> Reader<'engine> {
             caption: Default::default(),
             association: None,
             association_prompt: association::Prompt::new(context, storage),
-            about: super::updates::About::new(context, storage),
+            about: if parent.is_none() {
+                super::updates::About::new(context, storage)
+            } else {
+                super::updates::About::idle(storage)
+            },
             update_download: None,
             prepared_update: None,
             install_update_automatically: false,
@@ -699,6 +793,8 @@ impl<'engine> Reader<'engine> {
             highlight_color: highlight::Color::load(storage),
             documents: Vec::new(),
             active: None,
+            drag_tab: None,
+            detach: None,
             tab_offset: 0.0,
             tab_layout: None,
             workspace: Tool::Reader,
@@ -745,6 +841,8 @@ impl<'engine> Reader<'engine> {
             merge_grid: Default::default(),
             close_request: None,
             page_number_dialog: None,
+            other_windows: false,
+            window_paths: Arc::default(),
             allow_close: false,
             error: None,
             error_notice: engine.err().map(str::to_owned),
@@ -752,6 +850,23 @@ impl<'engine> Reader<'engine> {
         }
     }
 
+    fn external_requests(&mut self, context: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        {
+            let empty = self.documents.is_empty()
+                && self.pending_inputs.is_empty()
+                && self.opening.is_none();
+            self.pending_inputs
+                .extend(super::macos_open::take_paths(empty));
+        }
+        if let Some(inbox) = &self.inbox {
+            for paths in inbox.requests.try_iter() {
+                context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                context.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.pending_inputs.extend(paths);
+            }
+        }
+    }
     fn next_input_index(&self) -> Option<usize> {
         if self.pending_inputs.is_empty()
             || self.text_editor.is_some()
@@ -826,10 +941,10 @@ impl<'engine> Reader<'engine> {
         }
         // Keep settings for inactive tabs without holding each full-page preview.
         if let Some(old) = self.active.filter(|&old| Some(old) != index) {
-            if let Some(ToolDraft::Watermark(form)) =
-                self.documents[old].tool_drafts.get_mut(&Tool::Watermark)
-            {
-                form.discard_preview();
+            for draft in self.documents[old].tool_drafts.values_mut() {
+                if let ToolDraft::Watermark(form) = draft {
+                    form.discard_preview();
+                }
             }
         }
         self.set_active_tab(context, index);
@@ -1012,7 +1127,7 @@ impl<'engine> Reader<'engine> {
             Tool::Extract => self.extract_grid = Default::default(),
             Tool::Split => self.split_grid = Default::default(),
             Tool::Merge => self.merge_grid = Default::default(),
-            Tool::Watermark => self.watermark = None,
+            Tool::Watermark | Tool::Seal => self.watermark = None,
             _ => {}
         }
         self.error = None;
@@ -1023,6 +1138,10 @@ impl<'engine> Reader<'engine> {
         let tool = self.workspace;
         match tool {
             Tool::Reader | Tool::Office => {}
+            Tool::Seal => {
+                self.watermark
+                    .get_or_insert_with(crate::watermark::Form::seal);
+            }
             Tool::Watermark => {
                 self.watermark.get_or_insert_with(Default::default);
             }
@@ -1074,7 +1193,8 @@ impl<'engine> Reader<'engine> {
     }
 
     fn has_blocking_edit_dialog(&self) -> bool {
-        self.insert_pages.is_some()
+        self.settings.is_some()
+            || self.insert_pages.is_some()
             || (self.workspace == Tool::Organize && self.organize_grid.confirming())
             || (self.workspace == Tool::Extract && self.extract_grid.confirming())
             || (self.workspace == Tool::Split && self.split_grid.confirming())
@@ -1299,9 +1419,11 @@ impl<'engine> Reader<'engine> {
             .into());
         }
         if destination.canonicalize().is_ok_and(|existing| {
-            self.documents
-                .iter()
-                .any(|document| document.path == existing)
+            self.window_paths.contains(&existing)
+                || self
+                    .documents
+                    .iter()
+                    .any(|document| document.path == existing)
         }) {
             return Err(tr(
                 "Choose a destination that is not open in a tab.",
@@ -1683,7 +1805,9 @@ impl<'engine> Reader<'engine> {
             }
             CloseRequest::App => {
                 self.allow_close = true;
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
+                if !self.other_windows {
+                    context.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
     }
@@ -1922,7 +2046,7 @@ impl<'engine> Reader<'engine> {
             i < self.documents.len()
                 && match self.workspace {
                     Tool::Organize => !self.organize_grid.manual,
-                    Tool::Split | Tool::Extract | Tool::Watermark => true,
+                    Tool::Split | Tool::Extract | Tool::Watermark | Tool::Seal => true,
                     _ => false,
                 }
         });
@@ -2036,6 +2160,13 @@ impl<'engine> Reader<'engine> {
         }
         let mut select = None;
         let mut close = None;
+        use windows::window_origin;
+        let mut detach = None;
+        let pressed = windows::primary_event(context, true);
+        let draggable = self.documents.len() > 1
+            && !context.embed_viewports()
+            && self.edit_dialog.is_none()
+            && self.text_editor.is_none();
         let palette = Palette::new(context);
         const TAB_HEIGHT: f32 = 34.0;
         egui::TopBottomPanel::top("document-tabs")
@@ -2183,9 +2314,33 @@ impl<'engine> Reader<'engine> {
                                             .interact(
                                                 title_rect,
                                                 ui.id().with("select"),
-                                                egui::Sense::click(),
+                                                if draggable {
+                                                    egui::Sense::click_and_drag()
+                                                } else {
+                                                    egui::Sense::click()
+                                                },
                                             )
                                             .on_hover_text(open.path.display().to_string());
+                                        if draggable && ui.is_enabled() {
+                                            if pressed.is_some_and(|pos| {
+                                                title_rect.intersect(tabs).contains(pos)
+                                            }) {
+                                                self.drag_tab = Some(open.path.clone());
+                                            }
+                                            choose.context_menu(|ui| {
+                                                if ui
+                                                    .button(tr("Move to new window", "移至新窗口"))
+                                                    .clicked()
+                                                {
+                                                    detach = Some((
+                                                        index,
+                                                        window_origin(context)
+                                                            + egui::vec2(34., 34.),
+                                                    ));
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        }
                                         choose.widget_info(|| {
                                             egui::WidgetInfo::labeled(
                                                 egui::WidgetType::Button,
@@ -2312,6 +2467,9 @@ impl<'engine> Reader<'engine> {
                         })
                 });
                 self.tab_offset = tab_list.inner.state.offset.x;
+                if let Some(request) = self.dragged_window(context, strip, draggable && enabled) {
+                    detach = Some(request);
+                }
                 let plus_left = if overflow {
                     strip.right() - inset
                 } else {
@@ -2337,7 +2495,10 @@ impl<'engine> Reader<'engine> {
                     self.choose_document();
                 }
             });
-        if let Some(index) = close {
+        if let Some(request) = detach {
+            self.detach = Some(request);
+            context.request_repaint();
+        } else if let Some(index) = close {
             self.request_close_tab(context, index);
         } else if let Some(index) = select {
             self.choose_workspace(Tool::Reader);
@@ -2793,7 +2954,11 @@ impl<'engine> Reader<'engine> {
             return;
         }
         context.request_repaint_after(remaining);
-        egui::Area::new(egui::Id::new("operation-success-notice"))
+        Self::operation_toast(context, label, false);
+    }
+
+    fn operation_toast(context: &egui::Context, label: &str, loading: bool) {
+        egui::Area::new(egui::Id::new(("operation-notice", loading)))
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .order(egui::Order::Tooltip)
             .interactable(false)
@@ -2812,17 +2977,23 @@ impl<'engine> Reader<'engine> {
                         );
                         ui.set_width(text.size().x.max(72.0));
                         ui.vertical_centered(|ui| {
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
-                            let center = rect.center();
-                            ui.painter().add(egui::Shape::line(
-                                vec![
-                                    center + egui::vec2(-9.0, 0.0),
-                                    center + egui::vec2(-3.0, 6.0),
-                                    center + egui::vec2(9.0, -6.0),
-                                ],
-                                egui::Stroke::new(2.5, egui::Color32::from_rgb(121, 220, 163)),
-                            ));
+                            if loading {
+                                ui.add(egui::Spinner::new().size(26.).color(egui::Color32::WHITE));
+                            } else {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(26.0, 26.0),
+                                    egui::Sense::hover(),
+                                );
+                                let center = rect.center();
+                                ui.painter().add(egui::Shape::line(
+                                    vec![
+                                        center + egui::vec2(-9.0, 0.0),
+                                        center + egui::vec2(-3.0, 6.0),
+                                        center + egui::vec2(9.0, -6.0),
+                                    ],
+                                    egui::Stroke::new(2.5, egui::Color32::from_rgb(121, 220, 163)),
+                                ));
+                            }
                             ui.add_space(5.0);
                             ui.label(text);
                         });
@@ -2945,6 +3116,11 @@ impl<'engine> Reader<'engine> {
             return;
         }
         match destination {
+            Some(super::navigation::Action::Bookmark(page)) => {
+                self.documents[index].pending_bookmark = Some((page, 0..0));
+                self.error = None;
+                context.request_repaint();
+            }
             Some(super::navigation::Action::Jump(page)) => self.change_page(context, page),
             Some(super::navigation::Action::Delete(page)) => self.request_page_deletion(page),
             Some(super::navigation::Action::ChooseFiles { gap }) => {
@@ -3074,16 +3250,10 @@ impl<'engine> Reader<'engine> {
         if !open.search.visible {
             return;
         }
-        let mut destination = None;
-        let palette = Palette::new(context);
-        egui::TopBottomPanel::top("document-search")
-            .frame(palette.frame(palette.paper, 10, 6))
-            .show(context, |ui| {
-                ui.add_enabled_ui(enabled, |ui| {
-                    destination = open.search.show(ui, &open.document, &open.ocr, open.page);
-                });
-            });
-        if let Some(page) = destination {
+        if let Some(page) =
+            open.search
+                .show_floating(context, &open.document, &open.ocr, open.page, enabled)
+        {
             self.change_page(context, page);
         }
         let open = &mut self.documents[index];
@@ -3346,6 +3516,7 @@ impl<'engine> Reader<'engine> {
         if self.allow_close
             || !self.editing_allowed()
             || self.edit_dialog.is_some()
+            || self.other_windows
             || !self.install_update_automatically
             || self.prepared_update.is_none()
         {
@@ -3421,6 +3592,7 @@ impl<'engine> Reader<'engine> {
             if let Some(result) = job.poll() {
                 let destination = job.destination.clone();
                 let success = job.success_message();
+                let copy = job.toast_since.is_some();
                 self.job = None;
                 #[cfg(target_os = "macos")]
                 if let Some(prepared) = self.native_print.take() {
@@ -3451,6 +3623,14 @@ impl<'engine> Reader<'engine> {
                 }
                 let previous_tool = self.retry_tool.take();
                 match result {
+                    Ok(()) if copy => {
+                        self.notify_success(
+                            success.unwrap_or_else(|| tr("Copy saved", "已保存副本").into()),
+                        );
+                        if self.workspace == Tool::Watermark {
+                            self.choose_workspace(Tool::Reader);
+                        }
+                    }
                     Ok(()) if destination.is_none() => {
                         self.notify_success(tr("Print job submitted", "已提交打印任务"));
                     }
@@ -3471,6 +3651,22 @@ impl<'engine> Reader<'engine> {
             }
             #[cfg(target_os = "macos")]
             if self.native_print.is_some() {
+                context.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            if let Some(start) = job.toast_since {
+                let delay = std::time::Duration::from_millis(300);
+                if start.elapsed() < delay {
+                    context.request_repaint_after(delay.saturating_sub(start.elapsed()));
+                    return;
+                }
+                let label = match job.total {
+                    Some(total) if job.completed() < total => {
+                        format!("{}  {} / {}", job.title, job.completed(), total)
+                    }
+                    _ => tr("Saving copy…", "正在保存副本…").to_owned(),
+                };
+                Self::operation_toast(context, &label, true);
                 context.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
@@ -3915,6 +4111,9 @@ impl<'engine> Reader<'engine> {
             return;
         };
 
+        if self.job.is_some() {
+            ui.disable();
+        }
         let Some(mut form) = self.watermark.take() else {
             return;
         };
@@ -3922,13 +4121,13 @@ impl<'engine> Reader<'engine> {
         let open = &self.documents[index];
         form.set_source(&open.path, open.page, open.revision);
         use super::watermark::Action;
-        match form.show(ui, &open.document, open.page) {
-            Some(Action::ChoosePicture) => {
+        match form.show(ui, &open.document, open.page, &open.page_sizes) {
+            Some(Action::ChoosePicture { append }) => {
                 self.choose_file(
                     FileDialog::files(tr("PNG or JPEG", "PNG 或 JPEG"), &["png", "jpg", "jpeg"]),
-                    |reader, _, path| {
+                    move |reader, _, path| {
                         if let Some(form) = &mut reader.watermark {
-                            form.load_picture(&path);
+                            form.import_picture(&path, append);
                         }
                         Ok(())
                     },
@@ -3936,20 +4135,18 @@ impl<'engine> Reader<'engine> {
             }
             Some(Action::SaveCopy) => {
                 self.choose_file(
-                    self.copy_dialog(index, tr("watermark", "水印")),
-                    move |reader, ctx, path| {
-                        reader.validate_copy_path(&path)?;
-                        if let Some(form) = reader.watermark.take() {
-                            let result = reader.save_watermark(ctx, &form, index, Some(path));
-                            reader.watermark = Some(form);
-                            result?;
-                            reader.choose_workspace(Tool::Reader);
-                        }
-                        Ok(())
-                    },
+                    self.copy_dialog(
+                        index,
+                        if self.workspace == Tool::Seal {
+                            tr("sealed", "骑缝章")
+                        } else {
+                            tr("watermark", "水印")
+                        },
+                    ),
+                    move |reader, ctx, path| reader.save_watermark_copy(ctx, index, path),
                 );
             }
-            Some(Action::SaveCurrent) => match self.save_watermark(context, &form, index, None) {
+            Some(Action::SaveCurrent) => match self.save_watermark(context, &form, index) {
                 Ok(()) => {
                     self.watermark = Some(form);
                     self.choose_workspace(Tool::Reader);
@@ -3962,12 +4159,57 @@ impl<'engine> Reader<'engine> {
         self.watermark = Some(form);
     }
 
+    fn save_watermark_copy(
+        &mut self,
+        context: &egui::Context,
+        index: usize,
+        path: PathBuf,
+    ) -> Result<(), String> {
+        self.validate_copy_path(&path)?;
+        if self.job.is_some() {
+            return Ok(());
+        }
+        let Some(form) = &self.watermark else {
+            return Ok(());
+        };
+        let engine = Arc::clone(self.engine.map_err(str::to_owned)?);
+        let open = &self.documents[index];
+        let pages = form.pages(open.page, open.document.page_count())?;
+        let snapshot = open.document.watermark_snapshot()?;
+        let plan = form.copy_plan()?;
+        let source = open.path.clone();
+        let password = open.password.clone();
+        let title = if self.workspace == Tool::Seal {
+            tr("Applying seals", "正在盖章")
+        } else {
+            tr("Adding watermark", "正在添加水印")
+        };
+        let mut job = super::background::Job::start(
+            title,
+            Some(path.clone()),
+            Some(pages.len()),
+            context.clone(),
+            move |progress| {
+                let staged = pdf::Document::from_snapshot(&engine, snapshot, password.as_deref())
+                    .map_err(|e| e.to_string())?;
+                staged.apply_copy_plan(&plan, &pages, progress)?;
+                progress.start_commit()?;
+                staged.save_edited_copy(&source, &path)?;
+                Ok(())
+            },
+        )?;
+        job.toast_since = Some(std::time::Instant::now());
+        self.success_notice = None;
+        self.job = Some(job);
+        context.request_repaint();
+        Ok(())
+    }
+
     fn save_watermark(
         &mut self,
         context: &egui::Context,
         form: &super::watermark::Form,
         index: usize,
-        destination: Option<PathBuf>,
     ) -> Result<(), String> {
         let engine = self.engine.map_err(str::to_owned)?;
         let open = &mut self.documents[index];
@@ -3976,19 +4218,13 @@ impl<'engine> Reader<'engine> {
         let (staged, snapshot) =
             open.document
                 .edited(engine, open.password.as_deref(), page, form.edit(&pages))?;
-        if let Some(destination) = destination {
-            staged.save_edited_copy(&open.path, &destination)?;
-            self.notify_success(tr("Copy saved", "已保存副本"));
-        } else {
-            let texture =
-                load_texture(context, &staged, page).map_err(|error| error.to_string())?;
-            let version = staged.save_in_place(&open.path, open.source_version)?;
-            open.accept_edit(staged, snapshot, texture, page, true);
-            open.source_version = version;
-            open.saved_revision = open.revision;
-            open.organize_base = None;
-            self.notify_success(tr("Saved", "已保存"));
-        }
+        let texture = load_texture(context, &staged, page).map_err(|error| error.to_string())?;
+        let version = staged.save_in_place(&open.path, open.source_version)?;
+        open.accept_edit(staged, snapshot, texture, page, true);
+        open.source_version = version;
+        open.saved_revision = open.revision;
+        open.organize_base = None;
+        self.notify_success(tr("Saved", "已保存"));
         Ok(())
     }
 
@@ -4180,6 +4416,7 @@ impl<'engine> Reader<'engine> {
             let destination = output.join(format!("{stem}-parts"));
             let engine = self.engine.map_err(str::to_owned)?;
             let request = batch_export::SplitRequest {
+                titles: plan.titles,
                 pages: plan.pages,
                 ends: plan.ends,
                 destination,
@@ -4343,6 +4580,7 @@ impl<'engine> Reader<'engine> {
                 self.appearance = preference;
                 appearance::apply(context, preference);
             }
+            MenuCommand::Settings => self.open_settings(),
             MenuCommand::Language(language) => self.select_language(context, language),
             MenuCommand::Reader(Action::CloseWindow) => self.request_app_close(context),
             MenuCommand::Feedback => Self::open_feedback(context),
@@ -4380,6 +4618,10 @@ impl<'engine> Reader<'engine> {
     fn handle_shortcut(&mut self, context: &egui::Context) {
         use super::shortcuts::Action;
 
+        if context.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            self.open_settings();
+            return;
+        }
         if !self.editing_allowed() || self.edit_dialog.is_some() {
             return;
         }
@@ -4542,6 +4784,10 @@ impl<'engine> Reader<'engine> {
                             ui.set_min_width(148.0);
                             appearance::menu(ui, &mut self.appearance);
                             language = self.language.menu(ui);
+                            if ui.button(tr("Settings…", "设置…")).clicked() {
+                                self.open_settings();
+                                ui.close_menu();
+                            }
                             ui.separator();
                             if menu_style::choice(
                                 ui,
@@ -4836,7 +5082,7 @@ impl eframe::App for Reader<'_> {
         );
         if let Some(open) = self.active.and_then(|index| self.documents.get_mut(index)) {
             if let Some(error) = open.poll_render(context) {
-                self.error = Some(format!("Could not render page {}: {error}", open.page + 1));
+                self.error = Some(error);
             }
         }
         if self.show_presentation(context) {
@@ -4865,7 +5111,7 @@ impl eframe::App for Reader<'_> {
             self.show_edit_dialog(context);
         }
         #[cfg(target_os = "macos")]
-        if self.picker.is_none() && self.opening.is_none() {
+        if context.input(|i| i.focused) && self.picker.is_none() && self.opening.is_none() {
             self.handle_native_menu(context);
         }
         if self.text_editor.is_none() {
@@ -4892,7 +5138,7 @@ impl eframe::App for Reader<'_> {
                     ..egui::Margin::symmetric(15, 13)
                 });
             self.rail_width = self.rail_width.show(context, frame, |ui| {
-                let (chosen, brand) = ui
+                let (chosen, brand, settings) = ui
                     .add_enabled_ui(self.workspace_can_switch(), |ui| {
                         workspace::rail(ui, &palette, self.workspace)
                     })
@@ -4927,6 +5173,9 @@ impl eframe::App for Reader<'_> {
                         }
                     })
                 });
+                if settings {
+                    self.open_settings();
+                }
                 if let Some(tool) = chosen {
                     self.choose_workspace(tool);
                 }
@@ -5326,7 +5575,9 @@ impl eframe::App for Reader<'_> {
                 if self.show_update_status(ui, &palette) {
                     return;
                 }
-                if self.workspace == Tool::Watermark && self.source_index().is_none() {
+                if matches!(self.workspace, Tool::Watermark | Tool::Seal)
+                    && self.source_index().is_none()
+                {
                     ui.label(tr("No PDF selected.", "尚未选择 PDF。"));
                     return;
                 }
@@ -5392,7 +5643,7 @@ impl eframe::App for Reader<'_> {
                     .filter_map(|file| file.path)
                     .collect::<Vec<_>>()
             });
-            if self.workspace == Tool::Watermark {
+            if matches!(self.workspace, Tool::Watermark | Tool::Seal) {
                 let pdf = dropped.iter().find(|path| {
                     path.extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
@@ -5414,8 +5665,6 @@ impl eframe::App for Reader<'_> {
                 self.pending_inputs.extend(dropped);
             }
         }
-        #[cfg(target_os = "macos")]
-        self.pending_inputs.extend(super::macos_open::take_paths());
         self.open_pending_inputs(context);
         self.drive_ocr(context);
         self.show_search(context);
@@ -5438,7 +5687,7 @@ impl eframe::App for Reader<'_> {
                     ui.label(error);
                     return;
                 }
-                if self.workspace == Tool::Watermark {
+                if matches!(self.workspace, Tool::Watermark | Tool::Seal) {
                     self.show_watermark_tool(ui, context);
                     return;
                 }
@@ -5519,6 +5768,16 @@ impl eframe::App for Reader<'_> {
                         open.orientation,
                         self.page_layout,
                     );
+                    if !can_interact
+                        || (ui.rect_contains_pointer(viewport)
+                            && ui.input(|i| {
+                                i.raw_scroll_delta != egui::Vec2::ZERO || i.pointer.any_pressed()
+                            }))
+                    {
+                        open.pending_bookmark = None;
+                    }
+                    open.prepare_bookmark(context, &stack, viewport.height());
+                    let active_page = usize::from(open.page);
                     let scroll_layout = (
                         viewport.size(),
                         open.zoom,
@@ -5571,8 +5830,13 @@ impl eframe::App for Reader<'_> {
                         let visible = stack.visible(viewport.top(), viewport.bottom());
                         open.nearby_pages =
                             visible.start.saturating_sub(2)..visible.end.saturating_add(2);
-                        open.adjacent_pages
-                            .retain(|page, _| open.nearby_pages.contains(&usize::from(*page)));
+                        open.adjacent_pages.retain(|page, _| {
+                            open.nearby_pages.contains(&usize::from(*page))
+                                || open
+                                    .pending_bookmark
+                                    .as_ref()
+                                    .is_some_and(|(_, pages)| pages.contains(&usize::from(*page)))
+                        });
                         open.note_hits.retain(|(page, _), _| {
                             *page == open.page || open.nearby_pages.contains(&usize::from(*page))
                         });
@@ -5635,6 +5899,7 @@ impl eframe::App for Reader<'_> {
                             if let Err(error) =
                                 open.request_render(context, engine, &stack, visible.clone())
                             {
+                                open.pending_bookmark = None;
                                 self.error = Some(error);
                             }
                         }
@@ -5956,6 +6221,7 @@ impl eframe::App for Reader<'_> {
                 }
             }
         }
+        self.show_settings(context);
         self.poll_open(context);
         self.show_error_notice(context);
         self.show_success_notice(context);

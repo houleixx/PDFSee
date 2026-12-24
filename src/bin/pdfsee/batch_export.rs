@@ -288,6 +288,7 @@ pub(super) fn verify_page_export_protection(
 }
 
 pub struct SplitRequest {
+    pub titles: Vec<String>,
     pub pages: Vec<usize>,
     /// Exclusive offsets in the ordered page list, one per output file.
     pub ends: Vec<usize>,
@@ -314,6 +315,36 @@ pub fn start_split(
     )
 }
 
+fn part_filename(index: usize, digits: usize, title: Option<&str>) -> String {
+    let title: String = title
+        .into_iter()
+        .flat_map(|s| s.trim().chars())
+        .take(56)
+        .map(|c| {
+            if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let title = title.trim_end_matches([' ', '.']);
+    if title.is_empty() {
+        format!("part-{index:0digits$}.pdf")
+    } else {
+        format!("{index:0digits$}-{title}.pdf")
+    }
+}
+
+#[test]
+fn bookmark_names_are_portable() {
+    assert_eq!(
+        part_filename(1, 2, Some("../../A:B? ")),
+        "01-.._.._A_B_.pdf"
+    );
+    assert_eq!(part_filename(2, 2, None), "part-02.pdf");
+}
+
 fn split(
     engine: &Pdfium,
     document: &Document<'_>,
@@ -337,9 +368,11 @@ fn split(
         progress.check()?;
         let output = document.copy_pages(engine, chunk)?;
         progress.check()?;
-        let path = staged
-            .path()
-            .join(format!("part-{:0digits$}.pdf", index + 1));
+        let path = staged.path().join(part_filename(
+            index + 1,
+            digits,
+            request.titles.get(index).map(String::as_str),
+        ));
         let mut file = std::fs::File::create(path).map_err(message)?;
         output.save_to_writer(&mut file).map_err(message)?;
         progress.advance_by(chunk.len());
@@ -529,6 +562,7 @@ pub fn verify_formats(engine: &Arc<Pdfium>, document: &Document<'_>, folder: &Pa
     }
     let split_destination = folder.join("split");
     let request = SplitRequest {
+        titles: vec![],
         pages: pdfsee::pages::parse("2,1,2,1,2", usize::from(document.page_count())).unwrap(),
         ends: vec![2, 4, 5],
         destination: split_destination.clone(),
@@ -552,6 +586,7 @@ pub fn verify_formats(engine: &Arc<Pdfium>, document: &Document<'_>, folder: &Pa
         }
     }
     let occupied = SplitRequest {
+        titles: vec![],
         pages: vec![0, 1],
         ends: vec![1, 2],
         destination: split_destination.clone(),

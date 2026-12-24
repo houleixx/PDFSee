@@ -319,7 +319,7 @@ fn button(ui: &mut egui::Ui, title: &str, primary: bool, enabled: bool) -> bool 
 impl Reader<'_> {
     pub(super) fn workspace_margin(&self) -> i8 {
         match self.workspace {
-            Tool::Watermark if self.source_document().is_some() => 0,
+            Tool::Watermark | Tool::Seal if self.source_document().is_some() => 0,
             Tool::Merge if matches!(&self.pdf_tool,Some(PdfTool::Merge{paths,..}) if !paths.is_empty()) => {
                 0
             }
@@ -412,7 +412,7 @@ impl Reader<'_> {
             ui.visuals_mut().override_text_color = Some(palette.label);
             if ui.horizontal_wrapped(|ui| {
                 if let Some(settings) = split.as_deref_mut() {
-                    settings.toolbar(ui,count);
+                    settings.toolbar(ui, count, || open.document.bookmarks());
                 } else if organize {
                     let labels = [
                         tr("Insert pages", "插入页面"), tr("Rotate 90°", "旋转 90°"),
@@ -893,7 +893,7 @@ mod interaction_tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     if reader.workspace == Tool::Merge {
                         reader.show_merge_workspace(ui, ctx)
-                    } else if reader.workspace == Tool::Watermark {
+                    } else if matches!(reader.workspace, Tool::Watermark | Tool::Seal) {
                         reader.show_watermark_tool(ui, ctx);
                     } else if !matches!(
                         reader.workspace,
@@ -1031,6 +1031,7 @@ mod interaction_tests {
             Tool::Split,
             Tool::Organize,
             Tool::Watermark,
+            Tool::Seal,
             Tool::Compress,
             Tool::Pages,
             Tool::ImagePdf,
@@ -1106,6 +1107,7 @@ mod interaction_tests {
             Tool::Extract,
             Tool::Organize,
             Tool::Watermark,
+            Tool::Seal,
             Tool::Compress,
             Tool::Pages,
             Tool::LongImage,
@@ -1128,7 +1130,7 @@ mod interaction_tests {
             };
             let output = frame(&mut reader, &ctx, vec![], none);
             let before = title_bounds(&output);
-            if tool == Tool::Watermark {
+            if matches!(tool, Tool::Watermark | Tool::Seal) {
                 let replace = button_rect(&output, tr("Replace PDF…", "更换 PDF…"), 26.);
                 assert_header_links(&output, replace);
             }
@@ -1507,6 +1509,287 @@ mod interaction_tests {
             assert_eq!(actual, widths);
         }
         assert_eq!(original, std::fs::read(input).unwrap());
+    }
+
+    #[test]
+    fn copy_toast_delays_then_shows_progress_commit_and_success() {
+        use std::time::{Duration, Instant};
+        let ctx = test_context();
+        let mut reader = Reader::new(Err("test"), VecDeque::new(), None, &ctx);
+        let (step, wait) = std::sync::mpsc::channel();
+        let (ready, ack) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let mut job = crate::background::Job::start(
+            "Sealing",
+            Some("test.pdf".into()),
+            Some(2001),
+            ctx.clone(),
+            move |progress| {
+                progress.set_completed(1000);
+                ready.send(()).unwrap();
+                wait.recv_timeout(timeout).unwrap();
+                progress.set_completed(2001);
+                progress.start_commit()?;
+                ready.send(()).unwrap();
+                wait.recv_timeout(timeout).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        ack.recv_timeout(timeout).unwrap();
+        job.toast_since = Some(Instant::now());
+        reader.job = Some(job);
+        let draw = |reader: &mut Reader| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640., 480.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    reader.show_background_job(ctx);
+                    reader.show_success_notice(ctx);
+                },
+            )
+        };
+        let has_label = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().any(|s| {
+                matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text() == label)
+            })
+        };
+        let status = "Sealing  1000 / 2001";
+        assert!(!has_label(&draw(&mut reader), status));
+        reader.job.as_mut().unwrap().toast_since = Some(Instant::now() - Duration::from_secs(1));
+        draw(&mut reader);
+        let output = draw(&mut reader);
+        assert!(has_label(&output, status));
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.corner_radius == egui::CornerRadius::same(12)
+                && r.rect.center().distance(egui::pos2(320.,240.)) < 2.)));
+        step.send(()).unwrap();
+        ack.recv_timeout(timeout).unwrap();
+        assert!(has_label(
+            &draw(&mut reader),
+            tr("Saving copy…", "正在保存副本…")
+        ));
+        step.send(()).unwrap();
+        let start = Instant::now();
+        while reader.job.is_some() {
+            draw(&mut reader);
+            assert!(start.elapsed() < timeout);
+        }
+        assert!(has_label(
+            &draw(&mut reader),
+            tr("Copy saved", "已保存副本")
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn saving_seal_copy_keeps_the_tool_ready_for_another_export() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.pdf");
+        fixture(engine, &path, &[410., 420.]);
+        let original = std::fs::read(&path).unwrap();
+        let image = dir.path().join("seal.png");
+        image::RgbaImage::from_pixel(80, 80, image::Rgba([200, 20, 20, 255]))
+            .save(&image)
+            .unwrap();
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, path.clone(), None);
+        reader.choose_workspace(Tool::Seal);
+        reader.watermark.as_mut().unwrap().load_picture(&image);
+        for name in ["first.pdf", "second.pdf"] {
+            let output = dir.path().join(name);
+            reader.save_watermark_copy(&ctx, 0, output.clone()).unwrap();
+            let mut job = reader.job.take().unwrap();
+            assert!(job.toast_since.is_some());
+            job.wait().unwrap();
+            assert_eq!(job.completed(), 2);
+            assert!(reader.workspace == Tool::Seal);
+            assert!(reader.watermark.is_some());
+            assert_eq!(reader.active, Some(0));
+            assert_eq!(
+                pdf::Document::open(engine, &output, None)
+                    .unwrap()
+                    .page_count(),
+                2
+            );
+        }
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn bookmark_waits_for_visible_pages_and_latest_click_wins() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jump.pdf");
+        fixture(engine, &path, &[500.; 8]);
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, path, None);
+        let open = &mut reader.documents[0];
+        let original = open.texture.as_ref().unwrap().id();
+        let height = 360.;
+        let stack = PageStack::new(
+            &open.page_sizes,
+            egui::vec2(800., height),
+            open.zoom,
+            open.orientation,
+            PageLayout::Two,
+        );
+        let current = stack.visible(0., height);
+        open.nearby_pages = current.clone();
+        for target in [4, 7] {
+            open.pending_bookmark = Some((target, 0..0));
+            open.prepare_bookmark(&ctx, &stack, height);
+            assert_eq!(open.page, 0);
+            assert_eq!(open.texture.as_ref().unwrap().id(), original);
+            open.request_render(&ctx, engine, &stack, current.clone())
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while open.pending_bookmark.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            assert!(open.poll_render(&ctx).is_none());
+            open.prepare_bookmark(&ctx, &stack, height);
+            if open.pending_bookmark.is_some() {
+                assert_eq!(open.texture.as_ref().unwrap().id(), original);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(open.page, 7);
+        assert!(open.scroll_to_page);
+        assert!(open.has_bitmap(6) && open.has_bitmap(7));
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn bookmark_split_uses_real_outline_and_named_parts() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.pdf");
+        fixture(engine, &path, &[410., 420., 430., 440., 450.]);
+        let mut doc = lopdf::Document::load(&path).unwrap();
+        let pages = doc.get_pages();
+        let entry =
+            |title: &str, page| lopdf::Bookmark::new(title.into(), [0.; 3], 0, pages[&page]);
+        let root = doc.add_bookmark(entry("A:B", 2), None);
+        doc.add_bookmark(entry("Nested", 3), Some(root));
+        doc.add_bookmark(entry("A:B", 4), None);
+        let outline = doc.build_outline().unwrap();
+        doc.catalog_mut().unwrap().set("Outlines", outline);
+        doc.save(&path).unwrap();
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, path, None);
+        reader.choose_workspace(Tool::Split);
+        let Some(PdfTool::Split(settings)) = &mut reader.pdf_tool else {
+            panic!()
+        };
+        settings.mode = split::Mode::Bookmarks;
+        frame(&mut reader, &ctx, vec![], egui::Modifiers::NONE);
+        let tool = reader.pdf_tool.take().unwrap();
+        reader
+            .write_pdf_tool_output(&ctx, &tool, dir.path().to_owned())
+            .unwrap();
+        reader.job.take().unwrap().wait().unwrap();
+        let parts = dir.path().join("book-parts");
+        assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 3);
+        for (name, num) in [("02-A_B.pdf", 2), ("03-A_B.pdf", 4)] {
+            let doc = pdf::Document::open(engine, &parts.join(name), None).unwrap();
+            assert_eq!(doc.page_count(), 2);
+            assert!(doc.page_text(0).unwrap().contains(&format!("Page {num}")));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn drag_tab_moves_edits_and_page_without_saving() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context();
+        ctx.set_embed_viewports(false);
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        for name in ["first.pdf", "second.pdf"] {
+            let path = dir.path().join(name);
+            fixture(engine, &path, &[410., 420.]);
+            reader.open(&ctx, path, None);
+        }
+        reader.change_page(&ctx, 1);
+        reader.apply_edit(&ctx, pdf::Edit::RotatePage).unwrap();
+        let draw = |reader: &mut Reader, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900., 500.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| reader.show_tabs(ctx),
+            )
+        };
+        let frame = draw(&mut reader, vec![]);
+        let start = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "second.pdf" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let event = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let end = start + egui::vec2(50., 132.);
+        draw(
+            &mut reader,
+            vec![egui::Event::PointerMoved(start), event(start, true)],
+        );
+        draw(&mut reader, vec![egui::Event::PointerMoved(end)]);
+        draw(&mut reader, vec![event(end, false)]);
+        let (mut child, _) = reader.take_detached(&ctx, None).unwrap();
+        assert_eq!(reader.documents.len(), 1);
+        assert_eq!(reader.active, Some(0));
+        assert_eq!(child.documents[0].page, 1);
+        assert!(child.documents[0].dirty());
+        assert!(!child.documents[0].undo.is_empty());
+        reader.documents.push(child.documents.pop().unwrap());
+        draw(&mut reader, vec![]);
+        draw(
+            &mut reader,
+            vec![
+                egui::Event::PointerMoved(start),
+                event(start, true),
+                egui::Event::PointerMoved(end),
+                event(end, false),
+            ],
+        );
+        let (child, _) = reader.take_detached(&ctx, None).unwrap();
+        assert_eq!(
+            pdf::Document::open(engine, &child.documents[0].path, None)
+                .unwrap()
+                .page_size(1)
+                .unwrap()
+                .0,
+            420.
+        );
     }
 
     fn test_context() -> egui::Context {

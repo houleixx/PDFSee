@@ -42,8 +42,21 @@ pub(super) fn attach(context: &egui::Context) {
     EVENTS.lock().unwrap().context = Some(context.clone());
 }
 
-pub(super) fn take_paths() -> Vec<PathBuf> {
-    std::mem::take(&mut EVENTS.lock().unwrap().paths)
+pub(super) fn take_paths(empty: bool) -> Vec<PathBuf> {
+    let paths = std::mem::take(&mut EVENTS.lock().unwrap().paths);
+    // Finder delivers open-document events to an existing application even
+    // when the user has opted out of combining external opens.
+    if !paths.is_empty() && !empty && !crate::instance::enabled() {
+        if let Ok(mut child) = std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).args(&paths).spawn())
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Vec::new();
+        }
+    }
+    paths
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +71,7 @@ pub(super) enum MenuCommand {
     AddWatermark,
     Feedback,
     ToggleSidebar,
+    Settings,
 }
 
 const MENU_COMMANDS: &[MenuCommand] = &[
@@ -83,6 +97,7 @@ const MENU_COMMANDS: &[MenuCommand] = &[
     MenuCommand::AddWatermark,
     MenuCommand::Feedback,
     MenuCommand::ToggleSidebar,
+    MenuCommand::Settings,
 ];
 
 pub(super) fn take_commands() -> Vec<MenuCommand> {
@@ -233,12 +248,13 @@ impl Registration {
                             tr("Set Default PDF Reader", "设为默认 PDF 阅读器"),
                             8,
                         ),
+                        (3isize, tr("Settings…", "设置…"), 22),
                     ] {
                         if refreshing {
                             let item: Id = msg_send![menu, itemAtIndex:index];
                             let _: () = msg_send![item, setTitle:ns_string(title)];
                         } else {
-                            let item = command(title, "", tag);
+                            let item = command(title, if tag == 22 { "," } else { "" }, tag);
                             let _: () = msg_send![menu, insertItem:item atIndex:index];
                         }
                     }

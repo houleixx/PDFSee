@@ -1,3 +1,4 @@
+mod seal;
 use super::{
     localization::{chinese_ui, tr},
     pdf, workspace,
@@ -5,6 +6,8 @@ use super::{
 use eframe::egui::{self, Color32, Context, Rect, Ui, Vec2};
 use image::{DynamicImage, GrayImage, Rgba, RgbaImage};
 use pdfium_render::prelude::*;
+use seal::Seal;
+pub(super) use seal::SealLayout;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -41,12 +44,15 @@ impl Default for Style {
 const DESIGN_PAGE_WIDTH: f32 = 290.0;
 const RASTER_SCALE: f32 = 4.0;
 
+#[derive(Clone)]
 enum Ink {
     Text { coverage: GrayImage, color: [u8; 3] },
     Image(RgbaImage),
 }
 
+#[derive(Clone)]
 pub(super) struct Stamp {
+    edge: Option<Seal>,
     ink: Ink,
     size: Vec2,
     opacity: u8,
@@ -136,6 +142,7 @@ impl Stamp {
                 }
             }
             Ok(Self {
+                edge: None,
                 ink: Ink::Text {
                     coverage,
                     color: style.color,
@@ -176,6 +183,7 @@ impl Stamp {
         }
         let size = Self::image_size(&image, scale);
         Self {
+            edge: None,
             ink: Ink::Image(image),
             size,
             opacity,
@@ -256,6 +264,10 @@ impl Stamp {
             rotation * egui::vec2(-half.x, half.y),
             rotation * egui::vec2(half.x, half.y),
         ];
+        if let Some(seal) = self.edge {
+            let center = seal.center(self.size, page_size);
+            return corners.map(|corner| corner + center);
+        }
         let extent = corners[0].abs().max(corners[1].abs()) * 2.0;
         // The controls use the design's preview units. Apply the same proportion on the PDF page.
         let limit = if tiled { 0.42 } else { 0.9 };
@@ -369,7 +381,15 @@ impl Stamp {
         angle: i16,
         tiled: bool,
     ) -> Result<(), PdfiumError> {
-        let image = DynamicImage::ImageRgba8(match &self.ink {
+        let image = self.export_image();
+        for &index in pages {
+            Self::write_page(document, index, [(self, &image)], angle, tiled)?;
+        }
+        Ok(())
+    }
+
+    fn export_image(&self) -> DynamicImage {
+        DynamicImage::ImageRgba8(match &self.ink {
             Ink::Text {
                 coverage,
                 color: [red, green, blue],
@@ -383,27 +403,41 @@ impl Stamp {
                 }
                 raster
             }
-        });
-        for &index in pages {
-            let mut page = document.pages().get(index.into())?;
-            let size = egui::vec2(page.width().value, page.height().value);
-            if !size.is_finite() || size.min_elem() <= 0.0 {
-                return Err(PdfiumError::ImageSizeOutOfBounds);
+        })
+    }
+
+    fn write_page<'a>(
+        document: &PdfDocument<'_>,
+        index: u16,
+        stamps: impl IntoIterator<Item = (&'a Stamp, &'a DynamicImage)>,
+        angle: i16,
+        tiled: bool,
+    ) -> Result<(), PdfiumError> {
+        let mut page = document.pages().get(index.into())?;
+        let size = egui::vec2(page.width().value, page.height().value);
+        if !size.is_finite() || size.min_elem() <= 0.0 {
+            return Err(PdfiumError::ImageSizeOutOfBounds);
+        }
+        // Map the displayed page into PDF space, including an existing page rotation or crop.
+        let pixels = (size * (2048.0 / size.max_elem()))
+            .round()
+            .max(Vec2::splat(1.0));
+        let config = PdfRenderConfig::new().set_target_size(pixels.x as i32, pixels.y as i32);
+        let point = |x, y| {
+            page.pixels_to_points(x, y, &config)
+                .map(|(x, y)| egui::vec2(x.value, y.value))
+        };
+        let top_left = point(0, 0)?;
+        let horizontal = point(pixels.x as i32, 0)? - top_left;
+        let vertical = point(0, pixels.y as i32)? - top_left;
+        page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+        for (stamp, image) in stamps {
+            if let Some(seal) = stamp.edge {
+                if !seal.fits(stamp.size, size) {
+                    return Err(PdfiumError::ImageSizeOutOfBounds);
+                }
             }
-            // Map the displayed page into PDF space, including an existing page rotation or crop.
-            let pixels = (size * (2048.0 / size.max_elem()))
-                .round()
-                .max(Vec2::splat(1.0));
-            let config = PdfRenderConfig::new().set_target_size(pixels.x as i32, pixels.y as i32);
-            let point = |x, y| {
-                page.pixels_to_points(x, y, &config)
-                    .map(|(x, y)| egui::vec2(x.value, y.value))
-            };
-            let top_left = point(0, 0)?;
-            let horizontal = point(pixels.x as i32, 0)? - top_left;
-            let vertical = point(0, pixels.y as i32)? - top_left;
-            page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
-            for corners in self.placements(size, angle, tiled) {
+            for corners in stamp.placements(size, angle, tiled) {
                 let [tl, _, bl, br] = corners.map(|corner| {
                     top_left
                         + horizontal * (0.5 + corner.x / size.x)
@@ -411,12 +445,12 @@ impl Stamp {
                 });
                 let right = br - bl;
                 let up = tl - bl;
-                let mut object = PdfPageImageObject::new(document, &image)?;
+                let mut object = PdfPageImageObject::new(document, image)?;
                 object.reset_matrix(PdfMatrix::new(right.x, right.y, up.x, up.y, bl.x, bl.y))?;
                 page.objects_mut().add_image_object(object)?;
             }
-            page.regenerate_content()?;
         }
+        page.regenerate_content()?;
         Ok(())
     }
 }
@@ -446,13 +480,43 @@ enum WatermarkKind {
     Image,
 }
 
+#[derive(Clone)]
 struct Picture {
     filename: String,
     stamp: Stamp,
     thumbnail: Option<egui::TextureHandle>,
 }
 
+pub(super) enum CopyPlan {
+    Seal(SealLayout),
+    Watermark(Stamp, i16, bool),
+}
+
+impl CopyPlan {
+    pub(super) fn apply(
+        &self,
+        doc: &PdfDocument<'_>,
+        pages: &[u16],
+        progress: &crate::background::Progress,
+    ) -> Result<(), String> {
+        match self {
+            Self::Seal(layout) => layout.write(doc, pages, progress),
+            Self::Watermark(stamp, angle, tiled) => {
+                let image = stamp.export_image();
+                for &page in pages {
+                    progress.check()?;
+                    Stamp::write_page(doc, page, [(stamp, &image)], *angle, *tiled)
+                        .map_err(|e| e.to_string())?;
+                    progress.advance();
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(super) struct Form {
+    seal: Option<SealLayout>,
     style: Style,
     kind: WatermarkKind,
     choose_picture: bool,
@@ -477,6 +541,7 @@ pub(super) struct Form {
 impl Default for Form {
     fn default() -> Self {
         Self {
+            seal: None,
             style: Style::default(),
             kind: WatermarkKind::Text,
             choose_picture: false,
@@ -502,9 +567,18 @@ impl Default for Form {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
-    ChoosePicture,
+    ChoosePicture { append: bool },
     SaveCurrent,
     SaveCopy,
+}
+
+fn panel_title(title: &str) -> egui::RichText {
+    workspace::form_title(title).strong()
+}
+
+fn panel_section(ui: &mut Ui, title: &str) {
+    ui.separator();
+    ui.label(panel_title(title));
 }
 
 impl Form {
@@ -513,6 +587,9 @@ impl Form {
     }
 
     pub(super) fn discard_preview(&mut self) {
+        if let Some(layout) = &mut self.seal {
+            layout.sheets.clear();
+        }
         self.preview = None;
         self.opening = true;
     }
@@ -527,7 +604,21 @@ impl Form {
         }
     }
 
+    pub(super) fn copy_plan(&self) -> Result<CopyPlan, String> {
+        if let Some(layout) = &self.seal {
+            return Ok(CopyPlan::Seal(layout.export_layers()));
+        }
+        Ok(CopyPlan::Watermark(
+            self.active_stamp().ok_or("Missing watermark")?.clone(),
+            self.angle,
+            self.tiled,
+        ))
+    }
+
     fn active_stamp(&self) -> Option<&Stamp> {
+        if let Some(layout) = &self.seal {
+            return layout.stamp();
+        }
         match self.kind {
             WatermarkKind::Text => self.stamp.as_ref().map(|(_, stamp)| stamp),
             WatermarkKind::Image => self.picture.as_ref().map(|picture| &picture.stamp),
@@ -539,6 +630,7 @@ impl Form {
         pdf::Edit::Watermark {
             pages,
             stamp,
+            seal: self.seal.as_ref(),
             angle: self.angle,
             tiled: self.tiled,
         }
@@ -565,6 +657,7 @@ impl Form {
         ui: &mut Ui,
         document: &pdf::Document<'_>,
         current: u16,
+        page_sizes: &[Vec2],
     ) -> Option<Action> {
         let count = document.page_count();
         if count == 0 {
@@ -577,7 +670,7 @@ impl Form {
         let body_height = footer.body_height(ui);
         let preview_height = (body_height - 88.0).max(104.0);
         let text_rows = if body_height < 340.0 { 3 } else { 5 };
-        let (pages, stamp_error) = egui::ScrollArea::vertical()
+        let (pages, mut stamp_error) = egui::ScrollArea::vertical()
             .max_height(body_height)
             .scroll_bar_visibility(if wide {
                 egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
@@ -602,7 +695,26 @@ impl Form {
                                         ui.set_width(
                                             left - 2.0 * f32::from(workspace::TOOL_CONTENT_MARGIN),
                                         );
-                                        self.settings(ui, current, count, text_rows)
+                                        if self.seal.is_some() {
+                                            ui.set_height(
+                                                (body_height
+                                                    - 2. * f32::from(
+                                                        workspace::TOOL_CONTENT_MARGIN,
+                                                    ))
+                                                .max(1.),
+                                            );
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("seal-settings")
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
+                                                    self.settings(
+                                                        ui, current, count, text_rows, page_sizes,
+                                                    )
+                                                })
+                                                .inner
+                                        } else {
+                                            self.settings(ui, current, count, text_rows, page_sizes)
+                                        }
                                     })
                                     .inner
                             },
@@ -632,7 +744,7 @@ impl Form {
                                 (available - 2. * f32::from(workspace::TOOL_CONTENT_MARGIN))
                                     .max(0.0),
                             );
-                            let result = self.settings(ui, current, count, text_rows);
+                            let result = self.settings(ui, current, count, text_rows, page_sizes);
                             ui.add_space(8.0);
                             if ui
                                 .button(if self.show_preview {
@@ -666,13 +778,31 @@ impl Form {
             self.opening = ui.ctx().will_discard();
             ui.ctx().request_repaint();
         }
+        if self.seal.is_some() {
+            if let Err(reason) = &pages {
+                stamp_error = Some(reason.clone());
+            }
+            if document.signed() && stamp_error.is_none() {
+                stamp_error = Some(
+                    tr(
+                        "Saving may invalidate signatures.",
+                        "导出可能导致已有数字签名失效。",
+                    )
+                    .into(),
+                );
+            }
+        }
         let enabled = !opening
+            && (self.seal.is_none() || self.picture_error.is_none())
             && pages.as_ref().is_ok_and(|pages| !pages.is_empty())
             && self.active_stamp().is_some()
             && (self.kind != WatermarkKind::Text || !self.draft_text_stamp);
         let status = match (&pages, stamp_error) {
             (_, Some(error)) => error.to_owned(),
-            (Ok(pages), _) if self.scope == Scope::Custom => {
+            (Ok(_), _) if self.seal.is_some() && self.active_stamp().is_none() => {
+                tr("Choose a seal image to preview.", "请先选择印章图片。").into()
+            }
+            (Ok(pages), _) if self.scope == Scope::Custom || self.seal.is_some() => {
                 if chinese_ui() {
                     format!("应用于 {} 页", pages.len())
                 } else {
@@ -683,6 +813,17 @@ impl Form {
         };
         let mut action = None;
         footer.show(ui, &status, |ui| {
+            if self.seal.is_some() {
+                if workspace::ToolFooter::button(
+                    ui,
+                    workspace::Tool::Seal.export_action(),
+                    true,
+                    enabled,
+                ) {
+                    action = Some(Action::SaveCopy);
+                }
+                return;
+            }
             let (save, copy) = workspace::ToolFooter::save_buttons(ui, enabled, enabled);
             if save {
                 self.confirming = true;
@@ -711,7 +852,12 @@ impl Form {
             }
         }
         if std::mem::take(&mut self.choose_picture) {
-            return Some(Action::ChoosePicture);
+            return Some(Action::ChoosePicture {
+                append: self
+                    .seal
+                    .as_mut()
+                    .is_some_and(|l| std::mem::take(&mut l.append)),
+            });
         }
         action
     }
@@ -722,8 +868,18 @@ impl Form {
         current: u16,
         count: u16,
         text_rows: usize,
+        page_sizes: &[Vec2],
     ) -> (Result<Vec<u16>, String>, Option<String>) {
-        ui.spacing_mut().item_spacing.y = 4.0;
+        // Keep both tools compact when the settings viewport is short.
+        let row_gap = if ui.clip_rect().height() < 340. {
+            6.
+        } else {
+            8.
+        };
+        ui.spacing_mut().item_spacing.y = row_gap;
+        if self.seal.is_some() {
+            return self.seal_settings(ui, current, count, page_sizes);
+        }
         let defaults = Self::default();
         let changed = self.style != defaults.style
             || self.kind != defaults.kind
@@ -734,7 +890,11 @@ impl Form {
             || self.scope != defaults.scope
             || self.tiled != defaults.tiled
             || !self.range.is_empty();
-        if workspace::settings_heading(ui, tr("Watermark settings", "水印设置"), changed) {
+        if workspace::heading_with_reset(
+            ui,
+            panel_title(tr("Watermark settings", "水印设置")),
+            changed,
+        ) {
             *self = Self {
                 source: self.source.take(),
                 source_revision: self.source_revision,
@@ -755,7 +915,6 @@ impl Form {
             ],
             egui::vec2(ui.available_width(), 28.),
         );
-        ui.add_space(10.0);
         if previous_kind != self.kind {
             if let Some(preview) = &mut self.preview {
                 preview.marked = None;
@@ -763,7 +922,7 @@ impl Form {
         }
         let text_mode = self.kind == WatermarkKind::Text;
         if text_mode {
-            workspace::form_label(ui, tr("Watermark text", "水印文字"));
+            panel_section(ui, tr("Watermark text", "水印文字"));
             ui.scope(|ui| {
                 workspace::outlined_field_style(ui);
                 ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, Color32::GRAY);
@@ -799,7 +958,7 @@ impl Form {
         } else {
             self.picture_field(ui);
         }
-        ui.add_space(8.0);
+        ui.add_space(2.0);
         let labels = [
             if text_mode {
                 tr("Font size", "字号")
@@ -823,29 +982,25 @@ impl Form {
                     .x
             })
             .fold(0.0, f32::max);
-        let angle = &mut self.angle;
-        let slider_width = (ui.available_width() - tag_width - 54.0).clamp(32.0, 230.0);
+        let slider_width =
+            (ui.available_width() - tag_width - STYLE_VALUE_WIDTH - 18.).clamp(32., 230.);
         egui::Grid::new("watermark-style")
             .min_col_width(0.0)
-            .spacing(egui::vec2(8.0, 8.0))
+            .spacing(egui::vec2(8.0, row_gap - 2.))
             .show(ui, |ui| {
                 ui.spacing_mut().slider_width = slider_width;
                 style_label(ui, labels[0], tag_width);
                 if text_mode {
-                    style_slider(ui, &mut self.style.size, 12..=42, &palette);
-                    style_label(ui, &self.style.size.to_string(), 36.0);
+                    slider_with_value(ui, &mut self.style.size, 12..=42, "", &palette);
                 } else {
-                    style_slider(ui, &mut self.picture_size, 5..=90, &palette);
-                    style_label(ui, &format!("{}%", self.picture_size), 36.0);
+                    slider_with_value(ui, &mut self.picture_size, 5..=90, "%", &palette);
                 }
                 ui.end_row();
                 style_label(ui, labels[1], tag_width);
-                style_slider(ui, &mut self.style.opacity, 5..=100, &palette);
-                style_label(ui, &format!("{}%", self.style.opacity), 36.0);
+                slider_with_value(ui, &mut self.style.opacity, 5..=100, "%", &palette);
                 ui.end_row();
                 style_label(ui, labels[2], tag_width);
-                style_slider(ui, angle, -90..=90, &palette);
-                style_label(ui, &format!("{angle}°"), 36.0);
+                slider_with_value(ui, &mut self.angle, -90..=90, "°", &palette);
                 ui.end_row();
                 if text_mode {
                     style_label(ui, labels[3], tag_width);
@@ -853,16 +1008,12 @@ impl Form {
                     ui.end_row();
                 }
             });
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(6.0);
         workspace::form_checkbox(
             ui,
             &mut self.tiled,
             tr("Tile watermark across the page", "平铺水印"),
         );
-        ui.add_space(6.0);
-        workspace::form_label(ui, tr("Apply to", "应用范围"));
+        panel_section(ui, tr("Apply to", "应用范围"));
         let label = |scope| match scope {
             Scope::All => {
                 if chinese_ui() {
@@ -886,8 +1037,7 @@ impl Form {
             }
         });
         let range_field = (self.scope == Scope::Custom).then(|| {
-            ui.add_space(8.0);
-            workspace::form_label(ui, tr("Page range", "页码范围"));
+            ui.label(tr("Page range", "页码范围"));
             workspace::form_input(
                 ui,
                 &mut self.range,
@@ -963,21 +1113,31 @@ impl Form {
     }
 
     fn picture_field(&mut self, ui: &mut Ui) {
-        workspace::form_label(ui, tr("Watermark image", "水印图片"));
+        if self.seal.is_none() {
+            panel_section(ui, tr("Watermark image", "水印图片"));
+        }
         let palette = workspace::Palette::new(ui.ctx());
-        let choose = if let Some(picture) = &mut self.picture {
+        let picture = if let Some(layout) = &mut self.seal {
+            layout.picture_mut()
+        } else {
+            &mut self.picture
+        };
+        const THUMB: f32 = 36.;
+        const PAD_Y: i8 = 6;
+        const BORDER: f32 = 1.;
+        let choose = if let Some(picture) = picture {
             let width = ui.available_width();
             egui::Frame::new()
                 .fill(palette.panel)
-                .stroke(egui::Stroke::new(1.0, palette.rule))
+                .stroke(egui::Stroke::new(BORDER, palette.rule))
                 .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(8, 6))
+                .inner_margin(egui::Margin::symmetric(8, PAD_Y))
                 .show(ui, |ui| {
                     ui.set_width((width - 18.0).max(0.0));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                            ui.allocate_exact_size(Vec2::splat(THUMB), egui::Sense::hover());
                         ui.painter().rect_filled(rect, 5, palette.reader);
                         if let Ink::Image(image) = &picture.stamp.ink {
                             let size = egui::vec2(image.width() as f32, image.height() as f32);
@@ -1007,7 +1167,7 @@ impl Form {
                                 ))
                                 .clicked();
                             ui.allocate_ui_with_layout(
-                                egui::vec2(ui.available_width(), 36.0),
+                                egui::vec2(ui.available_width(), THUMB),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.add(egui::Label::new(&picture.filename).truncate())
@@ -1022,33 +1182,40 @@ impl Form {
                 })
                 .inner
         } else {
-            workspace::file_choice(
-                ui,
-                tr("Choose an image or drop it here", "选择图片或拖到此处"),
-                "PNG · JPG",
-            )
+            workspace::picture_choice(ui, THUMB + 2. * (f32::from(PAD_Y) + BORDER))
         };
         self.choose_picture = choose;
     }
 
     pub(super) fn accept_dropped_picture(&mut self, paths: &[PathBuf]) {
         if self.kind == WatermarkKind::Image {
-            if let Some(path) = paths.iter().find(|path| {
+            for path in paths.iter().filter(|path| {
                 path.extension().is_some_and(|extension| {
                     ["png", "jpg", "jpeg"]
                         .iter()
                         .any(|supported| extension.eq_ignore_ascii_case(supported))
                 })
             }) {
-                self.load_picture(path);
+                if self.seal.is_some() && self.active_stamp().is_some() {
+                    self.import_picture(path, true);
+                } else {
+                    self.load_picture(path);
+                }
+                if self.seal.is_none() || self.picture_error.is_some() {
+                    break;
+                }
             }
         }
     }
 
     pub(super) fn load_picture(&mut self, path: &Path) {
+        self.import_picture(path, false)
+    }
+
+    pub(super) fn import_picture(&mut self, path: &Path, append: bool) {
         match super::image_convert::decode(path) {
             Ok(image) => {
-                self.picture = Some(Picture {
+                let picture = Picture {
                     filename: path
                         .file_name()
                         .unwrap_or(path.as_os_str())
@@ -1056,7 +1223,12 @@ impl Form {
                         .into_owned(),
                     stamp: Stamp::from_image(image, self.picture_size, self.style.opacity),
                     thumbnail: None,
-                });
+                };
+                if let Some(layout) = &mut self.seal {
+                    layout.import(picture, append);
+                } else {
+                    self.picture = Some(picture);
+                }
                 self.picture_error = None;
                 if let Some(preview) = &mut self.preview {
                     preview.marked = None;
@@ -1086,6 +1258,7 @@ impl Form {
             } else {
                 Color32::from_rgb(235, 237, 240)
             })
+            .corner_radius(10)
             .inner_margin(workspace::TOOL_CONTENT_MARGIN)
             .show(ui, |ui| {
                 ui.set_min_height((stage_height - 36.0).max(0.0));
@@ -1093,6 +1266,17 @@ impl Form {
                     if self.opening {
                         ui.add_space((max_height * 0.5 - 8.).max(0.));
                         ui.add(egui::Spinner::new().size(16.));
+                        return;
+                    }
+                    if let Some(layout) = &mut self.seal {
+                        layout.preview(
+                            ui,
+                            document,
+                            pages,
+                            &mut self.page,
+                            &mut self.preview,
+                            max_height,
+                        );
                         return;
                     }
                     if !self
@@ -1123,7 +1307,7 @@ impl Form {
                         let factor = (ui.available_width() / preview.size.x)
                             .min(max_height / preview.size.y);
                         let size = preview.size * factor;
-                        ui.add_space(((stage_height - 88.0 - size.y) * 0.5).max(0.0));
+                        ui.add_space(((stage_height - 88. - size.y) * 0.5).max(0.));
                         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                         let shadow = egui::Shadow {
                             offset: [0, 4],
@@ -1179,7 +1363,7 @@ impl Form {
                     } else {
                         ui.label(tr("Preview unavailable.", "无法显示预览。"));
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(8.);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         const LABEL: f32 = 115.;
@@ -1197,9 +1381,9 @@ impl Form {
                                     if page_button(ui, &palette, false, self.page > 0) {
                                         self.page -= 1;
                                     }
-                                    let mark = if pages.contains(&self.page)
-                                        && self.active_stamp().is_some()
-                                    {
+                                    let applied =
+                                        pages.contains(&self.page) && self.active_stamp().is_some();
+                                    let mark = if applied {
                                         tr("Watermarked", "有水印")
                                     } else {
                                         tr("No watermark", "无水印")
@@ -1607,6 +1791,22 @@ fn parse_color_hex(text: &str) -> Option<Color32> {
     ))
 }
 
+const STYLE_VALUE_WIDTH: f32 = 60.;
+
+fn slider_with_value<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    unit: &str,
+    palette: &workspace::Palette,
+) {
+    style_slider(ui, value, range.clone(), palette);
+    ui.add_sized(
+        [STYLE_VALUE_WIDTH, 24.],
+        egui::DragValue::new(value).range(range).suffix(unit),
+    );
+}
+
 fn style_slider<T: egui::emath::Numeric>(
     ui: &mut Ui,
     value: &mut T,
@@ -1685,6 +1885,7 @@ mod tests {
     #[test]
     fn text_preview_matches_bilinear_mask_sampling() {
         let stamp = Stamp {
+            edge: None,
             ink: Ink::Text {
                 coverage: GrayImage::from_raw(3, 2, vec![0, 78, 255, 189, 16, 64]).unwrap(),
                 color: [20, 30, 40],
@@ -1730,6 +1931,174 @@ mod tests {
         picker.refresh_values();
         assert_eq!(picker.rgb, ["23", "95", "136"]);
         assert_eq!(picker.hex, "#175F88");
+    }
+
+    #[test]
+    fn picture_changes_keep_following_controls_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir
+            .path()
+            .join("a-very-long-filename-that-needs-truncation.png");
+        DynamicImage::new_rgba8(40, 120).save(&image).unwrap();
+        let other = dir.path().join("wide.png");
+        DynamicImage::new_rgba8(160, 30).save(&other).unwrap();
+        for seal in [false, true] {
+            let ctx = Context::default();
+            crate::localization::install_fonts(&ctx);
+            workspace::install_styles(&ctx);
+            let empty = || {
+                if seal {
+                    Form::seal()
+                } else {
+                    Form {
+                        kind: WatermarkKind::Image,
+                        ..Default::default()
+                    }
+                }
+            };
+            let mut form = empty();
+            let positions = |form: &mut Form| {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(270., 850.),
+                        )),
+                        max_texture_side: Some(4096),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = form.settings(ui, 0, 4, 3, &[]);
+                        });
+                    },
+                );
+                let labels = if seal {
+                    [
+                        tr("Remove white background", "去除白色背景"),
+                        tr("Width", "印章宽度"),
+                        tr("Page range", "盖章范围"),
+                    ]
+                } else {
+                    [
+                        tr("Size", "大小"),
+                        tr("Opacity", "不透明度"),
+                        tr("Apply to", "应用范围"),
+                    ]
+                };
+                labels.map(|label| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos.y),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing {label}"))
+                })
+            };
+            positions(&mut form);
+            let start = positions(&mut form);
+            for path in [&image, &other] {
+                form.load_picture(path);
+                assert!(form.active_stamp().is_some());
+                assert_eq!(positions(&mut form), start);
+                assert_eq!(positions(&mut form), start);
+            }
+            assert_eq!(positions(&mut empty()), start);
+        }
+    }
+
+    #[test]
+    fn watermark_values_accept_click_and_typing_in_both_modes() {
+        for kind in [WatermarkKind::Text, WatermarkKind::Image] {
+            let ctx = Context::default();
+            crate::localization::install_fonts(&ctx);
+            workspace::install_styles(&ctx);
+            let mut form = Form {
+                kind,
+                opening: false,
+                ..Form::default()
+            };
+            if kind == WatermarkKind::Image {
+                form.picture = Some(Picture {
+                    filename: "sample.png".into(),
+                    stamp: Stamp::from_image(DynamicImage::new_rgba8(80, 40), 30, 30),
+                    thumbnail: None,
+                });
+            }
+            let draw = |form: &mut Form, events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(270., 800.),
+                        )),
+                        max_texture_side: Some(4096),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = form.settings(ui, 0, 4, 3, &[]);
+                        });
+                    },
+                )
+            };
+            draw(&mut form, vec![]);
+            let edit = |form: &mut Form, shown: &str, input: &str| {
+                let output = draw(form, vec![]);
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text().replace('−', "-") == shown => {
+                            assert!(shape.clip_rect.contains_rect(t.visual_bounding_rect()));
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {shown}"));
+                let click = |pressed| egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                };
+                draw(
+                    form,
+                    vec![egui::Event::PointerMoved(pos), click(true), click(false)],
+                );
+                draw(form, vec![egui::Event::Text(input.into())]);
+                draw(
+                    form,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    }],
+                );
+            };
+            if kind == WatermarkKind::Text {
+                edit(&mut form, "26", "37");
+                assert_eq!(form.stamp.as_ref().unwrap().0.size, 37);
+            } else {
+                edit(&mut form, "30%", "68");
+                assert_eq!(form.picture_size, 68);
+                assert_eq!(
+                    form.active_stamp().unwrap().size.x,
+                    DESIGN_PAGE_WIDTH * 68. / 100.
+                );
+            }
+            edit(&mut form, "30%", "74");
+            assert_eq!(form.active_stamp().unwrap().opacity, 74);
+            edit(&mut form, "-28°", "-47");
+            assert_eq!(form.angle, -47);
+            edit(&mut form, "74%", "120");
+            assert_eq!(form.style.opacity, 100);
+        }
     }
 
     #[test]
@@ -1855,7 +2224,7 @@ mod tests {
                     },
                     |context| {
                         egui::CentralPanel::default().show(context, |ui| {
-                            form.show(ui, &document, 0);
+                            form.show(ui, &document, 0, &[]);
                         });
                     },
                 );
@@ -1905,7 +2274,7 @@ mod tests {
         for _ in 0..2 {
             let _ = context.run(egui::RawInput::default(), |context| {
                 egui::CentralPanel::default().show(context, |ui| {
-                    form.show(ui, &document, 0);
+                    form.show(ui, &document, 0, &[]);
                 });
             });
         }
@@ -1933,7 +2302,7 @@ mod tests {
                 },
                 |context| {
                     egui::CentralPanel::default().show(context, |ui| {
-                        form.show(ui, &document, 0);
+                        form.show(ui, &document, 0, &[]);
                     });
                 },
             );
@@ -1969,7 +2338,7 @@ mod tests {
             },
             |context| {
                 egui::CentralPanel::default().show(context, |ui| {
-                    form.show(ui, &document, 0);
+                    form.show(ui, &document, 0, &[]);
                 });
             },
         );
@@ -1992,7 +2361,7 @@ mod tests {
                 },
                 |context| {
                     egui::CentralPanel::default().show(context, |ui| {
-                        form.show(ui, &document, 0);
+                        form.show(ui, &document, 0, &[]);
                     });
                 },
             );
@@ -2011,7 +2380,7 @@ mod tests {
         form.style = original_style;
         let _ = context.run(egui::RawInput::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| {
-                form.show(ui, &document, 0);
+                form.show(ui, &document, 0, &[]);
             });
         });
         let pages = form.pages(0, 3).unwrap();
@@ -2035,7 +2404,35 @@ mod tests {
         staged.save_edited_copy(&source, &copy).unwrap();
         assert_eq!(std::fs::read(&source).unwrap(), original);
         let reopened = pdf::Document::open(engine, &copy, None).unwrap();
+        let snapshot = document.watermark_snapshot().unwrap();
+        let plan = form.copy_plan().unwrap();
+        let background_path = directory.path().join("background.pdf");
+        let target = background_path.clone();
+        let input = source.clone();
+        let selected = pages.clone();
+        let mut job = crate::background::Job::start(
+            "Watermark",
+            Some(target.clone()),
+            Some(selected.len()),
+            context.clone(),
+            move |progress| {
+                let staged = pdf::Document::from_snapshot(engine, snapshot, None)
+                    .map_err(|e| e.to_string())?;
+                staged.apply_copy_plan(&plan, &selected, progress)?;
+                progress.start_commit()?;
+                staged.save_edited_copy(&input, &target)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        job.wait().unwrap();
+        assert_eq!(job.completed(), 2);
+        let background = pdf::Document::open(engine, &background_path, None).unwrap();
         for page in 0..3 {
+            assert_eq!(
+                background.render_watermark_preview(page).unwrap(),
+                reopened.render_watermark_preview(page).unwrap()
+            );
             let before = document.render_reader_page(page, true).unwrap();
             let after = reopened.render_reader_page(page, true).unwrap();
             assert_eq!(before.size, after.size);

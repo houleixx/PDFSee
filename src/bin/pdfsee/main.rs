@@ -14,6 +14,7 @@ mod dde_caption;
 mod editing;
 mod highlight;
 mod image_convert;
+mod instance;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux_desktop.rs"]
 mod linux_desktop;
@@ -61,14 +62,13 @@ use reader::Reader;
 use std::{path::PathBuf, sync::Arc};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = pdf::load_engine().map(Arc::new);
     let mut arguments = std::env::args_os().skip(1).peekable();
     if arguments
         .peek()
         .is_some_and(|argument| argument == "--check-runtime")
     {
         arguments.next();
-        let engine = engine?;
+        let engine = pdf::load_engine()?;
         if let Some(path) = arguments.next() {
             let document = pdf::Document::open(&engine, &PathBuf::from(path), None)?;
             let page = document.render(0)?;
@@ -89,6 +89,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    let paths: Vec<_> = arguments.map(PathBuf::from).collect();
+    let owner = match instance::launch(&paths) {
+        Ok(instance::Launch::Forwarded) => return Ok(()),
+        Ok(instance::Launch::Window(owner)) => owner,
+        Err(error) => {
+            eprintln!("Window forwarding unavailable: {error}");
+            None
+        }
+    };
+    let engine = pdf::load_engine().map(Arc::new);
     let icon = image::load_from_memory(include_bytes!("../../../resources/icons/pdfsee-icon.png"))?
         .into_rgba8();
     let options = eframe::NativeOptions {
@@ -105,6 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
+    let document_viewport = options.viewport.clone();
     #[cfg(windows)]
     let (options, restore_maximized) = {
         let mut options = options;
@@ -134,10 +145,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 macos_open::attach(&creation.egui_ctx);
                 let mut reader = Reader::new(
                     engine.as_ref().map_err(String::as_str),
-                    arguments.map(PathBuf::from).collect(),
+                    paths.into(),
                     creation.storage,
                     &creation.egui_ctx,
                 );
+                reader.inbox = owner.map(|owner| owner.listen(creation.egui_ctx.clone()));
                 reader.enable_background_open(scope);
                 #[cfg(target_os = "macos")]
                 let reader = {
@@ -151,7 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     reader.startup_window = startup_window;
                     reader
                 };
-                Ok(Box::new(reader))
+                Ok(Box::new(reader::Desktop::new(reader, document_viewport)))
             }),
         )
     })?;
