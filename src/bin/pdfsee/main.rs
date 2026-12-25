@@ -49,6 +49,9 @@ mod update_download;
 mod updates;
 mod watermark;
 #[cfg(windows)]
+#[path = "platform/windows_rendering.rs"]
+mod windows_rendering;
+#[cfg(windows)]
 #[path = "platform/windows_startup.rs"]
 mod windows_startup;
 #[cfg(windows)]
@@ -90,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let paths: Vec<_> = arguments.map(PathBuf::from).collect();
-    let owner = match instance::launch(&paths) {
+    let mut owner = match instance::launch(&paths) {
         Ok(instance::Launch::Forwarded) => return Ok(()),
         Ok(instance::Launch::Window(owner)) => owner,
         Err(error) => {
@@ -98,6 +101,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         }
     };
+    #[cfg(windows)]
+    windows_rendering::install_panic_logger();
+
     let engine = pdf::load_engine().map(Arc::new);
     let icon = image::load_from_memory(include_bytes!("../../../resources/icons/pdfsee-icon.png"))?
         .into_rgba8();
@@ -115,57 +121,88 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    let document_viewport = options.viewport.clone();
     #[cfg(windows)]
-    let (options, restore_maximized) = {
-        let mut options = options;
-        let restore_maximized = std::rc::Rc::new(std::cell::Cell::new(false));
-        let saved = restore_maximized.clone();
-        options.window_builder = Some(Box::new(move |viewport| {
-            saved.set(viewport.maximized.unwrap_or(false));
-            viewport.with_maximized(false)
-        }));
-        (options, restore_maximized)
-    };
+    let mut renderers = windows_rendering::renderers().into_iter().peekable();
+    #[cfg(not(windows))]
+    let mut renderers = [eframe::Renderer::Glow].into_iter().peekable();
+    while let Some(renderer) = renderers.next() {
+        let mut options = options.clone();
+        options.renderer = renderer;
+        #[cfg(windows)]
+        windows_rendering::configure(&mut options);
+        let document_viewport = options.viewport.clone();
+        #[cfg(windows)]
+        let (options, restore_maximized) = {
+            let mut options = options;
+            let restore_maximized = std::rc::Rc::new(std::cell::Cell::new(false));
+            let saved = restore_maximized.clone();
+            options.window_builder = Some(Box::new(move |viewport| {
+                saved.set(viewport.maximized.unwrap_or(false));
+                viewport.with_maximized(false)
+            }));
+            (options, restore_maximized)
+        };
 
-    #[cfg(target_os = "macos")]
-    let open_events = macos_open::Registration::start();
+        #[cfg(target_os = "macos")]
+        let open_events = macos_open::Registration::start();
 
-    std::thread::scope(|scope| {
-        eframe::run_native(
-            "PDFSee",
-            options,
-            Box::new(|creation| {
-                #[cfg(windows)]
-                let startup_window =
-                    windows_startup::StartupWindow::prepare(creation, restore_maximized.get());
-                localization::install_fonts(&creation.egui_ctx);
-                workspace::install_styles(&creation.egui_ctx);
-                #[cfg(target_os = "macos")]
-                macos_open::attach(&creation.egui_ctx);
-                let mut reader = Reader::new(
-                    engine.as_ref().map_err(String::as_str),
-                    paths.into(),
-                    creation.storage,
-                    &creation.egui_ctx,
-                );
-                reader.inbox = owner.map(|owner| owner.listen(creation.egui_ctx.clone()));
-                reader.enable_background_open(scope);
-                #[cfg(target_os = "macos")]
-                let reader = {
-                    let mut reader = reader;
-                    reader.install_native_menu(open_events);
-                    reader
-                };
-                #[cfg(windows)]
-                let reader = {
-                    let mut reader = reader;
-                    reader.startup_window = startup_window;
-                    reader
-                };
-                Ok(Box::new(reader::Desktop::new(reader, document_viewport)))
-            }),
-        )
-    })?;
-    Ok(())
+        #[cfg(windows)]
+        let mut created = false;
+        #[cfg(windows)]
+        windows_rendering::log(&format!("Starting PDFSee {} with {renderer:?}", env!("CARGO_PKG_VERSION")));
+        let result = std::thread::scope(|scope| {
+            eframe::run_native(
+                "PDFSee",
+                options,
+                Box::new(|creation| {
+                    #[cfg(windows)]
+                    {
+                        created = true;
+                        windows_rendering::log_adapter(creation);
+                    }
+                    #[cfg(windows)]
+                    let startup_window =
+                        windows_startup::StartupWindow::prepare(creation, restore_maximized.get());
+                    localization::install_fonts(&creation.egui_ctx);
+                    workspace::install_styles(&creation.egui_ctx);
+                    #[cfg(target_os = "macos")]
+                    macos_open::attach(&creation.egui_ctx);
+                    let mut reader = Reader::new(
+                        engine.as_ref().map_err(String::as_str),
+                        paths.clone().into(),
+                        creation.storage,
+                        &creation.egui_ctx,
+                    );
+                    reader.inbox = owner.take().map(|owner| owner.listen(creation.egui_ctx.clone()));
+                    reader.enable_background_open(scope);
+                    #[cfg(target_os = "macos")]
+                    let reader = {
+                        let mut reader = reader;
+                        reader.install_native_menu(open_events);
+                        reader
+                    };
+                    #[cfg(windows)]
+                    let reader = {
+                        let mut reader = reader;
+                        reader.startup_window = startup_window;
+                        reader
+                    };
+                    Ok(Box::new(reader::Desktop::new(reader, document_viewport)))
+                }),
+            )
+        });
+        #[cfg(windows)]
+        if let Err(error) = &result {
+            windows_rendering::log(&format!("{renderer:?} failed: {error:?}"));
+            if !created && renderers.peek().is_some() {
+                // eframe caches its native event loop for run_and_return (the
+                // default). Retry only if no Reader or inbox was ever started.
+                continue;
+            }
+            windows_rendering::report_failure();
+        }
+        return result.map_err(Into::into);
+
+    }
+    unreachable!("At least one renderer must be configured")
 }
