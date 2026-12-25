@@ -39,6 +39,8 @@ PDFSee 是一款用 Rust 构建的开源桌面 PDF 工具，使用 PDFium 渲染
 
 安装后可在应用内检查更新，也可按需将 PDFSee 设置为默认 PDF 阅读器。
 
+Windows 版优先使用 Direct3D 12 硬件加速。如果初始化失败，PDFSee 会在独立进程中检测 OpenGL，检测通过后尝试使用 OpenGL。如检测失败、超过 5 秒或 OpenGL 初始化返回错误，程序会尝试使用系统提供的 Direct3D 12 软件渲染器。无需手动设置。启动日志位于 `%LOCALAPPDATA%\PDFSee\startup.log`。
+
 ## 本地运行
 
 建议使用 Rust 1.89 或更新版本。下载与操作系统和 CPU 架构匹配的 [PDFium 7350](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F7350)，解压后通过 `PDFSEE_PDFIUM_PATH` 指定动态库的绝对路径。

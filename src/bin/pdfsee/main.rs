@@ -48,6 +48,9 @@ mod text_box;
 mod update_download;
 mod updates;
 mod watermark;
+#[cfg(any(windows, test))]
+#[path = "platform/windows_graphics_plan.rs"]
+mod windows_graphics_plan;
 #[cfg(windows)]
 #[path = "platform/windows_rendering.rs"]
 mod windows_rendering;
@@ -66,6 +69,13 @@ use std::{path::PathBuf, sync::Arc};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args_os().skip(1).peekable();
+    #[cfg(windows)]
+    if arguments
+        .peek()
+        .is_some_and(|arg| arg == windows_rendering::PROBE_ARG)
+    {
+        return windows_rendering::run_probe();
+    }
     if arguments
         .peek()
         .is_some_and(|argument| argument == "--check-runtime")
@@ -122,14 +132,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     #[cfg(windows)]
-    let mut renderers = windows_rendering::renderers().into_iter().peekable();
+    let mut renderers = windows_graphics_plan::attempts(
+        std::env::var("PDFSEE_RENDERER").ok().as_deref(),
+        windows_rendering::probe_opengl,
+    )
+    .peekable();
     #[cfg(not(windows))]
     let mut renderers = [eframe::Renderer::Glow].into_iter().peekable();
-    while let Some(renderer) = renderers.next() {
+    while let Some(attempt) = renderers.next() {
         let mut options = options.clone();
-        options.renderer = renderer;
         #[cfg(windows)]
-        windows_rendering::configure(&mut options);
+        windows_rendering::configure(&mut options, attempt);
+        #[cfg(not(windows))]
+        {
+            options.renderer = attempt;
+        }
         let document_viewport = options.viewport.clone();
         #[cfg(windows)]
         let (options, restore_maximized) = {
@@ -150,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut created = false;
         #[cfg(windows)]
         windows_rendering::log(&format!(
-            "Starting PDFSee {} with {renderer:?}",
+            "Starting PDFSee {} with {attempt:?}",
             env!("CARGO_PKG_VERSION")
         ));
         let result = std::thread::scope(|scope| {
@@ -198,7 +215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         #[cfg(windows)]
         if let Err(error) = &result {
-            windows_rendering::log(&format!("{renderer:?} failed: {error:?}"));
+            windows_rendering::log(&format!("{attempt:?} failed: {error:?}"));
             if !created && renderers.peek().is_some() {
                 // eframe caches its native event loop for run_and_return (the
                 // default). Retry only if no Reader or inbox was ever started.

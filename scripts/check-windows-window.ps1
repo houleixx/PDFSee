@@ -23,6 +23,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 $stdout = Join-Path $work 'stdout.log'
 $stderr = Join-Path $work 'stderr.log'
 $log = Join-Path $env:LOCALAPPDATA 'PDFSee/startup.log'
+$previousLines = if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log).Count } else { 0 }
 $app = $null
 try {
     $parameters = @{
@@ -60,10 +61,19 @@ try {
     if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000)) { throw 'PDFSee did not close normally' }
     if ($app.ExitCode -ne 0) { throw "PDFSee exited with $($app.ExitCode)" }
     if (-not (Test-Path -LiteralPath $log)) { throw 'Missing startup diagnostic log' }
-    $entries = Get-Content -LiteralPath $log | Where-Object { $_.Contains("[PID $($app.Id)]") }
-    # Also accept the redirected native error stream for diagnostics; check PID-specific log.
+    # Ignore old launches even when Windows recycles a PID.
+    $entries = Get-Content -LiteralPath $log | Select-Object -Skip $previousLines | Where-Object { $_.Contains("[PID $($app.Id)]") }
     if (-not ($entries -match 'Graphics adapter:')) { throw 'No initialized graphics adapter recorded' }
-    if ($Renderer -eq 'dx12' -and -not ($entries -match 'Dx12')) { throw 'Expected D3D12 adapter' }
+    if ($Renderer -eq 'dx12' -and -not ($entries -match 'Graphics adapter: .*Dx12')) { throw 'Expected D3D12 adapter' }
+    $probed = $entries -match 'OpenGL hardware probe:'
+    if ($Renderer -eq 'glow-first' -and -not $probed) { throw 'OpenGL probe did not run' }
+    if ($Renderer -eq 'auto') {
+        if (-not ($entries -match 'Starting PDFSee .* with HardwareDx12')) { throw 'Expected hardware DX12 first' }
+        if (($entries -match 'Graphics adapter: .*Dx12, Cpu') -and -not $probed) { throw 'Skipped OpenGL before software DX12' }
+        if (($entries -match 'Graphics adapter: .*Dx12, (DiscreteGpu|IntegratedGpu)') -and $probed) { throw 'Unexpected OpenGL probe on hardware DX12' }
+    }
+    if ($Renderer -ne 'glow' -and ($entries -match 'Graphics adapter: OpenGL') -and
+        -not ($entries -match 'OpenGL hardware probe: Ok\(true\)')) { throw 'OpenGL started without a successful probe' }
     $entries | Write-Host
 } finally {
     if ($null -ne $app) {
