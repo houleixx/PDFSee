@@ -1,0 +1,170 @@
+name: Windows renderer compatibility
+on:
+  push:
+    branches: ['fix/windows-renderer-startup']
+permissions:
+  contents: read
+env:
+  RUST_VERSION: '1.89.0'
+  CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo +"$RUST_VERSION" update --workspace
+          cargo +"$RUST_VERSION" metadata --locked --no-deps --format-version 1 > /dev/null
+          git diff --stat Cargo.lock
+      - uses: actions/upload-artifact@v7
+        with:
+          name: resolved-lock
+          path: Cargo.lock
+          if-no-files-found: error
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: resolved-lock
+          path: .
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build and run desktop tests
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          $toolchain = "$env:RUST_VERSION-$env:RUST_TARGET"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RUSTUP_TOOLCHAIN = $toolchain
+          $work = Join-Path $env:RUNNER_TEMP 'pdfsee-smoke'
+          python scripts/desktop-smoke.py $work
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/package-desktop.py --format zip --pdfium-archive "$work/pdfium.tgz" --smoke-pdf "$work/smoke.pdf"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/*.zip*
+          if-no-files-found: error
+  installer:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: resolved-lock
+          path: .
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-x64
+          path: windows-zips
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-arm64
+          path: windows-zips
+      - run: choco install nsis --yes --no-progress
+        shell: pwsh
+      - run: python scripts/package-desktop.py --windows-universal windows-zips
+        shell: pwsh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-windows-installer
+          path: dist/*.exe*
+          if-no-files-found: error
+  verify:
+    needs: installer
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v5
+        with:
+          name: test-windows-installer
+          path: installer
+      - name: Install, verify runtime, open normal window and PDF, test fallback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber | Format-List
+          Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion | Format-List
+          $work = Join-Path $env:RUNNER_TEMP 'pdfsee-verify'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $destination = Join-Path $work 'installed'
+          $sample = Join-Path $work 'smoke.pdf'
+          python -c "import runpy, sys; from pathlib import Path; runpy.run_path('scripts/desktop-smoke.py')['write_sample'](Path(sys.argv[1]))" $sample
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = Get-Item installer/*.exe
+          $p = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$destination" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Install failed: $($p.ExitCode)" }
+          $exe = Join-Path $destination 'pdfsee.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList @('--check-runtime', "`"$sample`"") -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "PDFium check failed: $($p.ExitCode)" }
+          & scripts/check-windows-window.ps1 -Exe $exe -Renderer dx12
+          & scripts/check-windows-window.ps1 -Exe $exe -Pdf $sample -Renderer auto
+          & scripts/check-windows-window.ps1 -Exe $exe -Renderer glow-first
+          $uninstaller = Join-Path $destination 'Uninstall PDFSee.exe'
+          $p = Start-Process -FilePath $uninstaller -ArgumentList "/S _?=$destination" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path $exe)) { throw 'Uninstall failed' }
+  commit-lock:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: fix/windows-renderer-startup
+      - uses: actions/download-artifact@v5
+        with:
+          name: resolved-lock
+          path: .
+      - name: Commit exact tested dependency lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if git diff --quiet -- Cargo.lock; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Cargo.lock
+          git commit -m 'Lock tested Windows D3D12 dependencies'
+          git push origin HEAD:refs/heads/fix/windows-renderer-startup
