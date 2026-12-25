@@ -17,7 +17,11 @@ pub(super) fn configure(options: &mut NativeOptions) {
     if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         // Do not depend on a Vulkan ICD, a supported OpenGL driver, or DXC DLLs.
         setup.instance_descriptor.backends = wgpu::Backends::DX12;
-        setup.instance_descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        setup
+            .instance_descriptor
+            .backend_options
+            .dx12
+            .shader_compiler = wgpu::Dx12Compiler::Fxc;
     }
 }
 
@@ -35,7 +39,11 @@ pub(super) fn log(message: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
@@ -69,14 +77,22 @@ pub(super) fn report_failure() {
     // SAFETY: both strings are NUL-terminated and remain alive during the call.
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-        MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 
 pub(super) fn log_adapter(creation: &eframe::CreationContext<'_>) {
     if let Some(state) = creation.wgpu_render_state.as_ref() {
         let info = state.adapter.get_info();
-        log(&format!("Graphics adapter: {} ({:?}, {:?})", info.name, info.backend, info.device_type));
+        log(&format!(
+            "Graphics adapter: {} ({:?}, {:?})",
+            info.name, info.backend, info.device_type
+        ));
     } else {
         log("Graphics adapter: OpenGL");
     }

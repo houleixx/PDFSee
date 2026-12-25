@@ -149,7 +149,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(windows)]
         let mut created = false;
         #[cfg(windows)]
-        windows_rendering::log(&format!("Starting PDFSee {} with {renderer:?}", env!("CARGO_PKG_VERSION")));
+        windows_rendering::log(&format!(
+            "Starting PDFSee {} with {renderer:?}",
+            env!("CARGO_PKG_VERSION")
+        ));
         let result = std::thread::scope(|scope| {
             eframe::run_native(
                 "PDFSee",
@@ -173,7 +176,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         creation.storage,
                         &creation.egui_ctx,
                     );
-                    reader.inbox = owner.take().map(|owner| owner.listen(creation.egui_ctx.clone()));
+                    reader.inbox = owner
+                        .take()
+                        .map(|owner| owner.listen(creation.egui_ctx.clone()));
                     reader.enable_background_open(scope);
                     #[cfg(target_os = "macos")]
                     let reader = {
@@ -202,7 +207,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             windows_rendering::report_failure();
         }
         return result.map_err(Into::into);
-
     }
     unreachable!("At least one renderer must be configured")
 }
