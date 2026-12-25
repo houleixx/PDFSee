@@ -7,7 +7,7 @@ PDFSee 是一款用 Rust 构建的开源桌面 PDF 工具，使用 PDFium 渲染
 [PDFSee 官网](https://pdfsee.pages.dev/) · [下载最新版](https://github.com/houleixx/PDFSee/releases/latest) · [更新日志](CHANGELOG.md)
 
 <picture>
-  <img src="docs/images/reader-window-light-aae71b2f.png" alt="macOS 上的 PDFSee 完整窗口，标题栏显示 Coastal Atlas.pdf，左侧为工具导航和页面缩略图">
+  <img src="https://pdfsee.pages.dev/github-images/reader-window.png" alt="macOS 上的 PDFSee 完整窗口，标题栏显示 Coastal Atlas.pdf，左侧为工具导航和页面缩略图">
 </picture>
 
 ## 核心功能

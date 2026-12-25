@@ -47,6 +47,8 @@ website/
     social-preview-*.jpg        # 中英文社交分享图（1200×630）
     hero-app-preview-*.webp     # 中英文首页完整窗口截图（1994×1414，含 macOS 原生标题栏，无外侧留白，边框、圆角和阴影与功能图共用 CSS）
     feature-*.webp              # 八组功能截图，普通版 1188×792，高分屏版 2160×1440
+  github-images/
+    reader-window.png          # GitHub README 展示截图
   _worker.js                    # 版本检查和 GitHub Releases 下载代理
   _routes.json                  # 函数路由
   robots.txt
@@ -62,6 +64,10 @@ website/
 - 首屏截取完整窗口，保留 macOS 浅色原生标题栏和窗口控制按钮，去掉窗口外侧的系统阴影。若系统使用深色外观，需单独核对标题栏和应用内容均为浅色。社交分享图使用同一语言的首屏截图。
 - 功能图仅截取应用内容区，保留侧边栏，不含系统标题栏。依次展示阅读、批注、合并、按书签拆分、转换、压缩、水印和骑缝章。普通版与高分屏版使用同一画面，分别写入 `src` 和 `srcset`。
 - 文件名以语言代码、可选的 `-2x` 和 SHA-256 摘要的前八位结尾。更新图片或样式时，请更换文件名中的内容哈希，并同步更新中英文首页的引用，避免 CDN 继续提供旧资源。
+
+### GitHub 文档截图
+
+GitHub README 的实际应用截图通过 `https://pdfsee.pages.dev/github-images/` 引用，发布图片统一存放在 `github-images/`，与官网首页的 `assets/` 分开管理。保留 `../docs/images/` 中的原始截图；更新原图时同步替换 `github-images/reader-window.png`，保持两处内容一致。此目录采用固定文件名并在使用缓存前重新验证；如果 GitHub 图片代理仍显示旧图，可更换文件名并同步更新 README 的引用。
 
 ## 搜索与分享
 
