@@ -60,7 +60,7 @@ try {
     if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000)) { throw 'PDFSee did not close normally' }
     if ($app.ExitCode -ne 0) { throw "PDFSee exited with $($app.ExitCode)" }
     if (-not (Test-Path -LiteralPath $log)) { throw 'Missing startup diagnostic log' }
-    $entries = Get-Content -LiteralPath $log | Where-Object { $_ -like "*[[]PID $($app.Id)[]]*" }
+    $entries = Get-Content -LiteralPath $log | Where-Object { $_.Contains("[PID $($app.Id)]") }
     # Also accept the redirected native error stream for diagnostics; check PID-specific log.
     if (-not ($entries -match 'Graphics adapter:')) { throw 'No initialized graphics adapter recorded' }
     if ($Renderer -eq 'dx12' -and -not ($entries -match 'Dx12')) { throw 'Expected D3D12 adapter' }
