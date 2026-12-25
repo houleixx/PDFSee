@@ -275,6 +275,10 @@ jobs:
             '--check-runtime', "`"$sample`""
           ) -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Installed PDFSee exited with $($result.ExitCode)" }
+          # Runtime-only checks cannot detect a broken graphics context.
+          & scripts/check-windows-window.ps1 -Exe $exe -Renderer dx12
+          & scripts/check-windows-window.ps1 -Exe $exe -Pdf $sample -Renderer auto
+          & scripts/check-windows-window.ps1 -Exe $exe -Renderer glow-first
           $lock = [IO.File]::Open("$destination/pdfsee.exe", 'Open', 'Read', 'Read')
           try {
             $result = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$destination" -Wait -PassThru
