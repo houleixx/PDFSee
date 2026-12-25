@@ -48,7 +48,7 @@ website/
     hero-app-preview-*.webp     # 中英文首页完整窗口截图（1994×1414，含 macOS 原生标题栏，无外侧留白，边框、圆角和阴影与功能图共用 CSS）
     feature-*.webp              # 八组功能截图，普通版 1188×792，高分屏版 2160×1440
   github-images/
-    reader-window.png          # GitHub README 展示截图
+    reader-window.webp         # GitHub README 展示截图
   _worker.js                    # 版本检查和 GitHub Releases 下载代理
   _routes.json                  # 函数路由
   robots.txt
@@ -67,7 +67,7 @@ website/
 
 ### GitHub 文档截图
 
-GitHub README 的实际应用截图通过 `https://pdfsee.pages.dev/github-images/` 引用，发布图片统一存放在 `github-images/`，与官网首页的 `assets/` 分开管理。保留 `../docs/images/` 中的原始截图；更新原图时同步替换 `github-images/reader-window.png`，保持两处内容一致。此目录采用固定文件名并在使用缓存前重新验证；如果 GitHub 图片代理仍显示旧图，可更换文件名并同步更新 README 的引用。
+GitHub README 的实际应用截图通过 `https://pdfsee.pages.dev/github-images/` 引用，发布图片统一存放在 `github-images/`，与官网首页的 `assets/` 分开管理。保留 `../docs/images/` 中的历史原始截图；当前发布图使用中文首页实际阅读窗口截图（包含骑缝章入口）。更新中文首屏截图时，同步将新版复制为 `github-images/reader-window.webp`。此目录采用固定文件名并在使用缓存前重新验证；如果 GitHub 图片代理仍显示旧图，可更换文件名并同步更新 README 的引用。
 
 ## 搜索与分享
 
