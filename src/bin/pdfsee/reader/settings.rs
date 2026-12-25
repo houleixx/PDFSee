@@ -182,13 +182,17 @@ impl Reader<'_> {
                                     ui.radio_value(&mut self.page_layout, layout, name);
                                 }
                                 ui.separator();
-                                row(ui, tr("Show tools sidebar", "显示工具侧栏"), |ui| {
-                                    if toggle(ui, self.preferred_rail_visible) {
-                                        self.preferred_rail_visible = !self.preferred_rail_visible;
-                                        self.rail_visible = self.documents.is_empty()
-                                            || self.preferred_rail_visible;
-                                    }
-                                });
+                                row(
+                                    ui,
+                                    tr("Show tools sidebar when reading", "阅读时显示工具侧栏"),
+                                    |ui| {
+                                        if toggle(ui, self.preferred_rail_visible) {
+                                            self.preferred_rail_visible = !self.preferred_rail_visible;
+                                            self.rail_visible = self.documents.is_empty()
+                                                || self.preferred_rail_visible;
+                                        }
+                                    },
+                                );
                             }
                             Section::About => {
                                 close |= self.about.settings_panel(ui);
@@ -365,7 +369,7 @@ fn preferences_fit_minimum_window_and_keep_theme_choices_visible() {
                 Section::Reading,
                 vec![
                     tr("Page layout", "阅读布局"),
-                    tr("Show tools sidebar", "显示工具侧栏"),
+                    tr("Show tools sidebar when reading", "阅读时显示工具侧栏"),
                 ],
             ),
             (
