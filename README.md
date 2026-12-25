@@ -79,6 +79,8 @@ cargo test --locked -- --include-ignored
 
 可用 `cargo run --locked -- --check-runtime "/path/to/sample.pdf"` 检查 PDFium 是否能加载并渲染样本。Release 构建产物位于 `target/release/`。
 
+在 Windows 上分发程序时，请使用 `python scripts/package-desktop.py --format zip` 构建。打包脚本为 x64 和 ARM64 静态链接 MSVC 运行库，并检查 `pdfsee.exe` 和 `pdfium.dll` 的导入表。直接运行 `cargo build --release` 不会启用这项打包配置。
+
 单独测试骑缝章处理长文档的速度时，建议使用优化构建并关闭其他高负载任务。
 
 ```sh

@@ -10,6 +10,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -84,6 +85,9 @@ def build(debug: bool, target: str | None) -> tuple[Path, str, Path | None]:
     ]
     if target is not None:
         command.extend(("--target", target))
+        if target.endswith("-windows-msvc"):
+            # An explicit target keeps CRT flags off host-side proc macros and build scripts.
+            command.extend(("--config", f'target.{target}.rustflags=["-Ctarget-feature=+crt-static"]'))
     if not debug:
         command.append("--release")
     process = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
@@ -357,14 +361,52 @@ def windows_setup(version: str, destination: Path, payloads: dict[str, Path]) ->
         ROOT / "scripts" / "windows-installer.nsi")
 
 
-def check_windows_machine(path: Path, machine: int) -> None:
-    with path.open("rb") as binary:
-        if binary.read(2) != b"MZ":
-            raise ValueError(f"Invalid Windows executable: {path}")
-        binary.seek(60)
-        binary.seek(int.from_bytes(binary.read(4), "little"))
-        if binary.read(4) != b"PE\0\0" or int.from_bytes(binary.read(2), "little") != machine:
-            raise ValueError(f"Unexpected Windows architecture: {path}")
+def windows_imports(path: Path, machine: int) -> set[str]:
+    """Read PE32+ import names without loading code or relying on the build host's DLLs."""
+    data = path.read_bytes()
+    pe, = struct.unpack_from("<I", data, 60)
+    arch, count, optional_size = struct.unpack_from("<HH12xH", data, pe + 4)
+    optional = pe + 24
+    if (data[:2] != b"MZ" or data[pe:pe + 4] != b"PE\0\0" or arch != machine
+            or optional_size < 112 or struct.unpack_from("<H", data, optional)[0] != 0x20B):
+        raise ValueError(f"Unexpected Windows architecture or format: {path}")
+    sections = optional + optional_size
+
+    def offset(rva: int) -> int:
+        for i in range(count):
+            base, size, raw = struct.unpack_from("<III", data, sections + 40 * i + 12)
+            if base <= rva < base + size:
+                return raw + rva - base
+        raise ValueError(f"Invalid PE address in {path}")
+
+    names = set()
+    directories, = struct.unpack_from("<I", data, optional + 108)
+    if directories > (optional_size - 112) // 8:
+        raise ValueError(f"Invalid PE data directories in {path}")
+    # Directory number, descriptor size, offset of DLL name RVA (ordinary and delay imports).
+    for index, stride, field in ((1, 20, 12), (13, 32, 4)):
+        if index >= directories:
+            continue
+        rva, size = struct.unpack_from("<II", data, optional + 112 + 8 * index)
+        if not rva:
+            continue
+        start = offset(rva)
+        for entry in range(start, start + size, stride):
+            name_rva, = struct.unpack_from("<I", data, entry + field)
+            if not name_rva:
+                break
+            name = offset(name_rva)
+            names.add(data[name:data.index(b"\0", name)].decode("ascii").lower())
+    return names
+
+
+def check_windows_payload(directory: Path, arch: str) -> None:
+    machine = {"arm64": 0xAA64, "x64": 0x8664}[arch]
+    for filename in ("pdfsee.exe", "pdfium.dll"):
+        path = directory / filename
+        for dll in windows_imports(path, machine):
+            if dll.startswith(("vcruntime", "msvcp14", "concrt14", "vcomp14", "vccorlib14")):
+                raise ValueError(f"{path} requires {dll}. Build with +crt-static before packaging.")
 
 
 def package_windows_universal(archives: Path, output: Path) -> Path:
@@ -376,7 +418,7 @@ def package_windows_universal(archives: Path, output: Path) -> Path:
     with tempfile.TemporaryDirectory(prefix=".pdfsee-package-", dir=output) as directory:
         work = Path(directory)
         payloads = {}
-        for arch, machine in (("arm64", 0xAA64), ("x64", 0x8664)):
+        for arch in ("arm64", "x64"):
             name = f"PDFSee-windows-{version}-{arch}"
             archive = archives / f"{name}.zip"
             checksum = archive.with_suffix(".zip.sha256").read_text(encoding="utf-8")
@@ -387,8 +429,7 @@ def package_windows_universal(archives: Path, output: Path) -> Path:
                     raise ValueError(f"Unexpected payload directory: {archive}")
                 package_zip.extractall(work)
             payload = work / name
-            check_windows_machine(payload / "pdfsee.exe", machine)
-            check_windows_machine(payload / "pdfium.dll", machine)
+            check_windows_payload(payload, arch)
             payloads[arch] = payload
 
         artifact = work / destination.name
@@ -433,7 +474,8 @@ def package(args: argparse.Namespace) -> Path:
             raise ValueError("--notarize requires a Developer ID in PDFSEE_CODESIGN_IDENTITY.")
         credentials = notarization_credentials()
 
-    executable, version, build_directory = build(args.debug, args.target)
+    build_target = (args.target or host_triple) if runtime.os == "windows" else args.target
+    executable, version, build_directory = build(args.debug, build_target)
     if args.universal:
         other_triple = next(triple for triple in MAC_ARCHES if triple != host_triple)
         other_executable, other_version, other_build_directory = build(args.debug, other_triple)
@@ -478,6 +520,8 @@ def package(args: argparse.Namespace) -> Path:
             combine_macos(native_library, other_library, library)
         else:
             library = package_runtime(runtime, args.pdfium_archive, work, libdir, notices / "PDFium")
+        if runtime.os == "windows":
+            check_windows_payload(app, runtime.arch)
         shutil.copyfile(ROOT / "LICENSE", notices / "PDFSee.txt")
         shutil.copyfile(ROOT / "resources" / "ooxml" / "PptxGenJS-LICENSE.txt", notices / "PptxGenJS.txt")
         shutil.copyfile(ICON / "sidebar" / "LUCIDE-LICENSE.txt", notices / "Lucide.txt")
@@ -554,7 +598,7 @@ def main() -> int:
             print(package_windows_universal(args.windows_universal.resolve(), args.output))
         else:
             print(package(args))
-    except (ValueError, OSError, subprocess.CalledProcessError, tarfile.TarError, zipfile.BadZipFile) as error:
+    except (ValueError, OSError, struct.error, subprocess.CalledProcessError, tarfile.TarError, zipfile.BadZipFile) as error:
         print(f"PDFSee packaging failed: {error}", file=sys.stderr)
         return 1
     return 0
