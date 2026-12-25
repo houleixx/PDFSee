@@ -48,7 +48,7 @@ website/
     hero-app-preview-*.webp     # 中英文首页完整窗口截图（1994×1414，含 macOS 原生标题栏，无外侧留白，边框、圆角和阴影与功能图共用 CSS）
     feature-*.webp              # 八组功能截图，普通版 1188×792，高分屏版 2160×1440
   github-images/
-    reader-window.webp         # GitHub README 展示截图
+    reader-window-framed.webp  # GitHub README 带边框截图
   _worker.js                    # 版本检查和 GitHub Releases 下载代理
   _routes.json                  # 函数路由
   robots.txt
@@ -67,7 +67,7 @@ website/
 
 ### GitHub 文档截图
 
-GitHub README 的实际应用截图通过 `https://pdfsee.pages.dev/github-images/` 引用，发布图片统一存放在 `github-images/`，与官网首页的 `assets/` 分开管理。保留 `../docs/images/` 中的历史原始截图；当前发布图使用中文首页实际阅读窗口截图（包含骑缝章入口）。更新中文首屏截图时，同步将新版复制为 `github-images/reader-window.webp`。此目录采用固定文件名并在使用缓存前重新验证；如果 GitHub 图片代理仍显示旧图，可更换文件名并同步更新 README 的引用。
+GitHub README 的实际应用截图通过 `https://pdfsee.pages.dev/github-images/` 引用，发布图片统一存放在 `github-images/`，与官网首页的 `assets/` 分开管理。保留 `../docs/images/` 中的历史原始截图；当前发布图使用中文首页实际阅读窗口截图（包含骑缝章入口），在原图之外合成透明圆角边框及轻微阴影，以适配 GitHub 桌面端和移动端。官网仍使用不含额外外框的原图，由 CSS 在不同屏幕尺寸下统一设置边框及阴影。更新中文首屏截图时，同步生成 `github-images/reader-window-framed.webp`，不要重绘应用界面。此目录采用固定文件名并在使用缓存前重新验证；如果 GitHub 图片代理仍显示旧图，可更换文件名并同步更新 README 的引用。
 
 ## 搜索与分享
 
