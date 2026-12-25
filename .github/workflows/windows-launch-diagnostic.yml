@@ -1,0 +1,77 @@
+name: Windows release launch diagnostic
+on:
+  push:
+    branches: ['test/windows-launch-1.1.32']
+permissions:
+  contents: read
+jobs:
+  launch:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Install published PDFSee and verify runtime and visible GUI
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List
+          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | Format-List
+          $work = Join-Path $env:RUNNER_TEMP 'pdfsee-launch-test'
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          gh release download v1.1.32 --repo "$env:GITHUB_REPOSITORY" --pattern 'PDFSee-windows-1.1.32-arm64-x64.exe' --dir "$work"
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          $installer = Join-Path $work 'PDFSee-windows-1.1.32-arm64-x64.exe'
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+          if ($hash -ne 'e60878d778d0541a39a1f00b70dfa87718516175b53da0bd381ba1694f250c74') { throw "Release checksum mismatch: $hash" }
+          $destination = Join-Path $work 'installed'
+          $p = Start-Process -FilePath $installer -ArgumentList "/S /D=$destination" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Install failed: $($p.ExitCode)" }
+          $exe = Join-Path $destination 'pdfsee.exe'
+          Get-ChildItem $destination | Select-Object Name, Length
+          $runtime = Start-Process -FilePath $exe -ArgumentList '--check-runtime' -Wait -PassThru
+          Write-Host "Runtime check exit: $($runtime.ExitCode)"
+          if ($runtime.ExitCode -ne 0) { throw 'Runtime check failed' }
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WindowProbe {
+              [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+              [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
+          }
+          '@
+          $start = Get-Date
+          $app = Start-Process -FilePath $exe -WorkingDirectory $destination -PassThru
+          $visible = $false
+          try {
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep -Seconds 1
+              $app.Refresh()
+              if ($app.HasExited) {
+                throw "Normal launch exited: $($app.ExitCode)"
+              }
+              $hwnd = $app.MainWindowHandle
+              if ($hwnd -ne [IntPtr]::Zero) {
+                $cloaked = 0
+                $hr = [WindowProbe]::DwmGetWindowAttribute($hwnd, 14, [ref]$cloaked, 4)
+                $shown = [WindowProbe]::IsWindowVisible($hwnd)
+                Write-Host "Window title: $($app.MainWindowTitle); visible: $shown; DWM result: $hr; cloaked: $cloaked"
+                if ($shown -and $hr -eq 0 -and $cloaked -eq 0 -and $app.Responding) {
+                  $visible = $true
+                  break
+                }
+              }
+            }
+            if (-not $visible) { throw 'Process did not produce a visible, uncloaked, responsive main window' }
+            Write-Host 'PASS: normal PDFSee launch produced a responsive visible main window'
+          } finally {
+            $app.Refresh()
+            if (-not $app.HasExited) {
+              Stop-Process -Id $app.Id -Force
+            }
+            Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$start} -ErrorAction SilentlyContinue | Where-Object {$_.Message -match 'pdfsee|pdfium'} | Select-Object -First 10 TimeCreated, Id, Message | Format-List
+          }
