@@ -48,6 +48,21 @@ const TAB_GAP: f32 = 10.0;
 const TAB_MIN: f32 = 110.0;
 const TAB_MAX: f32 = 215.0;
 
+fn page_layout_options(ui: &mut egui::Ui, layout: &mut PageLayout) -> bool {
+    workspace::radio_menu(
+        ui,
+        layout,
+        [
+            (PageLayout::Single, tr("Single page", "单页连续")),
+            (PageLayout::Two, tr("Two pages", "双页连续")),
+            (
+                PageLayout::Cover,
+                tr("Two pages with cover", "双页连续，封面单页显示"),
+            ),
+        ],
+    )
+}
+
 fn fit_tab_widths(widths: &mut [f32], available: f32) {
     let mut remaining = available - widths.len().saturating_sub(1) as f32 * TAB_GAP;
     if widths.iter().sum::<f32>() <= remaining {
@@ -5335,18 +5350,7 @@ impl eframe::App for Reader<'_> {
                                     zoom_multiplier *= 1.1;
                                 }
                                 workspace::reader_menu(ui, toolbar_icon!("two-pages"), |ui| {
-                                    if workspace::radio_menu(
-                                        ui,
-                                        &mut self.page_layout,
-                                        [
-                                            (PageLayout::Single, tr("Single page", "单页连续")),
-                                            (PageLayout::Two, tr("Two pages", "双页连续")),
-                                            (
-                                                PageLayout::Cover,
-                                                tr("Two pages with cover", "双页连续（独立封面）"),
-                                            ),
-                                        ],
-                                    ) {
+                                    if page_layout_options(ui, &mut self.page_layout) {
                                         ui.close_menu();
                                     }
                                 })

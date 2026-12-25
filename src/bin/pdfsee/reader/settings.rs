@@ -171,16 +171,7 @@ impl Reader<'_> {
                             }
                             Section::Reading => {
                                 ui.label(tr("Page layout", "阅读布局"));
-                                for (layout, name) in [
-                                    (PageLayout::Single, tr("Single page", "单页连续")),
-                                    (PageLayout::Two, tr("Two pages", "双页连续")),
-                                    (
-                                        PageLayout::Cover,
-                                        tr("Two pages with cover", "双页连续（独立封面）"),
-                                    ),
-                                ] {
-                                    ui.radio_value(&mut self.page_layout, layout, name);
-                                }
+                                ui.scope(|ui| page_layout_options(ui, &mut self.page_layout));
                                 ui.separator();
                                 row(ui, tr("Show tools sidebar", "显示工具侧栏"), |ui| {
                                     if toggle(ui, self.preferred_rail_visible) {
@@ -392,6 +383,25 @@ fn preferences_fit_minimum_window_and_keep_theme_choices_visible() {
             let frame = draw();
             let border = Palette::new(&ctx).selected_border;
             assert!(frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.stroke.color==border && r.rect.height()==32. && r.stroke.width==1.)));
+            if section == Section::Reading {
+                let palette = Palette::new(&ctx);
+                let circles = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Circle(c) if c.radius == 5.5 => Some(c.stroke.color),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(circles.iter().filter(|&&c| c == palette.accent).count(), 1);
+                assert_eq!(
+                    circles
+                        .iter()
+                        .filter(|&&c| c == palette.secondary_label)
+                        .count(),
+                    2
+                );
+            }
             for name in expected {
                 assert!(
                     frame.shapes.iter().any(|s| match &s.shape {
