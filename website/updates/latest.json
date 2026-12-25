@@ -1,55 +1,55 @@
 {
-  "tag_name": "v1.1.32",
+  "tag_name": "v1.1.33",
   "draft": false,
   "prerelease": false,
   "assets": [
     {
-      "name": "PDFSee-macos-1.1.32.dmg",
+      "name": "PDFSee-macos-1.1.33.dmg",
       "state": "uploaded",
-      "size": 17264233,
-      "digest": "sha256:4d02382cd6e3313a7fb7544e96c262559ac28c328db2e6ce08d5c7d02e86e90e"
+      "size": 17256849,
+      "digest": "sha256:cd90137255751968f9b0a38876f565b3950df3760d85f71a95dd793d92223842"
     },
     {
-      "name": "PDFSee-windows-1.1.32-arm64-x64.exe",
+      "name": "PDFSee-windows-1.1.33-arm64-x64.exe",
       "state": "uploaded",
-      "size": 11420859,
-      "digest": "sha256:e60878d778d0541a39a1f00b70dfa87718516175b53da0bd381ba1694f250c74"
+      "size": 14322670,
+      "digest": "sha256:0d7282114771cdadbbed7010322fbcac1a68fc99864a79b387fa57941a85b822"
     },
     {
-      "name": "PDFSee-linux-1.1.32-amd64.deb",
+      "name": "PDFSee-linux-1.1.33-amd64.deb",
       "state": "uploaded",
-      "size": 7294196,
-      "digest": "sha256:c949ce40767c82c7e2fa147944be983bddf7255a24c76a12a4164ee16afaf4bd"
+      "size": 7288332,
+      "digest": "sha256:1f705705c8654ba3a6c7b80b5a750766ef967d5f478427ef093abf70fe35f7a8"
     },
     {
-      "name": "PDFSee-linux-1.1.32-arm64.deb",
+      "name": "PDFSee-linux-1.1.33-arm64.deb",
       "state": "uploaded",
-      "size": 6681056,
-      "digest": "sha256:b7df7b3c018e9e8fe9e50ba7498fa845ad7577078ef5827a2b7cc68114e3569a"
+      "size": 6678696,
+      "digest": "sha256:72f86773a7064546ce000116db382c7f0b00bae9921080e3c204eb0d06f18219"
     },
     {
-      "name": "PDFSee-linux-1.1.32-x86_64.AppImage",
+      "name": "PDFSee-linux-1.1.33-x86_64.AppImage",
       "state": "uploaded",
       "size": 10136056,
-      "digest": "sha256:fd903cf0ff0f27e4ced1af29ac79e0ac5720b4d18f97a65813e17123a7345934"
+      "digest": "sha256:080b7662e6698bc8dbb82b499495e7cd81043060883510710569bbb17f3b74e8"
     },
     {
-      "name": "PDFSee-linux-1.1.32-arm64.AppImage",
+      "name": "PDFSee-linux-1.1.33-arm64.AppImage",
       "state": "uploaded",
-      "size": 9804296,
-      "digest": "sha256:8c7501fd692746868e8d47b4055a4c634c92dc35d0ddd8a8459558151a3fb064"
+      "size": 9800200,
+      "digest": "sha256:16c97582ccb3d9f14fc74a53a5b1bddde69f9195822b8e1e7fefa1e8a027312a"
     },
     {
-      "name": "PDFSee-linux-1.1.32-x86_64.rpm",
+      "name": "PDFSee-linux-1.1.33-x86_64.rpm",
       "state": "uploaded",
-      "size": 9966987,
-      "digest": "sha256:ed577b995d608f3529c8ea32d894f8420bce6336512d7be4245317297900470a"
+      "size": 9968082,
+      "digest": "sha256:5f2498d74492ae832f2b52686686654a82304c37cd3035bfd651630f108153fa"
     },
     {
-      "name": "PDFSee-linux-1.1.32-aarch64.rpm",
+      "name": "PDFSee-linux-1.1.33-aarch64.rpm",
       "state": "uploaded",
-      "size": 9652257,
-      "digest": "sha256:be26e7e3b773d486f242023bb8262c3a822a5e48b9fe78635c17b5d675771e5e"
+      "size": 9637452,
+      "digest": "sha256:a5026210847e5ff2d8c6c5654494c7a1f4699715ecddc78224312626ddca0b9e"
     }
   ]
 }
