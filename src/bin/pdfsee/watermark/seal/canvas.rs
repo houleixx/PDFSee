@@ -62,6 +62,21 @@ impl Layer {
         ui.painter().with_clip_rect(rect).add(mesh);
     }
 
+    fn paint_slice(&mut self, ui: &Ui, rect: Rect, part: usize, count: usize) {
+        let Some(image) = self.image() else { return };
+        // Match Seal::slice, including uneven image widths and rotation.
+        let width = self.seal.extent(image).width().round() as usize;
+        if count < 2 || count > width || part >= count {
+            return;
+        }
+        let edge = |i: usize| (i * width / count) as f32 / width as f32;
+        self.paint(
+            ui,
+            rect,
+            Rect::from_min_max(pos2(edge(part), 0.), pos2(edge(part + 1), 1.)),
+        );
+    }
+
     fn bounds(&self, paper: Rect, size: Vec2, count: usize) -> Option<Rect> {
         let stamp = self.seal.dimensions(self.image()?, count);
         let scale = paper.height() / size.y;
@@ -70,6 +85,19 @@ impl Layer {
             stamp * scale,
         ))
     }
+
+    fn stack_bounds(&self, paper: Rect, size: Vec2, count: usize, spread: f32) -> Option<Rect> {
+        let back = self.bounds(paper, size, count)?;
+        let front = back.translate(vec2(if self.seal.right { -spread } else { spread }, 0.));
+        Some(back.union(front))
+    }
+}
+
+// Sheet zero is the front sheet, not an empty cover. The last sheet is
+// positioned at paper; show at most 24 evenly sampled pages for large groups.
+fn stack_sheet(paper: Rect, right: bool, spread: f32, i: usize, sheets: usize) -> Rect {
+    let offset = spread * (1. - i as f32 / (sheets - 1) as f32);
+    paper.translate(vec2(if right { -offset } else { offset }, 0.))
 }
 
 impl SealLayout {
@@ -80,9 +108,26 @@ impl SealLayout {
         parts: usize,
         geometry: impl Fn(&Self) -> (Rect, f32),
     ) {
+        self.manipulate_with_sheets(ui, size, parts, 1, geometry);
+    }
+
+    fn manipulate_with_sheets(
+        &mut self,
+        ui: &Ui,
+        size: Vec2,
+        parts: usize,
+        stack_count: usize,
+        geometry: impl Fn(&Self) -> (Rect, f32),
+    ) {
         let (paper, spread) = geometry(self);
         let stack = parts == 1;
-        let bounds = |i: usize| self.layers[i].bounds(paper, size, parts);
+        let bounds = |i: usize| {
+            if stack_count > 1 {
+                self.layers[i].stack_bounds(paper, size, stack_count, spread)
+            } else {
+                self.layers[i].bounds(paper, size, parts)
+            }
+        };
         let Some(selected) = bounds(self.selected) else {
             return;
         };
@@ -168,7 +213,10 @@ impl SealLayout {
                 hit(start)
             };
             let layer = index.unwrap_or(self.selected);
-            let rect = bounds(layer).unwrap();
+            // Manipulation uses the logical full-seal rectangle. Translate the
+            // grab point from the visible slices' union without changing the
+            // existing inset/position calculation or introducing a grab jump.
+            let rect = self.layers[layer].bounds(paper, size, parts).unwrap();
             let drag = Drag {
                 layer,
                 start,
@@ -272,6 +320,20 @@ impl SealLayout {
             * POINTS_PER_MM
     }
 
+    fn stack_spread(&self, count: usize, size: Vec2) -> f32 {
+        let sheets = count.min(24);
+        let mut step = self.spread() / sheets as f32;
+        // Every exposed sheet must have room for its own slice (including
+        // inset and diagonal displacement), even when the spread is locked.
+        for layer in &self.layers {
+            if let Some(image) = layer.image() {
+                let slice = layer.seal.dimensions(image, count);
+                step = step.max(slice.x + layer.seal.margin(size.y - slice.y));
+            }
+        }
+        step * (sheets - 1) as f32
+    }
+
     fn spread_controls(&mut self, ui: &mut Ui, palette: &workspace::Palette) {
         let mut automatic = self.manual_spread_mm.is_none();
         let minimum = self.minimum_spread();
@@ -286,8 +348,8 @@ impl SealLayout {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.;
                 ui.label(tr("Spread", "展开宽度")).on_hover_text(tr(
-                    "Narrowing the spread may reduce seal insets.",
-                    "缩小展开宽度时，超出区域的印章会自动减小内缩。",
+                    "Sheets expand as needed to show every slice. Narrowing the spread may reduce seal insets.",
+                    "叠页间距会自动扩展以显示每页切片。缩小展开宽度时，超出区域的印章会自动减小内缩。",
                 ));
                 ui.spacing_mut().slider_width =
                     (ui.available_width() - STYLE_VALUE_WIDTH - 72.).max(30.);
@@ -339,13 +401,13 @@ impl SealLayout {
             }
             .as_shape(outer, 0),
         );
-        for i in (1..sheets).rev() {
-            let offset = spread * i as f32 / (sheets - 1) as f32;
-            let sheet = front.translate(vec2(if right { offset } else { -offset }, 0.));
+        for i in (0..sheets).rev() {
+            let sheet = stack_sheet(rect, right, spread, i, sheets);
             let sample = i * (count - 1) / (sheets - 1);
-            let page = pages[if right { sample } else { count - 1 - sample }];
+            let part = if right { sample } else { count - 1 - sample };
+            let page = pages[part];
             // Rasterize at most one new sheet per frame, keeping the canvas responsive.
-            if !loaded && !self.sheets.contains_key(&page) {
+            if i != 0 && !loaded && !self.sheets.contains_key(&page) {
                 let thumbnail = doc.thumbnail(page).ok().map(|image| {
                     ui.ctx().load_texture(
                         "seal-sheet",
@@ -357,7 +419,10 @@ impl SealLayout {
                 loaded = true;
                 ui.ctx().request_repaint();
             }
-            if let Some(Some(tex)) = self.sheets.get(&page) {
+            if i == 0 {
+                ui.painter()
+                    .image(preview.texture.id(), sheet, UV, Color32::WHITE);
+            } else if let Some(Some(tex)) = self.sheets.get(&page) {
                 ui.painter().image(tex.id(), sheet, UV, Color32::WHITE);
             } else {
                 ui.painter().rect_filled(sheet, 0, Color32::WHITE);
@@ -368,15 +433,19 @@ impl SealLayout {
                 Stroke::new(0.8, Color32::from_gray(196)),
                 StrokeKind::Inside,
             );
-        }
-        ui.painter()
-            .image(preview.texture.id(), front, UV, Color32::WHITE);
-        for layer in &mut self.layers {
-            if let Some(bounds) = layer.bounds(rect, preview.size, 1) {
-                layer.paint(ui, bounds, UV);
+            // Paint the exact per-page slice before the next sheet is drawn,
+            // including the front sheet. The old full-image overlay covered
+            // only the N-1 exposed strips and made one page look unstamped.
+            for layer in &mut self.layers {
+                if let Some(bounds) = layer.bounds(sheet, preview.size, count) {
+                    layer.paint_slice(ui, bounds, part, count);
+                }
             }
         }
-        if let Some(bounds) = self.current().bounds(rect, preview.size, 1) {
+        if let Some(bounds) = self
+            .current()
+            .stack_bounds(rect, preview.size, count, spread)
+        {
             let stroke = Stroke::new(1., palette.primary);
             ui.painter()
                 .rect_stroke(bounds, 1, stroke, StrokeKind::Outside);
@@ -409,13 +478,7 @@ impl SealLayout {
             let Some(bounds) = layer.bounds(rect, preview.size, count) else {
                 continue;
             };
-            let width = layer.seal.extent(layer.image().unwrap()).width() as usize;
-            let edge = |i: usize| (i * width / count) as f32 / width as f32;
-            layer.paint(
-                ui,
-                bounds,
-                Rect::from_min_max(pos2(edge(part), 0.), pos2(edge(part + 1), 1.)),
-            );
+            layer.paint_slice(ui, bounds, part, count);
         }
     }
 
@@ -484,7 +547,11 @@ impl SealLayout {
         let (canvas, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let geometry = |layout: &Self| {
-            let spread = if stack { layout.spread() } else { 0. };
+            let spread = if stack {
+                layout.stack_spread(count, preview.size)
+            } else {
+                0.
+            };
             let right = layout.current().seal.right;
             let scale = ((canvas.width() - 16.).max(1.) / (preview.size.x + spread))
                 .min((height - 12.) / preview.size.y);
@@ -498,7 +565,7 @@ impl SealLayout {
         let mut clipped = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
         clipped.shrink_clip_rect(canvas);
         if stack {
-            self.manipulate(&clipped, preview.size, 1, geometry);
+            self.manipulate_with_sheets(&clipped, preview.size, 1, count, geometry);
             // Paint the updated sheets and the seal in the same frame.
             let (rect, pixels) = geometry(self);
             self.stack(
@@ -567,6 +634,284 @@ impl SealLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stack_paints_each_selected_page_slice_including_front_sheet() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stack.pdf");
+        let mut fixture = engine.create_new_pdf().unwrap();
+        for _ in 0..25 {
+            fixture
+                .pages_mut()
+                .create_page_at_end(PdfPagePaperSize::a4())
+                .unwrap();
+        }
+        fixture.save_to_file(&path).unwrap();
+        let doc = pdf::Document::open(engine, &path, None).unwrap();
+        let (w, h) = doc.page_size(0).unwrap();
+        let size = vec2(w as f32, h as f32);
+        let ctx = Context::default();
+        let image = doc.render_watermark_preview(0).unwrap();
+        let preview = Preview {
+            page: 0,
+            texture: page_texture(&ctx, image.clone()),
+            image,
+            size,
+            drag_image: None,
+            marked: None,
+        };
+        let scale = 0.4;
+        let paper = Rect::from_min_size(pos2(600., 70.), size * scale);
+        for count in [2usize, 3, 5, 25] {
+            let pages: Vec<u16> = (0..count as u16).collect();
+            for (right, inset, manual, rotation) in [
+                (true, 0, None, 0),
+                (false, 0, None, 0),
+                (true, 12, Some(100), 0),
+                (false, 12, Some(100), 17),
+            ] {
+                let mut layout = SealLayout::default();
+                layout.import(
+                    Picture {
+                        filename: "stamp.png".into(),
+                        stamp: Stamp::from_image(
+                            DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+                                97,
+                                91,
+                                Rgba([220, 12, 20, 255]),
+                            )),
+                            40,
+                            100,
+                        ),
+                        thumbnail: None,
+                    },
+                    false,
+                );
+                layout.update(Seal {
+                    right,
+                    inset,
+                    rotation,
+                    ..Default::default()
+                });
+                layout.manual_spread_mm = manual;
+                let spread = layout.stack_spread(count, size) * scale;
+                let sheets = count.min(24);
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 900.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            layout.stack(ui, &preview, paper, &doc, &pages, spread);
+                        });
+                    },
+                );
+                let layer = layout.current();
+                let id = layer.texture.as_ref().unwrap().1.id();
+                let meshes: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Mesh(m) if m.texture_id == id => Some((m, s.clip_rect)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(meshes.len(), sheets, "count={count} right={right}");
+                let width = layer.seal.extent(layer.image().unwrap()).width().round() as usize;
+                for (i, (mesh, clip)) in (0..sheets).rev().zip(meshes) {
+                    let sheet = stack_sheet(paper, right, spread, i, sheets);
+                    let sample = i * (count - 1) / (sheets - 1);
+                    let part = if right { sample } else { count - 1 - sample };
+                    let bounds = layer.bounds(sheet, size, count).unwrap();
+                    // No later sheet obscures any portion of this slice.
+                    if i > 0 {
+                        let nearer = stack_sheet(paper, right, spread, i - 1, sheets);
+                        if right {
+                            assert!(bounds.left() >= nearer.right() - 0.01);
+                        } else {
+                            assert!(bounds.right() <= nearer.left() + 0.01);
+                        }
+                    }
+                    assert!(sheet.expand(0.01).contains_rect(bounds));
+                    if rotation == 0 {
+                        let min_u = mesh
+                            .vertices
+                            .iter()
+                            .map(|v| v.uv.x)
+                            .fold(f32::INFINITY, f32::min);
+                        let max_u = mesh
+                            .vertices
+                            .iter()
+                            .map(|v| v.uv.x)
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        assert!(
+                            (min_u - (part * width / count) as f32 / width as f32).abs() < 0.0001
+                        );
+                        assert!(
+                            (max_u - ((part + 1) * width / count) as f32 / width as f32).abs()
+                                < 0.0001
+                        );
+                        assert!(mesh
+                            .vertices
+                            .iter()
+                            .all(|v| bounds.expand(0.01).contains(v.pos)));
+                    } else {
+                        assert!(bounds.expand(0.01).contains_rect(clip));
+                        assert!(clip.expand(0.01).contains_rect(bounds));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_a_visible_stack_slice_keeps_its_position_and_changes_inset() {
+        for right in [false, true] {
+            let ctx = Context::default();
+            let mut layout = SealLayout::default();
+            layout.import(
+                Picture {
+                    filename: "stamp.png".into(),
+                    stamp: Stamp::from_image(
+                        DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+                            97,
+                            91,
+                            Rgba([220, 12, 20, 255]),
+                        )),
+                        40,
+                        100,
+                    ),
+                    thumbnail: None,
+                },
+                false,
+            );
+            layout.update(Seal {
+                right,
+                ..Default::default()
+            });
+            layout.manual_spread_mm = Some(100);
+            let size = vec2(210., 297.) * POINTS_PER_MM;
+            let paper = Rect::from_min_size(pos2(300., 50.), size * 0.5);
+            let geometry = |layout: &SealLayout| (paper, layout.stack_spread(3, size) * 0.5);
+            let frame = |layout: &mut SealLayout, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 900.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            layout.manipulate_with_sheets(ui, size, 1, 3, geometry);
+                        });
+                    },
+                )
+            };
+            frame(&mut layout, vec![]);
+            let front = stack_sheet(paper, right, geometry(&layout).1, 0, 3);
+            let start = layout.current().bounds(front, size, 3).unwrap().center();
+            let end = start + vec2(if right { -1. } else { 1. } * 10. * POINTS_PER_MM * 0.5, 0.);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            frame(
+                &mut layout,
+                vec![egui::Event::PointerMoved(start), button(start, true)],
+            );
+            assert_eq!(layout.current().seal.inset, 0);
+            frame(&mut layout, vec![egui::Event::PointerMoved(end)]);
+            frame(&mut layout, vec![button(end, false)]);
+            assert_eq!(
+                (
+                    layout.current().seal.right,
+                    layout.current().seal.position,
+                    layout.current().seal.inset
+                ),
+                (right, 50, 10)
+            );
+        }
+    }
+
+    #[test]
+    fn small_seal_groups_export_every_page_without_touching_source() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        for (count, grouped, group, right) in [
+            (2, false, 5, true),
+            (3, false, 5, true),
+            (3, true, 2, false),
+            (7, true, 3, true),
+        ] {
+            let path = dir.path().join(format!("input-{count}-{grouped}.pdf"));
+            let output = dir.path().join(format!("output-{count}-{grouped}.pdf"));
+            let mut fixture = engine.create_new_pdf().unwrap();
+            for _ in 0..count {
+                fixture
+                    .pages_mut()
+                    .create_page_at_end(PdfPagePaperSize::a4())
+                    .unwrap();
+            }
+            fixture.save_to_file(&path).unwrap();
+            let source = std::fs::read(&path).unwrap();
+            let input = pdf::Document::open(engine, &path, None).unwrap();
+            let mut form = Form::seal();
+            let layout = form.seal.as_mut().unwrap();
+            layout.import(
+                Picture {
+                    filename: "stamp.png".into(),
+                    stamp: Stamp::from_image(
+                        DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+                            97,
+                            91,
+                            Rgba([220, 12, 20, 255]),
+                        )),
+                        40,
+                        100,
+                    ),
+                    thumbnail: None,
+                },
+                false,
+            );
+            layout.update(Seal {
+                right,
+                grouped,
+                group,
+                ..Default::default()
+            });
+            let pages = form.pages(0, input.page_count()).unwrap();
+            assert_eq!(pages.len(), count);
+            let staged =
+                pdf::Document::from_snapshot(engine, input.watermark_snapshot().unwrap(), None)
+                    .unwrap();
+            staged
+                .apply_copy_plan(
+                    &form.copy_plan().unwrap(),
+                    &pages,
+                    &crate::background::Progress::default(),
+                )
+                .unwrap();
+            staged.save_edited_copy(&path, &output).unwrap();
+            let saved = pdf::Document::open(engine, &output, None).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), source);
+            assert_eq!(saved.page_count() as usize, count);
+            let mut red = Vec::new();
+            for page in pages {
+                let actual = saved.render_watermark_preview(page).unwrap();
+                red.push(
+                    actual
+                        .pixels()
+                        .filter(|p| p[0] > 150 && p[1] < 100 && p[2] < 100)
+                        .count(),
+                );
+            }
+            assert!(red.iter().all(|&n| n > 100), "{count} pages: {red:?}");
+        }
+    }
+
     #[test]
     fn spread_slider_locks_sheet_spacing_until_auto_is_restored() {
         let ctx = Context::default();
