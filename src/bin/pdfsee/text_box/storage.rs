@@ -13,7 +13,7 @@ pub struct Change<'a> {
 
 // Resolve the nearest inherited resources, copying both dictionaries so editing
 // a single page can never replace a sibling page's XObjects.
-fn resources(doc: &Document, mut page: ObjectId) -> Result<(Dictionary, Dictionary)> {
+pub(crate) fn resources(doc: &Document, mut page: ObjectId) -> Result<(Dictionary, Dictionary)> {
     for _ in 0..128 {
         let node = doc.get_dictionary(page)?;
         if node.has(b"Resources") {
@@ -54,7 +54,7 @@ fn metadata(doc: &Document, id: ObjectId) -> Option<(String, TextBox)> {
     Some((name, item))
 }
 
-fn page_id(doc: &Document, index: u16) -> Result<ObjectId> {
+pub(crate) fn page_id(doc: &Document, index: u16) -> Result<ObjectId> {
     doc.page_iter()
         .nth(index as usize)
         .ok_or_else(|| "Missing PDF page".into())
@@ -112,23 +112,11 @@ pub fn write(
 ) -> Result<Vec<u8>> {
     let mut doc = Document::load_mem_with_password(snapshot, password.unwrap_or_default())?;
     let page = page_id(&doc, index)?;
-    let (mut res, mut objects) = resources(&doc, page)?;
+    let (res, mut objects) = resources(&doc, page)?;
     if doc.is_encrypted() {
         return Err("Could not decrypt the document.".into());
     }
-    let mut contents = doc.get_page_contents(page);
-    let node = doc.get_dictionary(page)?;
-    if node.has(b"Contents") {
-        let expected = match node.get_deref(b"Contents", &doc)? {
-            Object::Stream(_) => 1,
-            Object::Array(a) => a.len(),
-            Object::Null => 0,
-            _ => return Err("Invalid page contents".into()),
-        };
-        if contents.len() != expected {
-            return Err("Incomplete page contents".into());
-        }
-    }
+    let mut contents = checked_contents(&doc, page)?;
     if let Some(name) = change.original {
         let pos = contents
             .iter()
@@ -175,6 +163,34 @@ pub fn write(
             invocation(&name),
         )));
     }
+    save_page(doc, page, res, objects, contents, change.original.is_some())
+}
+
+pub(crate) fn checked_contents(doc: &Document, page: ObjectId) -> Result<Vec<ObjectId>> {
+    let contents = doc.get_page_contents(page);
+    let node = doc.get_dictionary(page)?;
+    if node.has(b"Contents") {
+        let expected = match node.get_deref(b"Contents", doc)? {
+            Object::Stream(_) => 1,
+            Object::Array(a) => a.len(),
+            Object::Null => 0,
+            _ => return Err("Invalid page contents".into()),
+        };
+        if contents.len() != expected {
+            return Err("Incomplete page contents".into());
+        }
+    }
+    Ok(contents)
+}
+
+pub(crate) fn save_page(
+    mut doc: Document,
+    page: ObjectId,
+    mut res: Dictionary,
+    objects: Dictionary,
+    contents: Vec<ObjectId>,
+    prune: bool,
+) -> Result<Vec<u8>> {
     res.set("XObject", objects);
     let page = doc.get_dictionary_mut(page)?;
     page.set("Resources", res);
@@ -185,7 +201,7 @@ pub fn write(
             .map(Object::Reference)
             .collect::<Vec<_>>(),
     );
-    if change.original.is_some() {
+    if prune {
         doc.prune_objects();
     }
     if let Some(state) = doc.encryption_state.take() {

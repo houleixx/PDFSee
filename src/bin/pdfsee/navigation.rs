@@ -222,12 +222,17 @@ fn can_insert(path: &Path) -> bool {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
+struct CachedThumbnail {
+    texture: Option<egui::TextureHandle>,
+    stale: bool,
+}
+
 pub struct Navigation {
     pub visible: bool,
     show_bookmarks: bool,
     bookmarks: Option<Vec<Bookmark>>,
     collapsed: BTreeSet<usize>,
-    thumbnails: BTreeMap<usize, Option<egui::TextureHandle>>,
+    thumbnails: BTreeMap<usize, CachedThumbnail>,
     layout: ThumbnailLayout,
     visible_thumbnails: std::ops::Range<usize>,
     selected_thumbnail: Option<u16>,
@@ -262,17 +267,34 @@ impl Navigation {
         self.visible_thumbnails
             .clone()
             .filter(|page| {
-                self.visible && !self.show_bookmarks && !self.thumbnails.contains_key(page)
+                self.visible
+                    && !self.show_bookmarks
+                    && self.thumbnails.get(page).is_none_or(|entry| entry.stale)
             })
             .map(|page| page as u16)
     }
 
     pub(super) fn thumbnail(&self, page: usize) -> Option<&egui::TextureHandle> {
-        self.thumbnails.get(&page).and_then(Option::as_ref)
+        self.thumbnails
+            .get(&page)
+            .and_then(|entry| entry.texture.as_ref())
+    }
+
+    // Keep painting the old image until the worker returns its replacement.
+    pub(super) fn refresh_thumbnail(&mut self, page: u16) {
+        if let Some(entry) = self.thumbnails.get_mut(&usize::from(page)) {
+            entry.stale = true;
+        }
     }
 
     pub fn store_thumbnail(&mut self, page: u16, texture: Option<egui::TextureHandle>) {
-        self.thumbnails.insert(usize::from(page), texture);
+        self.thumbnails.insert(
+            usize::from(page),
+            CachedThumbnail {
+                texture,
+                stale: false,
+            },
+        );
     }
 
     pub fn show(

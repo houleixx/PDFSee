@@ -126,6 +126,7 @@ fn compact_tab_title(ui: &egui::Ui, title: &str, active: bool, width: f32) -> Ar
 }
 
 struct OpenDocument<'engine> {
+    has_seals: bool,
     tool_drafts: HashMap<Tool, ToolDraft>,
     document: pdf::Document<'engine>,
     path: PathBuf,
@@ -199,7 +200,7 @@ struct PasswordSaveDialog {
 
 struct UndoEntry {
     snapshot: pdf::UndoSnapshot,
-    pages_changed: bool,
+    scope: pdf::EditScope,
     page: u16,
     revision: u64,
 }
@@ -237,16 +238,18 @@ impl<'engine> OpenDocument<'engine> {
         self.selection_bounds = next;
     }
 
-    fn clear_page_caches(&mut self, pages_changed: bool) {
+    fn clear_page_caches(&mut self, scope: pdf::EditScope) {
         self.pending_bookmark = None;
-        if pages_changed {
+        if scope == pdf::EditScope::Document {
             self.page_sizes = self.document.reader_page_sizes();
             self.navigation.clear_cache();
             self.adjacent_pages.clear();
             self.scroll_layout = None;
         } else {
-            // A local annotation edit replaces the active texture. Other pages and
-            // annotation-free thumbnails can stay visible while the worker restarts.
+            // Thumbnails include page content but exclude annotations.
+            if scope == pdf::EditScope::PageContent {
+                self.navigation.refresh_thumbnail(self.page);
+            }
             self.adjacent_pages.remove(&self.page);
         }
         self.screen_pages.clear();
@@ -267,7 +270,7 @@ impl<'engine> OpenDocument<'engine> {
         snapshot: pdf::UndoSnapshot,
         texture: egui::TextureHandle,
         page: u16,
-        pages_changed: bool,
+        scope: pdf::EditScope,
     ) {
         self.document = staged;
         if self.undo.len() == 20 {
@@ -275,7 +278,7 @@ impl<'engine> OpenDocument<'engine> {
         }
         self.undo.push_back(UndoEntry {
             snapshot,
-            pages_changed,
+            scope,
             page: self.page,
             revision: self.revision,
         });
@@ -286,7 +289,7 @@ impl<'engine> OpenDocument<'engine> {
         self.texture = Some(texture);
         self.page_image = None;
         self.selection_bounds = None;
-        self.clear_page_caches(pages_changed);
+        self.clear_page_caches(scope);
     }
 
     // Keep painting the current viewport until the new spread can be shown
@@ -733,6 +736,7 @@ pub(super) struct Reader<'engine> {
     #[cfg(target_os = "macos")]
     native_print: Option<std::sync::mpsc::Receiver<bool>>,
     retry_tool: Option<Tool>,
+    insert_seal: Option<super::watermark::InsertSeal>,
     text_editor: Option<text_box::Editor>,
     text_style: text_box::Style,
     edit_dialog: Option<editing::Dialog>,
@@ -846,6 +850,7 @@ impl<'engine> Reader<'engine> {
             #[cfg(target_os = "macos")]
             native_print: None,
             retry_tool: None,
+            insert_seal: None,
             text_editor: None,
             text_style: Default::default(),
             edit_dialog: None,
@@ -884,6 +889,7 @@ impl<'engine> Reader<'engine> {
     }
     fn next_input_index(&self) -> Option<usize> {
         if self.pending_inputs.is_empty()
+            || self.insert_seal.is_some()
             || self.text_editor.is_some()
             || self.edit_dialog.is_some()
             || !self.modal_allowed()
@@ -1258,6 +1264,15 @@ impl<'engine> Reader<'engine> {
                 .is_some_and(super::watermark::Form::confirming)
     }
 
+    fn finish_seal(&mut self, context: &egui::Context, confirm: bool) {
+        if let Some(seal) = self.insert_seal.take() {
+            if confirm && seal.changed() {
+                self.error = self.apply_edit(context, seal.edit()).err();
+            }
+            context.request_repaint();
+        }
+    }
+
     fn apply_edit(&mut self, context: &egui::Context, edit: pdf::Edit<'_>) -> Result<(), String> {
         let index = self.active.ok_or("Open a PDF first.")?;
         self.apply_edit_at(context, index, edit)
@@ -1291,7 +1306,7 @@ impl<'engine> Reader<'engine> {
             if open.organize_base.is_none() {
                 open.organize_base = Some(UndoEntry {
                     snapshot: snapshot.try_clone()?,
-                    pages_changed: true,
+                    scope: pdf::EditScope::Document,
                     page: open.page,
                     revision: open.revision,
                 });
@@ -1299,7 +1314,8 @@ impl<'engine> Reader<'engine> {
         } else {
             open.organize_base = None;
         }
-        open.accept_edit(staged, snapshot, texture, page, edit.changes_pages());
+        open.has_seals |= matches!(edit, pdf::Edit::InsertSeal(_));
+        open.accept_edit(staged, snapshot, texture, page, edit.scope());
         Ok(())
     }
 
@@ -1340,9 +1356,9 @@ impl<'engine> Reader<'engine> {
             });
         match staged {
             Ok((document, texture)) => {
-                let pages_changed = entry.pages_changed;
+                let scope = entry.scope;
                 let previous_texture = open.texture.replace(texture);
-                if !pages_changed && open.page != entry.page {
+                if scope != pdf::EditScope::Document && open.page != entry.page {
                     if let Some(texture) = previous_texture {
                         open.adjacent_pages
                             .insert(open.page, (RenderSize::Full, Some(texture)));
@@ -1366,7 +1382,7 @@ impl<'engine> Reader<'engine> {
                 {
                     open.organize_base = None;
                 }
-                open.clear_page_caches(pages_changed);
+                open.clear_page_caches(scope);
                 self.error = None;
             }
             Err(error) => self.error = Some(error),
@@ -2147,8 +2163,8 @@ impl<'engine> Reader<'engine> {
             egui::TextStyle::Body.resolve(ui.style()),
             ui.visuals().text_color(),
         );
-        // 12 leading buttons, 5 dividers, page number, page count and zoom.
-        let buttons = 12 + Self::TOOLBAR_TRAILING_BUTTONS;
+        // 13 leading buttons, 5 dividers, page number, page count and zoom.
+        let buttons = 13 + Self::TOOLBAR_TRAILING_BUTTONS;
         let fixed = buttons as f32 * workspace::READER_CONTROL_WIDTH
             + 5. * Self::DIVIDER_WIDTH
             + Self::PAGE_NUMBER_WIDTH
@@ -4235,7 +4251,7 @@ impl<'engine> Reader<'engine> {
                 .edited(engine, open.password.as_deref(), page, form.edit(&pages))?;
         let texture = load_texture(context, &staged, page).map_err(|error| error.to_string())?;
         let version = staged.save_in_place(&open.path, open.source_version)?;
-        open.accept_edit(staged, snapshot, texture, page, true);
+        open.accept_edit(staged, snapshot, texture, page, pdf::EditScope::Document);
         open.source_version = version;
         open.saved_revision = open.revision;
         open.organize_base = None;
@@ -4573,6 +4589,7 @@ impl<'engine> Reader<'engine> {
     #[cfg(target_os = "macos")]
     fn handle_native_menu(&mut self, context: &egui::Context) {
         for command in super::macos_open::take_commands() {
+            self.finish_seal(context, true);
             if matches!(command, super::macos_open::MenuCommand::ToggleSidebar)
                 || self.finish_text(context, false)
             {
@@ -5116,6 +5133,11 @@ impl eframe::App for Reader<'_> {
         {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        if closing || context.input(|i| !i.raw.dropped_files.is_empty()) {
+            self.finish_seal(context, true);
+        } else if let Some(confirm) = self.insert_seal.as_ref().and_then(|s| s.outcome(context)) {
+            self.finish_seal(context, confirm);
+        }
         let rail_was_visible = self.rail_visible;
         let previous_rail_preference = self.preferred_rail_visible;
         let annotation_panel = matches!(
@@ -5129,7 +5151,7 @@ impl eframe::App for Reader<'_> {
         if context.input(|i| i.focused) && self.picker.is_none() && self.opening.is_none() {
             self.handle_native_menu(context);
         }
-        if self.text_editor.is_none() {
+        if self.text_editor.is_none() && self.insert_seal.is_none() {
             self.handle_shortcut(context);
         }
         let palette = Palette::new(context);
@@ -5396,6 +5418,43 @@ impl eframe::App for Reader<'_> {
                                 }
                                 if workspace::toggle_control(
                                     ui,
+                                    workspace::INSERT_SEAL_ICON,
+                                    tr("Insert seal", "插入印章"),
+                                    self.insert_seal.is_some(),
+                                )
+                                .clicked()
+                                {
+                                    self.choose_file(
+                                        FileDialog::files(
+                                            tr("Seal image", "印章图片"),
+                                            &["png", "jpg", "jpeg"],
+                                        ),
+                                        |reader, ctx, path| {
+                                            let index = reader.active.ok_or("Open a PDF first.")?;
+                                            let open = &mut reader.documents[index];
+                                            let mut seal = super::watermark::InsertSeal::new(
+                                                ctx,
+                                                &path,
+                                                open.page,
+                                                open.page_sizes[usize::from(open.page)],
+                                                open.orientation,
+                                                open.document.signed(),
+                                            )?;
+                                            seal.set_paper(
+                                                open.document
+                                                    .render_watermark_preview(open.page)
+                                                    .map_err(|e| e.to_string())?,
+                                            );
+                                            reader.insert_seal = Some(seal);
+                                            open.page_tool = None;
+                                            open.selection.clear();
+                                            open.update_selection_texture(ctx);
+                                            Ok(())
+                                        },
+                                    );
+                                }
+                                if workspace::toggle_control(
+                                    ui,
                                     toolbar_icon!("highlighter"),
                                     tr("Highlight text", "高亮文字"),
                                     matches!(tool, Some(editing::PageTool::HighlightText { .. })),
@@ -5561,6 +5620,10 @@ impl eframe::App for Reader<'_> {
             .exact_height(29.0)
             .frame(palette.frame(palette.panel, 12, 5))
             .show(context, |ui| {
+                if let Some(seal) = &self.insert_seal {
+                    ui.label(seal.status());
+                    return;
+                }
                 if self.workspace == Tool::Reader
                     && self.editing_allowed()
                     && self.edit_dialog.is_none()
@@ -5673,6 +5736,7 @@ impl eframe::App for Reader<'_> {
         self.drive_ocr(context);
         self.show_search(context);
         let mut text_click = None;
+        let mut finish_seal = false;
         let mut text_view = None;
         let mut page_gesture = None;
         let mut page_response = None;
@@ -5711,8 +5775,10 @@ impl eframe::App for Reader<'_> {
                 }
                 if let Some(index) = self.active {
                     let enabled = self.editing_allowed();
-                    let can_interact =
-                        enabled && self.edit_dialog.is_none() && self.text_editor.is_none();
+                    let can_interact = enabled
+                        && self.edit_dialog.is_none()
+                        && self.text_editor.is_none()
+                        && self.insert_seal.is_none();
                     let open = &mut self.documents[index];
                     if open.selection.enabled || open.search.visible {
                         if let Some(ocr::Page::Error(error)) = open.ocr.get(open.page) {
@@ -5798,7 +5864,11 @@ impl eframe::App for Reader<'_> {
                         .enable_scrolling(self.text_editor.is_none())
                         .auto_shrink([false, false])
                         .animated(false)
-                        .drag_to_scroll(!open.selection.enabled && open.page_tool.is_none())
+                        .drag_to_scroll(
+                            self.insert_seal.is_none()
+                                && !open.selection.enabled
+                                && open.page_tool.is_none(),
+                        )
                         .id_salt((&open.path, "continuous-pages"));
                     if (jump || layout_changed)
                         && (self.page_layout != PageLayout::Single || mode_changed)
@@ -5970,11 +6040,73 @@ impl eframe::App for Reader<'_> {
                                         response.clone().on_hover_cursor(egui::CursorIcon::Text);
                                     }
                                 }
+                                if can_interact
+                                    && open.has_seals
+                                    && open.page_tool.is_none()
+                                    && ui.rect_contains_pointer(rect)
+                                {
+                                    if let Some(at) =
+                                        windows::primary_event(context, true).filter(|at| {
+                                            rect.contains(*at)
+                                                && ui.clip_rect().contains(*at)
+                                                && open
+                                                    .document
+                                                    .has_image_at(open.page, view.pixel_at(*at))
+                                        })
+                                    {
+                                        let size = open.page_sizes[usize::from(open.page)];
+                                        let point = (at - rect.center()) / rect.size()
+                                            * open.orientation.displayed_size(size);
+                                        let password = open.password.as_deref();
+                                        let result = super::watermark::InsertSeal::reopen(
+                                            context,
+                                            &open.document,
+                                            password,
+                                            open.page,
+                                            size,
+                                            open.orientation,
+                                            point,
+                                        );
+                                        match result {
+                                            Ok(Some((mut seal, bytes))) => {
+                                                let background = pdf::Document::from_snapshot(
+                                                    self.engine.unwrap(),
+                                                    bytes,
+                                                    password,
+                                                )
+                                                .and_then(|doc| {
+                                                    seal.set_paper(
+                                                        doc.render_watermark_preview(open.page)?,
+                                                    );
+                                                    load_texture(context, &doc, open.page)
+                                                });
+                                                match background {
+                                                    Ok(texture) => {
+                                                        seal.preview = Some(texture);
+                                                        self.insert_seal = Some(seal);
+                                                        context.request_repaint();
+                                                    }
+                                                    Err(e) => self.error = Some(e.to_string()),
+                                                }
+                                            }
+                                            Err(e) => {
+                                                self.error = Some(e.to_string());
+                                                return;
+                                            }
+                                            Ok(None) => {}
+                                        }
+                                    }
+                                }
                                 text_view = Some((rect, viewport));
                                 let shown = self
                                     .text_editor
                                     .as_ref()
                                     .and_then(|e| e.preview.as_ref())
+                                    .or_else(|| {
+                                        self.insert_seal
+                                            .as_ref()
+                                            .and_then(|seal| seal.preview.as_ref())
+                                    })
                                     .or_else(|| {
                                         open.screen_pages
                                             .get(&open.page)
@@ -5983,6 +6115,11 @@ impl eframe::App for Reader<'_> {
                                     })
                                     .unwrap_or(texture);
                                 open.orientation.paint(ui.painter(), rect, shown.id());
+                                if let Some(seal) = &mut self.insert_seal {
+                                    open.paint_notes(ui, view, open.page, false);
+                                    finish_seal = seal.show(ui, rect);
+                                    return;
+                                }
                                 let create =
                                     matches!(open.page_tool, Some(editing::PageTool::AddText));
                                 if can_interact
@@ -6103,6 +6240,9 @@ impl eframe::App for Reader<'_> {
                 }
             });
 
+        if finish_seal || (self.insert_seal.is_some() && text_view.is_none()) {
+            self.finish_seal(context, true);
+        }
         if let Some((view, at, create)) = text_click {
             if let Err(error) = self.begin_text(context, view, at, create) {
                 self.error = Some(error)
@@ -7548,6 +7688,186 @@ fn save_as_recovers_collapsed_height_after_reopening() {
 #[cfg(test)]
 #[test]
 #[ignore = "requires the PDFium 7350 shared library"]
+fn confirmed_seal_reopens_on_single_click() {
+    let engine = pdf::test_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page.pdf");
+    let mut pdf = engine.create_new_pdf().unwrap();
+    pdf.pages_mut()
+        .create_page_at_end(pdfium_render::prelude::PdfPagePaperSize::a4())
+        .unwrap();
+    pdf.save_to_file(&path).unwrap();
+    let image = dir.path().join("seal.png");
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([210, 0, 0, 255]))
+        .save(&image)
+        .unwrap();
+    let ctx = egui::Context::default();
+    super::localization::install_fonts(&ctx);
+    let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |reader: &mut Reader<'_>, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100., 750.),
+                )),
+                max_texture_side: Some(4096),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(reader, ctx, &mut frame),
+        )
+    };
+    draw(&mut reader, vec![]);
+    reader.open(&ctx, path.clone(), None);
+    draw(&mut reader, vec![]);
+    draw(&mut reader, vec![]);
+    let size = reader.documents[0].page_sizes[0];
+    reader.insert_seal = Some(
+        super::watermark::InsertSeal::new(&ctx, &image, 0, size, Orientation::Original, false)
+            .unwrap(),
+    );
+    let output = draw(&mut reader, vec![]);
+    assert!(reader.editing_allowed() && reader.workspace_can_switch());
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Path(p) if p.closed && p.points.len() == 4 && p.stroke.width == 1.0 => {
+                Some(p.points[0].lerp(p.points[2], 0.5))
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Locate the same PDF point using the rendered page quad after changing the view.
+    let paper = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(m)
+                    if m.vertices.len() == 4
+                        && m.calc_bounds().width() > 325.
+                        && m.calc_bounds().height() > 300. =>
+                {
+                    let v = &m.vertices;
+                    Some((v[0].pos, v[1].pos - v[0].pos, v[3].pos - v[0].pos))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (origin, x, y) = paper(&output);
+    let unit = (pos - origin) / egui::vec2(x.x, y.y);
+    let nav = &mut reader.documents[0].navigation;
+    let thumb = ctx.load_texture(
+        "cached-page",
+        egui::ColorImage::new([2, 2], egui::Color32::WHITE),
+        Default::default(),
+    );
+    nav.store_thumbnail(0, Some(thumb.clone()));
+    reader.finish_seal(&ctx, true);
+    assert!(reader.error.is_none(), "{:?}", reader.error);
+    let nav = &reader.documents[0].navigation;
+    assert_eq!(nav.thumbnail(0).unwrap().id(), thumb.id());
+    assert!(nav.missing_thumbnails().any(|page| page == 0));
+    draw(&mut reader, vec![]);
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(
+        &mut reader,
+        vec![egui::Event::PointerMoved(pos), button(true)],
+    );
+    draw(&mut reader, vec![button(false)]);
+    assert!(
+        reader
+            .insert_seal
+            .as_ref()
+            .is_some_and(|s| s.preview.is_some()),
+        "{:?}",
+        reader.error
+    );
+    reader.finish_seal(&ctx, true);
+    assert_eq!(reader.documents[0].undo.len(), 1);
+    reader.save_tab(0).unwrap();
+    reader.close_tab(&ctx, 0);
+    reader.open(&ctx, path, None);
+    draw(&mut reader, vec![]);
+    draw(&mut reader, vec![]);
+    draw(
+        &mut reader,
+        vec![egui::Event::PointerMoved(pos), button(true)],
+    );
+    // A press followed by motion should grab the seal before text selection starts.
+    let dest = pos + egui::vec2(36., 24.);
+    draw(&mut reader, vec![egui::Event::PointerMoved(dest)]);
+    draw(
+        &mut reader,
+        vec![egui::Event::PointerButton {
+            pos: dest,
+            pressed: false,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(
+        reader.insert_seal.as_ref().is_some_and(|s| s.changed()),
+        "{:?}",
+        reader.error
+    );
+    reader.documents[0]
+        .navigation
+        .store_thumbnail(0, Some(thumb.clone()));
+    reader.finish_seal(&ctx, true);
+    assert!(reader.error.is_none(), "{:?}", reader.error);
+    let nav = &mut reader.documents[0].navigation;
+    assert_eq!(nav.thumbnail(0).unwrap().id(), thumb.id());
+    assert!(nav.missing_thumbnails().any(|page| page == 0));
+    nav.store_thumbnail(0, Some(thumb.clone()));
+    assert!(!nav.missing_thumbnails().any(|page| page == 0));
+    reader.undo_edit(&ctx);
+    let nav = &reader.documents[0].navigation;
+    assert_eq!(nav.thumbnail(0).unwrap().id(), thumb.id());
+    assert!(nav.missing_thumbnails().any(|page| page == 0));
+    for (orientation, zoom, offset) in [
+        (Orientation::Original, Zoom::Fixed(1.), 0.15),
+        (Orientation::Right, Zoom::FitPage, 0.),
+    ] {
+        let doc = &mut reader.documents[0];
+        doc.orientation = orientation;
+        doc.zoom = zoom;
+        doc.scroll_anchor = Some((0, offset));
+        draw(&mut reader, vec![]);
+        let output = draw(&mut reader, vec![]);
+        let (origin, x, y) = paper(&output);
+        let at = origin + x * unit.x + y * unit.y;
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: at,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(
+            &mut reader,
+            vec![egui::Event::PointerMoved(at), pointer(true), pointer(false)],
+        );
+        assert!(
+            reader.insert_seal.is_some(),
+            "{orientation:?} {at:?} {:?}",
+            reader.error
+        );
+        reader.finish_seal(&ctx, false);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the PDFium 7350 shared library"]
 fn reader_toolbar_fits_compact_window() {
     let engine = pdf::test_engine();
     let directory = tempfile::tempdir().unwrap();
@@ -7597,7 +7917,7 @@ fn reader_toolbar_fits_compact_window() {
             )),
             "toolbar clipped at width {width}: {toolbar:?}"
         );
-        // The presentation button is vector drawn. The other 16 toolbar
+        // The presentation button is vector drawn. The other 17 toolbar
         // buttons use 16-point images. Count the largest aligned group.
         let icons = output
             .shapes
@@ -7618,7 +7938,7 @@ fn reader_toolbar_fits_compact_window() {
             .unwrap();
         assert_eq!(
             row.len(),
-            if width == 680. { 12 } else { 16 },
+            if width == 680. { 13 } else { 17 },
             "width {width}"
         );
         row.sort_by(|a, b| a.x.total_cmp(&b.x));

@@ -1,3 +1,7 @@
+mod blend;
+use blend::{Blend, Quad, Surface};
+mod insert;
+pub(super) use insert::InsertSeal;
 mod seal;
 use super::{
     localization::{chinese_ui, tr},
@@ -52,10 +56,22 @@ enum Ink {
 
 #[derive(Clone)]
 pub(super) struct Stamp {
-    edge: Option<Seal>,
+    placement: Placement,
     ink: Ink,
     size: Vec2,
     opacity: u8,
+}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    Centered,
+    Edge(Seal),
+    // Offset from the page center as a fraction of the page dimensions.
+    Free(Vec2),
+}
+
+fn multiply(ink: u8, paper: u8) -> u8 {
+    ((u16::from(ink) * u16::from(paper) + 127) / 255) as u8
 }
 
 impl Stamp {
@@ -142,7 +158,7 @@ impl Stamp {
                 }
             }
             Ok(Self {
-                edge: None,
+                placement: Placement::Centered,
                 ink: Ink::Text {
                     coverage,
                     color: style.color,
@@ -183,7 +199,7 @@ impl Stamp {
         }
         let size = Self::image_size(&image, scale);
         Self {
-            edge: None,
+            placement: Placement::Centered,
             ink: Ink::Image(image),
             size,
             opacity,
@@ -264,9 +280,13 @@ impl Stamp {
             rotation * egui::vec2(-half.x, half.y),
             rotation * egui::vec2(half.x, half.y),
         ];
-        if let Some(seal) = self.edge {
-            let center = seal.center(self.size, page_size);
-            return corners.map(|corner| corner + center);
+        match self.placement {
+            Placement::Edge(seal) => {
+                let center = seal.center(self.size, page_size);
+                return corners.map(|corner| corner + center);
+            }
+            Placement::Free(center) => return corners.map(|corner| corner + center * page_size),
+            Placement::Centered => {}
         }
         let extent = corners[0].abs().max(corners[1].abs()) * 2.0;
         // The controls use the design's preview units. Apply the same proportion on the PDF page.
@@ -360,12 +380,17 @@ impl Stamp {
             let Some((color, sample)) = self.sample(u, v) else {
                 continue;
             };
-            // PDF uses normal source-over blending in the page's RGB space.
+            // Only seals use Multiply. Keep normal compositing for watermarks.
             let coverage = u32::from(self.alpha(sample));
             if coverage == 0 {
                 continue;
             }
             for (channel, ink) in pixel.0[..3].iter_mut().zip(color) {
+                let ink = if matches!(self.placement, Placement::Centered) {
+                    ink
+                } else {
+                    multiply(ink, *channel)
+                };
                 *channel =
                     ((u32::from(ink) * coverage + u32::from(*channel) * (255 - coverage) + 127)
                         / 255) as u8;
@@ -432,7 +457,7 @@ impl Stamp {
         let vertical = point(0, pixels.y as i32)? - top_left;
         page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
         for (stamp, image) in stamps {
-            if let Some(seal) = stamp.edge {
+            if let Placement::Edge(seal) = stamp.placement {
                 if !seal.fits(stamp.size, size) {
                     return Err(PdfiumError::ImageSizeOutOfBounds);
                 }
@@ -446,6 +471,9 @@ impl Stamp {
                 let right = br - bl;
                 let up = tl - bl;
                 let mut object = PdfPageImageObject::new(document, image)?;
+                if matches!(stamp.placement, Placement::Edge(_)) {
+                    object.set_blend_mode(PdfPageObjectBlendMode::Multiply)?;
+                }
                 object.reset_matrix(PdfMatrix::new(right.x, right.y, up.x, up.y, bl.x, bl.y))?;
                 page.objects_mut().add_image_object(object)?;
             }
@@ -1800,11 +1828,16 @@ fn slider_with_value<T: egui::emath::Numeric>(
     unit: &str,
     palette: &workspace::Palette,
 ) {
-    style_slider(ui, value, range.clone(), palette);
+    style_slider(ui, value, range.clone(), palette, SliderFocus::Outline);
     ui.add_sized(
         [STYLE_VALUE_WIDTH, 24.],
         egui::DragValue::new(value).range(range).suffix(unit),
     );
+}
+
+enum SliderFocus {
+    Outline,
+    KeyboardHalo(Color32),
 }
 
 fn style_slider<T: egui::emath::Numeric>(
@@ -1812,6 +1845,7 @@ fn style_slider<T: egui::emath::Numeric>(
     value: &mut T,
     range: std::ops::RangeInclusive<T>,
     palette: &workspace::Palette,
+    focus: SliderFocus,
 ) {
     let mut proposed = *value;
     let domain = range.start().to_f64() as f32..=range.end().to_f64() as f32;
@@ -1868,14 +1902,51 @@ fn style_slider<T: egui::emath::Numeric>(
         accent,
     );
     let center = egui::pos2(x, rect.center().y);
-    painter.circle_filled(center, radius, accent);
     if response.has_focus() {
-        painter.circle_stroke(
-            center,
-            radius + 2.0,
-            egui::Stroke::new(1.0, palette.secondary_label),
-        );
+        match focus {
+            SliderFocus::Outline => {
+                painter.circle_stroke(
+                    center,
+                    radius + 2.0,
+                    egui::Stroke::new(1.0, palette.secondary_label),
+                );
+            }
+            SliderFocus::KeyboardHalo(color) => {
+                // Preserve keyboard focus after pointer edits without leaving a ring.
+                let id = response.id.with("keyboard-halo");
+                let pointer = response.is_pointer_button_down_on()
+                    || response.clicked()
+                    || response.drag_stopped();
+                let keyboard = ui.input(|i| {
+                    i.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::Tab | egui::Key::ArrowLeft | egui::Key::ArrowRight,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    })
+                });
+                // Focus queries read the same context that data_mut locks for writing.
+                let gained_focus = response.gained_focus();
+                let visible = ui.data_mut(|data| {
+                    let visible = data.get_temp_mut_or_default::<bool>(id);
+                    if pointer {
+                        *visible = false;
+                    } else if keyboard || gained_focus {
+                        *visible = true;
+                    }
+                    *visible
+                });
+                if visible {
+                    painter.circle_filled(center, radius + 3., color);
+                }
+            }
+        }
     }
+    painter.circle_filled(center, radius, accent);
 }
 
 #[cfg(test)]
@@ -1885,7 +1956,7 @@ mod tests {
     #[test]
     fn text_preview_matches_bilinear_mask_sampling() {
         let stamp = Stamp {
-            edge: None,
+            placement: Placement::Centered,
             ink: Ink::Text {
                 coverage: GrayImage::from_raw(3, 2, vec![0, 78, 255, 189, 16, 64]).unwrap(),
                 color: [20, 30, 40],
@@ -2119,7 +2190,7 @@ mod tests {
                     egui::CentralPanel::default().show(context, |ui| {
                         ui.spacing_mut().slider_width = 200.0;
                         let palette = workspace::Palette::new(context);
-                        style_slider(ui, &mut value, 12..=42, &palette);
+                        style_slider(ui, &mut value, 12..=42, &palette, SliderFocus::Outline);
                     });
                 },
             )

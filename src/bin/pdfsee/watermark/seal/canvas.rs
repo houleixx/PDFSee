@@ -32,37 +32,71 @@ impl Layer {
         }
     }
 
-    fn paint(&mut self, ui: &Ui, rect: Rect, uv: Rect) {
-        if self.texture.as_ref().map(|t| t.0) != Some(self.seal.clear_white) {
-            let Some(mut image) = self.image().cloned() else {
-                return;
-            };
-            self.seal.remove_white(&mut image);
-            self.texture = Some((self.seal.clear_white, preview_texture(ui.ctx(), &image)));
-        }
-        let tint = Color32::WHITE.gamma_multiply(self.seal.opacity as f32 / 100.);
-        let texture = self.texture.as_ref().unwrap().1.id();
-        if self.seal.rotation == 0 {
-            ui.painter().image(texture, rect, uv, tint);
+    fn paint<'a>(
+        &'a mut self,
+        ui: &Ui,
+        rect: Rect,
+        uv: Rect,
+        slot: usize,
+        under: &mut Vec<Surface<'a>>,
+    ) {
+        let Some(Picture {
+            stamp: Stamp {
+                ink: Ink::Image(image),
+                ..
+            },
+            ..
+        }) = &self.picture
+        else {
             return;
-        }
-        // Transform the original GPU texture, clipping a single page to the
-        // exact pixel interval used for its exported slice.
-        let image = self.image().unwrap();
+        };
         let extent = self.seal.extent(image);
         let size = vec2(image.width() as f32, image.height() as f32);
         let scale = rect.size() / (extent.size() * uv.size());
         let offset = extent.min.to_vec2() + extent.size() * uv.min.to_vec2();
         let rot = egui::emath::Rot2::from_angle(f32::from(self.seal.rotation).to_radians());
-        let mut mesh = egui::Mesh::with_texture(texture);
-        mesh.add_rect_with_uv(Rect::from_center_size(Pos2::ZERO, size), UV, tint);
-        for v in &mut mesh.vertices {
-            v.pos = rect.min + (rot * v.pos.to_vec2() - offset) * scale;
+        let quad = Quad {
+            origin: rect.min + (rot * (-size * 0.5) - offset) * scale,
+            right: (rot * vec2(size.x, 0.)) * scale,
+            down: (rot * vec2(0., size.y)) * scale,
+        };
+        // Slot zero holds the single-page preview. Each visible sheet has
+        // its own paper and needs a separate, bounded blend cache.
+        if self.textures.len() <= slot {
+            self.textures.resize_with(slot + 1, || None);
         }
-        ui.painter().with_clip_rect(rect).add(mesh);
+        let blend = Blend::update(
+            &mut self.textures[slot],
+            ui.ctx(),
+            image,
+            quad,
+            self.seal.clear_white,
+            under,
+            slot != 0,
+        );
+        let tint = Color32::WHITE.gamma_multiply(self.seal.opacity as f32 / 100.);
+        if self.seal.rotation == 0 {
+            ui.painter().image(blend.texture.id(), rect, uv, tint);
+        } else {
+            let mut mesh = egui::Mesh::with_texture(blend.texture.id());
+            mesh.add_rect_with_uv(UV, UV, tint);
+            for vertex in &mut mesh.vertices {
+                vertex.pos = quad.at(vertex.uv.x, vertex.uv.y);
+            }
+            ui.painter().with_clip_rect(rect).add(mesh);
+        }
+        under.push(blend.surface(rect, self.seal.opacity));
     }
 
-    fn paint_slice(&mut self, ui: &Ui, rect: Rect, part: usize, count: usize) {
+    fn paint_slice<'a>(
+        &'a mut self,
+        ui: &Ui,
+        rect: Rect,
+        part: usize,
+        count: usize,
+        slot: usize,
+        under: &mut Vec<Surface<'a>>,
+    ) {
         let Some(image) = self.image() else { return };
         // Match Seal::slice, including uneven image widths and rotation.
         let width = self.seal.extent(image).width().round() as usize;
@@ -74,6 +108,8 @@ impl Layer {
             ui,
             rect,
             Rect::from_min_max(pos2(edge(part), 0.), pos2(edge(part + 1), 1.)),
+            slot,
+            under,
         );
     }
 
@@ -408,21 +444,25 @@ impl SealLayout {
             let page = pages[part];
             // Rasterize at most one new sheet per frame, keeping the canvas responsive.
             if i != 0 && !loaded && !self.sheets.contains_key(&page) {
-                let thumbnail = doc.thumbnail(page).ok().map(|image| {
-                    ui.ctx().load_texture(
-                        "seal-sheet",
-                        crate::reader_render::texture_image(image),
-                        egui::TextureOptions::LINEAR,
-                    )
+                let thumbnail = doc.thumbnail(page).ok().and_then(|image| {
+                    let pixels = RgbaImage::from_raw(
+                        image.size[0] as u32,
+                        image.size[1] as u32,
+                        image.pixels,
+                    )?;
+                    Some((page_texture(ui.ctx(), pixels.clone()), pixels))
                 });
                 self.sheets.insert(page, thumbnail);
                 loaded = true;
                 ui.ctx().request_repaint();
             }
+            let mut under = Vec::new();
             if i == 0 {
+                under.push(Surface::paper(&preview.texture, &preview.image, sheet));
                 ui.painter()
                     .image(preview.texture.id(), sheet, UV, Color32::WHITE);
-            } else if let Some(Some(tex)) = self.sheets.get(&page) {
+            } else if let Some(Some((tex, pixels))) = self.sheets.get(&page) {
+                under.push(Surface::paper(tex, pixels, sheet));
                 ui.painter().image(tex.id(), sheet, UV, Color32::WHITE);
             } else {
                 ui.painter().rect_filled(sheet, 0, Color32::WHITE);
@@ -438,7 +478,7 @@ impl SealLayout {
             // only the N-1 exposed strips and made one page look unstamped.
             for layer in &mut self.layers {
                 if let Some(bounds) = layer.bounds(sheet, preview.size, count) {
-                    layer.paint_slice(ui, bounds, part, count);
+                    layer.paint_slice(ui, bounds, part, count, i + 1, &mut under);
                 }
             }
         }
@@ -474,11 +514,12 @@ impl SealLayout {
         let Some(index) = index else { return };
         let (part, count) = self.current().seal.part(index, total);
         self.manipulate(ui, preview.size, count, |_| (rect, 0.));
+        let mut under = vec![Surface::paper(&preview.texture, &preview.image, rect)];
         for layer in &mut self.layers {
             let Some(bounds) = layer.bounds(rect, preview.size, count) else {
                 continue;
             };
-            layer.paint_slice(ui, bounds, part, count);
+            layer.paint_slice(ui, bounds, part, count, 0, &mut under);
         }
     }
 
@@ -696,6 +737,17 @@ mod tests {
                 layout.manual_spread_mm = manual;
                 let spread = layout.stack_spread(count, size) * scale;
                 let sheets = count.min(24);
+                // The three-page regression must also preserve the paper behind
+                // each slice. Use different backgrounds to detect shared textures.
+                if count == 3 && rotation == 0 {
+                    for page in 0..3 {
+                        let gray = [0, 128, 64][page as usize];
+                        let pixels = RgbaImage::from_pixel(10, 10, Rgba([gray, gray, gray, 255]));
+                        layout
+                            .sheets
+                            .insert(page, Some((page_texture(&ctx, pixels.clone()), pixels)));
+                    }
+                }
                 let output = ctx.run(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 900.))),
@@ -708,12 +760,19 @@ mod tests {
                     },
                 );
                 let layer = layout.current();
-                let id = layer.texture.as_ref().unwrap().1.id();
+                let ids: Vec<_> = layer
+                    .textures
+                    .iter()
+                    .flatten()
+                    .map(|b| b.texture.id())
+                    .collect();
                 let meshes: Vec<_> = output
                     .shapes
                     .iter()
                     .filter_map(|s| match &s.shape {
-                        egui::Shape::Mesh(m) if m.texture_id == id => Some((m, s.clip_rect)),
+                        egui::Shape::Mesh(m) if ids.contains(&m.texture_id) => {
+                            Some((m, s.clip_rect))
+                        }
                         _ => None,
                     })
                     .collect();
@@ -723,6 +782,25 @@ mod tests {
                     let sheet = stack_sheet(paper, right, spread, i, sheets);
                     let sample = i * (count - 1) / (sheets - 1);
                     let part = if right { sample } else { count - 1 - sample };
+                    if count == 3 && rotation == 0 {
+                        let paper_gray = if i == 0 { 255 } else { [0, 128, 64][part] };
+                        let (_, delta) = output
+                            .textures_delta
+                            .set
+                            .iter()
+                            .find(|(id, _)| *id == mesh.texture_id)
+                            .unwrap();
+                        let egui::ImageData::Color(image) = &delta.image else {
+                            panic!("expected a color seal texture")
+                        };
+                        let center = (part * width / count + (part + 1) * width / count) / 2;
+                        let pixel = image[(center, image.height() / 2)];
+                        assert_eq!(
+                            pixel.r(),
+                            multiply(220, paper_gray),
+                            "sheet {i}, part {part}"
+                        );
+                    }
                     let bounds = layer.bounds(sheet, size, count).unwrap();
                     // No later sheet obscures any portion of this slice.
                     if i > 0 {

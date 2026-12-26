@@ -2,7 +2,7 @@
 //! top-left coordinate system. The page matrix maps them to PDF user space.
 mod editor;
 mod font;
-mod storage;
+pub(crate) mod storage;
 use crate::localization::tr;
 pub use editor::{Editor, Outcome};
 use eframe::egui::{self, Color32, FontFamily, FontId, Vec2};

@@ -275,6 +275,7 @@ macro_rules! toolbar_icon {
 }
 
 pub(crate) use toolbar_icon;
+pub(super) const INSERT_SEAL_ICON: &[u8] = rail_icon!("stamp");
 
 impl Tool {
     pub const GROUPS: [((&'static str, &'static str), &'static [Self]); 4] = [
@@ -409,7 +410,7 @@ impl Tool {
             Self::Split => rail_icon!("scissors"),
             Self::Extract => rail_icon!("files"),
             Self::Organize => rail_icon!("layout-grid"),
-            Self::Seal => rail_icon!("stamp"),
+            Self::Seal => rail_icon!("seam-seal"),
             Self::Watermark => rail_icon!("watermark"),
             Self::Pages => rail_icon!("images"),
             Self::LongImage => rail_icon!("rectangle-vertical"),

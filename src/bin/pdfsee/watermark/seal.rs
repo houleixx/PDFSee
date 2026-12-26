@@ -40,7 +40,7 @@ impl Default for Seal {
     }
 }
 
-const POINTS_PER_MM: f32 = 72. / 25.4;
+pub(super) const POINTS_PER_MM: f32 = 72. / 25.4;
 const MAX_SPREAD_MM: u8 = 200;
 
 impl Seal {
@@ -137,14 +137,14 @@ impl Seal {
         };
         seal.remove_white(&mut piece);
         Ok(Stamp {
-            edge: Some(seal),
+            placement: Placement::Edge(seal),
             ink: Ink::Image(piece),
             opacity: self.opacity,
             size: self.dimensions(img, count),
         })
     }
 
-    fn remove_white(self, image: &mut RgbaImage) {
+    pub(super) fn remove_white(self, image: &mut RgbaImage) {
         if self.clear_white {
             for pixel in image.pixels_mut() {
                 // Only remove near-white matte. Never increase existing alpha.
@@ -190,7 +190,7 @@ impl Seal {
 struct Layer {
     seal: Seal,
     picture: Option<Picture>,
-    texture: Option<(bool, egui::TextureHandle)>,
+    textures: Vec<Option<Blend>>,
     outline: Option<(bool, Vec<Vec2>)>,
     drag_limit_mm: Option<u8>,
 }
@@ -256,7 +256,7 @@ pub(crate) struct SealLayout {
     stack_height: f32,
     stack_pages: usize,
     pub(super) append: bool,
-    pub(super) sheets: std::collections::HashMap<u16, Option<egui::TextureHandle>>,
+    pub(super) sheets: std::collections::HashMap<u16, Option<(egui::TextureHandle, RgbaImage)>>,
 }
 
 impl Default for SealLayout {
@@ -389,14 +389,14 @@ impl SealLayout {
             self.add(Layer {
                 seal,
                 picture: Some(picture),
-                texture: None,
+                textures: Vec::new(),
                 outline: None,
                 drag_limit_mm: None,
             });
         } else {
             let layer = &mut self.layers[self.selected];
             layer.picture = Some(picture);
-            layer.texture = None;
+            layer.textures.clear();
             layer.outline = None;
             layer.seal.rotated = layer.rotated_bounds(layer.seal.rotation, layer.seal.clear_white);
         }

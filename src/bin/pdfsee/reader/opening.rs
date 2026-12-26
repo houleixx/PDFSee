@@ -74,6 +74,7 @@ impl<'a> Task<'a> {
             if cancelled() {
                 return Ok(None);
             }
+            let has_seals = crate::watermark::InsertSeal::has_seals(&bytes);
             let renderer = reader_render::Worker::start(
                 Arc::clone(engine),
                 bytes,
@@ -83,6 +84,7 @@ impl<'a> Task<'a> {
             .ok();
             Ok(Some(Event::Ready(Box::new(OpenDocument {
                 document,
+                has_seals,
                 tool_drafts: HashMap::new(),
                 path: path.clone(),
                 page: 0,

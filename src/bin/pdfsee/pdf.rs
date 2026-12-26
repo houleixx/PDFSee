@@ -644,6 +644,21 @@ impl<'engine> Document<'engine> {
         }))
     }
 
+    // Avoid serializing a large document on clicks outside page images.
+    pub(super) fn has_image_at(&self, index: u16, point: (i32, i32)) -> bool {
+        let Ok(page) = self.0.pages().get(index.into()) else {
+            return false;
+        };
+        let Ok((x, y)) = page.pixels_to_points(point.0, point.1, &reader_render_config()) else {
+            return false;
+        };
+        let hit = page.objects().iter().any(|object| {
+            object.as_image_object().is_some()
+                && object.bounds().is_ok_and(|b| b.to_rect().contains(x, y))
+        });
+        hit
+    }
+
     pub fn has_text_at(&self, index: u16, point: (i32, i32)) -> Result<bool, String> {
         self.check_extraction()?;
         let page = self
@@ -746,6 +761,7 @@ impl<'engine> Document<'engine> {
 #[derive(Clone, Copy)]
 pub enum Edit<'a> {
     TextBox(super::text_box::Change<'a>),
+    InsertSeal(&'a super::watermark::InsertSeal),
     AddNote {
         point: (i32, i32),
         text: &'a str,
@@ -792,19 +808,27 @@ pub enum Edit<'a> {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditScope {
+    Annotation,
+    PageContent,
+    Document,
+}
+
 impl Edit<'_> {
-    pub(super) fn changes_pages(self) -> bool {
-        matches!(
-            self,
+    pub(super) fn scope(self) -> EditScope {
+        match self {
+            Self::InsertSeal(_) => EditScope::PageContent,
             Self::DeletePage(_)
-                | Self::RotatePage
-                | Self::RotateAt(_)
-                | Self::InsertSized { .. }
-                | Self::MovePage(_)
-                | Self::InsertFiles { .. }
-                | Self::TextBox(_)
-                | Self::Watermark { .. }
-        )
+            | Self::RotatePage
+            | Self::RotateAt(_)
+            | Self::InsertSized { .. }
+            | Self::MovePage(_)
+            | Self::InsertFiles { .. }
+            | Self::TextBox(_)
+            | Self::Watermark { .. } => EditScope::Document,
+            _ => EditScope::Annotation,
+        }
     }
 
     pub fn visible_page(self, current: u16, previous_count: u16, count: u16) -> u16 {
@@ -1156,7 +1180,10 @@ impl<'engine> Document<'engine> {
         edit: Edit<'_>,
     ) -> Result<(Self, UndoSnapshot), String> {
         let permissions = self.0.permissions();
-        let allowed = if matches!(edit, Edit::Watermark { .. } | Edit::TextBox(_)) {
+        let allowed = if matches!(
+            edit,
+            Edit::Watermark { .. } | Edit::TextBox(_) | Edit::InsertSeal(_)
+        ) {
             permissions.can_modify_document_content()
         } else if matches!(
             edit,
@@ -1180,6 +1207,15 @@ impl<'engine> Document<'engine> {
         undo.write_all(&snapshot)
             .map_err(|error| error.to_string())?;
         let undo = UndoSnapshot(undo);
+        if let Edit::InsertSeal(seal) = edit {
+            let updated = seal
+                .write(self, &snapshot, password, index)
+                .map_err(message)?;
+            return Ok((
+                Self::from_snapshot(engine, updated, password).map_err(message)?,
+                undo,
+            ));
+        }
         if let Edit::TextBox(change) = edit {
             let updated =
                 super::text_box::write(&snapshot, password, index, change).map_err(message)?;
@@ -1408,7 +1444,10 @@ impl<'engine> Document<'engine> {
                 | Edit::RecolorHighlight { .. } => {
                     unreachable!()
                 }
-                Edit::DeletePage(_) | Edit::Watermark { .. } | Edit::TextBox(_) => unreachable!(),
+                Edit::DeletePage(_)
+                | Edit::Watermark { .. }
+                | Edit::TextBox(_)
+                | Edit::InsertSeal(_) => unreachable!(),
             }
         }
         Ok((Self(staged), undo))
