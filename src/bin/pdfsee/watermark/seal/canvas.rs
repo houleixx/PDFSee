@@ -921,11 +921,16 @@ mod tests {
         for (count, grouped, group, right) in [
             (2, false, 5, true),
             (3, false, 5, true),
+            (3, false, 5, false),
             (3, true, 2, false),
             (7, true, 3, true),
         ] {
-            let path = dir.path().join(format!("input-{count}-{grouped}.pdf"));
-            let output = dir.path().join(format!("output-{count}-{grouped}.pdf"));
+            let path = dir
+                .path()
+                .join(format!("input-{count}-{grouped}-{right}.pdf"));
+            let output = dir
+                .path()
+                .join(format!("output-{count}-{grouped}-{right}.pdf"));
             let mut fixture = engine.create_new_pdf().unwrap();
             for _ in 0..count {
                 fixture
@@ -960,6 +965,71 @@ mod tests {
                 group,
                 ..Default::default()
             });
+            if count == 3 {
+                // Exercise the complete form on a real three-page file, including
+                // the front page and both asynchronously populated sheet textures.
+                let ctx = Context::default();
+                crate::localization::install_fonts(&ctx);
+                workspace::install_styles(&ctx);
+                form.opening = false;
+                let sizes = input.reader_page_sizes();
+                let draw = |form: &mut Form| {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 900.))),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                form.show(ui, &input, 0, &sizes);
+                            });
+                        },
+                    )
+                };
+                draw(&mut form);
+                draw(&mut form);
+                let output = draw(&mut form);
+                let layout = form.seal.as_ref().unwrap();
+                assert_eq!(
+                    form.preview.as_ref().unwrap().page,
+                    if right { 0 } else { 2 }
+                );
+                assert_eq!(layout.sheets.values().flatten().count(), 2);
+                let textures = &layout.current().textures;
+                let mut ranges = Vec::new();
+                for slot in 1..=3 {
+                    let id = textures[slot].as_ref().unwrap().texture.id();
+                    let bounds = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Mesh(m) if m.texture_id == id => {
+                                Some(m.calc_bounds().intersect(shape.clip_rect))
+                            }
+                            _ => None,
+                        })
+                        .expect("missing page slice");
+                    assert!(bounds.is_positive());
+                    ranges.push(bounds);
+                }
+                assert!(ranges.windows(2).all(|pair| if right {
+                    pair[0].right() <= pair[1].left() + 0.01
+                } else {
+                    pair[1].right() <= pair[0].left() + 0.01
+                }));
+                form.seal.as_mut().unwrap().stacked = false;
+                for page in 0..3 {
+                    form.page = page;
+                    let output = draw(&mut form);
+                    assert_eq!(form.preview.as_ref().unwrap().page, page);
+                    let id = form.seal.as_ref().unwrap().current().textures[0]
+                        .as_ref()
+                        .unwrap()
+                        .texture
+                        .id();
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == id && m.calc_bounds().intersect(s.clip_rect).is_positive())));
+                }
+            }
             let pages = form.pages(0, input.page_count()).unwrap();
             assert_eq!(pages.len(), count);
             let staged =
