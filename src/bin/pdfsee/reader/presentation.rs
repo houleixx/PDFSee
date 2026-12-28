@@ -502,7 +502,7 @@ impl Reader<'_> {
             && !self.about.visible
             && self
                 .active_document()
-                .is_some_and(|open| open.document.page_count() > 0)
+                .is_some_and(|open| open.page_count() > 0)
     }
 
     pub(super) fn start_presentation(&mut self, ctx: &egui::Context, current: bool) {
@@ -642,8 +642,8 @@ impl OpenDocument<'_> {
                     self.texture.clone().map(Some)
                 }
             } else {
-                self.adjacent_pages.get(&p).and_then(|(size, texture)| {
-                    (*size == RenderSize::Full).then(|| texture.clone())
+                self.adjacent_pages.get_mut(&p).and_then(|(size, bitmap)| {
+                    (*size == RenderSize::Full).then(|| bitmap.as_mut().map(|b| b.texture(ctx)))
                 })
             };
             match cached {

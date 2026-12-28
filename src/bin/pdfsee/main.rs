@@ -5,6 +5,8 @@
 
 mod appearance;
 mod association;
+#[path = "platform/available_memory.rs"]
+mod available_memory;
 mod background;
 mod batch_export;
 mod compress_pdf;

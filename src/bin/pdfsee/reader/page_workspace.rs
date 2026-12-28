@@ -200,7 +200,7 @@ impl Grid {
         if let Some(worker) = &self.worker {
             while let Some((request, result)) = worker.poll() {
                 let image = match result {
-                    Ok(image) => Some(ctx.load_texture(
+                    Ok((image, _)) => Some(ctx.load_texture(
                         "page-workspace",
                         image,
                         egui::TextureOptions::LINEAR,
@@ -835,6 +835,125 @@ mod interaction_tests {
                 .unwrap();
         }
         doc.save_to_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn cache_pressure_protects_visible_and_bookmarked_pages() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.pdf");
+        fixture(engine, &path, &[500.; 12]);
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, path, None);
+        let open = &mut reader.documents[0];
+        open.select_page(&ctx, 4);
+        open.pending_bookmark = Some((11, 10..12));
+        for page in [2, 3, 4, 5, 6, 7, 10, 11] {
+            let image = egui::ColorImage::new([32, 32], egui::Color32::WHITE);
+            open.adjacent_pages.insert(
+                page,
+                (
+                    RenderSize::Full,
+                    Some(CachedBitmap::Pixels(Arc::new(image))),
+                ),
+            );
+        }
+        open.trim_reader_cache(4..6, 4 * 32 * 32 * 4);
+        assert!(open.has_bitmap(2) && open.has_bitmap(7));
+        open.trim_reader_cache(4..6, 0);
+        assert!(!open.has_bitmap(2) && !open.has_bitmap(7));
+        for page in [3, 4, 5, 6, 10, 11] {
+            assert!(open.has_bitmap(page));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
+    fn scroll_preview_upgrades_and_reuses_screen_texture() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scroll.pdf");
+        fixture(engine, &path, &[500.; 18]);
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        reader.open(&ctx, path, None);
+        let open = &mut reader.documents[0];
+        let stack = PageStack::new(
+            &open.page_sizes,
+            egui::vec2(950., 800.),
+            open.zoom,
+            open.orientation,
+            PageLayout::Single,
+        );
+        open.select_page(&ctx, 14);
+        open.nearby_pages = reader_render::cache_range(14..15);
+        open.last_fast_scroll = ctx.input(|i| i.time);
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(10);
+        for preview in [true, false] {
+            if !preview {
+                // Within the idle delay only the active page should sharpen.
+                open.last_fast_scroll = ctx.input(|i| i.time) - 0.08;
+            }
+            open.request_render(&ctx, engine, &stack, 13..15).unwrap();
+            while if preview {
+                !open.has_bitmap(14) || !open.has_bitmap(13)
+            } else {
+                open.screen_pages[&14].texture.is_none()
+            } {
+                assert!(std::time::Instant::now() < deadline);
+                assert!(open.poll_render(&ctx).is_none());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(open.texture.is_none(), preview);
+            assert!(open.note_hits.contains_key(&(14, preview)));
+            if preview {
+                assert_eq!(open.adjacent_pages[&14].0, RenderSize::Compact);
+            }
+        }
+        assert_eq!(open.adjacent_pages[&13].0, RenderSize::Compact);
+        assert!(open.screen_pages[&13].texture.is_none());
+        open.last_fast_scroll = f64::NEG_INFINITY;
+        open.request_render(&ctx, engine, &stack, 13..15).unwrap();
+        while open.screen_pages[&13].texture.is_none()
+            || open.adjacent_pages[&13].0 != RenderSize::Full
+        {
+            assert!(std::time::Instant::now() < deadline);
+            assert!(open.poll_render(&ctx).is_none());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // A screen texture already covers page 13. Painting it should leave the
+        // prefetched bitmap in RAM until it becomes the interaction surface.
+        let screen_id = open.screen_pages[&13].texture.as_ref().unwrap().id();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                open.paint_adjacent_page(ui, 13, ui.max_rect());
+            });
+        });
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| s.shape.texture_id() == screen_id));
+        let Some(CachedBitmap::Pixels(image)) = &open.adjacent_pages[&13].1 else {
+            panic!("unused full bitmap was uploaded");
+        };
+        let pixels = Arc::clone(image);
+        open.select_page(&ctx, 13);
+        assert!(Arc::ptr_eq(open.page_image.as_ref().unwrap(), &pixels));
+        let texture = open.texture.as_ref().unwrap().id();
+        let output = ctx.run(egui::RawInput::default(), |_| {});
+        assert!(output.textures_delta.set.iter().any(|(id, delta)| {
+            *id == texture && matches!(&delta.image, egui::ImageData::Color(image) if Arc::ptr_eq(image, &pixels))
+        }));
+        let id = open.screen_pages[&14].texture.as_ref().unwrap().id();
+        for page in [15, 14] {
+            open.select_page(&ctx, page);
+            let visible = usize::from(page)..usize::from(page) + 1;
+            open.request_render(&ctx, engine, &stack, visible).unwrap();
+        }
+        assert_eq!(open.screen_pages[&14].texture.as_ref().unwrap().id(), id);
     }
 
     #[test]

@@ -61,11 +61,11 @@ impl<'a> Task<'a> {
             if cancelled() {
                 return Ok(None);
             }
-            let page_image = reader_render::texture_image(document.render_reader(0)?);
+            let page_image = Arc::new(reader_render::texture_image(document.render_reader(0)?));
             if cancelled() {
                 return Ok(None);
             }
-            let texture = texture_from_image(context, page_image.clone());
+            let texture = texture_from_image(context, Arc::clone(&page_image));
             if document.page_count() > 128 {
                 let _ = self.reply.send(Event::Preview(texture.clone()));
                 context.request_repaint();
@@ -99,7 +99,9 @@ impl<'a> Task<'a> {
                 renderer,
                 full_render_failed: false,
                 last_scroll_time: f64::NEG_INFINITY,
+                last_fast_scroll: f64::NEG_INFINITY,
                 scroll_forward: true,
+                motion: reader_render::Motion::default(),
                 scroll_to_page: true,
                 scroll_position: None,
                 scroll_anchor: None,

@@ -269,7 +269,17 @@ impl<'engine> Document<'engine> {
         index: u16,
         compact: bool,
     ) -> Result<RenderedPage, PdfiumError> {
-        self.render_reader_with_config(index, reader_page_config(compact))
+        self.render_reader_with_notes(index, compact)
+            .map(|(image, _)| image)
+    }
+
+    pub(super) fn render_reader_with_notes(
+        &self,
+        index: u16,
+        compact: bool,
+    ) -> Result<(RenderedPage, Vec<NoteHit>), PdfiumError> {
+        let page = self.0.pages().get(index.into())?;
+        self.render_reader_with_config(&page, reader_page_config(compact))
     }
 
     pub(super) fn render_screen(
@@ -278,9 +288,9 @@ impl<'engine> Document<'engine> {
         [width, height]: [i32; 2],
     ) -> Result<RenderedPage, PdfiumError> {
         let screen_config = || PdfRenderConfig::new().set_target_size(width, height);
-        let mut rendered = self.render_reader_with_config(index, screen_config())?;
         let config = screen_config();
         let page = self.0.pages().get(index.into())?;
+        let (mut rendered, _) = self.render_reader_with_config(&page, screen_config())?;
         let regions = page.objects().iter().filter_map(|object| {
             let text = object.as_text_object()?;
             let color = text.fill_color().ok()?;
@@ -297,22 +307,21 @@ impl<'engine> Document<'engine> {
 
     fn render_reader_with_config(
         &self,
-        index: u16,
+        page: &PdfPage<'_>,
         config: PdfRenderConfig,
-    ) -> Result<RenderedPage, PdfiumError> {
-        let page = self.0.pages().get(index.into())?;
+    ) -> Result<(RenderedPage, Vec<NoteHit>), PdfiumError> {
         let notes = self
-            .note_hits_with_config(index, &config)
+            .note_hits_with_config(page, &config)
             .unwrap_or_default();
         let mut rendered = page.render_with_config(&config)?.as_image()?.into_rgba8();
         if notes.is_empty() {
-            return Ok(rgba_page(rendered.into()));
+            return Ok((rgba_page(rendered.into()), notes));
         }
         let clean = page
             .render_with_config(&config.render_annotations(false))?
             .as_image()?
             .into_rgba8();
-        for note in notes {
+        for note in &notes {
             let [(x1, y1), (x2, y2)] = note.bounds;
             let left = x1.min(x2).max(0) as u32;
             let top = y1.min(y2).max(0) as u32;
@@ -337,7 +346,7 @@ impl<'engine> Document<'engine> {
             .to_image();
             image::imageops::replace(&mut rendered, &base, clean_left.into(), clean_top.into());
         }
-        Ok(rgba_page(rendered.into()))
+        Ok((rgba_page(rendered.into()), notes))
     }
 
     pub fn thumbnail(&self, index: u16) -> Result<RenderedPage, PdfiumError> {
@@ -508,15 +517,33 @@ impl<'engine> Document<'engine> {
         Ok(text)
     }
 
-    pub fn page_has_unicode_map_error(&self, index: u16) -> Result<bool, PdfiumError> {
+    fn needs_ocr(&self, index: u16) -> Result<bool, PdfiumError> {
         let page = self.0.pages().get(index.into())?;
         let text = page.text()?;
-        Ok(text.chars().iter().any(|character| {
-            // pdfium-render 0.9.7 reverses the documented meaning of this API's 0/1 result.
-            character
-                .has_unicode_map_error()
-                .is_ok_and(|has_error| !has_error)
-        }))
+        Ok(text.all().trim().is_empty()
+            || text.chars().iter().any(|character| {
+                // pdfium-render 0.9.7 reverses the documented meaning of this API's 0/1 result.
+                character
+                    .has_unicode_map_error()
+                    .is_ok_and(|has_error| !has_error)
+            }))
+    }
+
+    pub(super) fn prepare_ocr(
+        &self,
+        index: u16,
+        available: bool,
+    ) -> Result<Option<image::DynamicImage>, String> {
+        if self.check_extraction().is_err() || !self.needs_ocr(index).map_err(message)? {
+            return Ok(None);
+        }
+        if !available {
+            return Err(
+                "Tesseract not found. Install it or set PDFSEE_TESSERACT, then restart PDFSee."
+                    .into(),
+            );
+        }
+        self.render_image(index).map(Some).map_err(message)
     }
 
     pub(super) fn reader_snapshot(&self) -> Result<Vec<u8>, PdfiumError> {
@@ -937,16 +964,16 @@ impl<'engine> Document<'engine> {
         index: u16,
         compact: bool,
     ) -> Result<Vec<NoteHit>, PdfiumError> {
-        self.note_hits_with_config(index, &reader_page_config(compact))
+        let page = self.0.pages().get(index.into())?;
+        self.note_hits_with_config(&page, &reader_page_config(compact))
     }
 
     fn note_hits_with_config(
         &self,
-        index: u16,
+        page: &PdfPage<'_>,
         config: &PdfRenderConfig,
     ) -> Result<Vec<NoteHit>, PdfiumError> {
         let editable = self.0.permissions().can_add_or_modify_text_annotations()?;
-        let page = self.0.pages().get(index.into())?;
         Ok(page
             .annotations()
             .iter()
@@ -958,7 +985,7 @@ impl<'engine> Document<'engine> {
                 }
                 Some(NoteHit {
                     index,
-                    bounds: rect_to_pixels(&page, annotation.bounds().ok()?, config).ok()?,
+                    bounds: rect_to_pixels(page, annotation.bounds().ok()?, config).ok()?,
                     draggable: editable && !note.is_locked() && !note.is_read_only(),
                 })
             })

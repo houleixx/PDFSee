@@ -44,6 +44,9 @@ use std::{
 const PAGE_LAYOUT_KEY: &str = "pdfsee.reader.layout";
 const TOOL_SIDEBAR_VISIBLE_KEY: &str = "pdfsee.tools.visible";
 
+const ACTIVE_REFINE_DELAY: f64 = 0.05;
+const SCROLL_IDLE_DELAY: f64 = 0.15;
+
 const TAB_GAP: f32 = 10.0;
 const TAB_MIN: f32 = 110.0;
 const TAB_MAX: f32 = 215.0;
@@ -125,6 +128,33 @@ fn compact_tab_title(ui: &egui::Ui, title: &str, active: bool, width: f32) -> Ar
     best
 }
 
+// Prefetch into RAM. Only upload a bitmap when it is actually needed for
+// drawing. After upload, neighboring pages retain just the texture.
+enum CachedBitmap {
+    Pixels(Arc<egui::ColorImage>),
+    Texture(egui::TextureHandle),
+}
+
+impl CachedBitmap {
+    fn size(&self) -> egui::Vec2 {
+        match self {
+            Self::Pixels(image) => egui::vec2(image.width() as f32, image.height() as f32),
+            Self::Texture(texture) => texture.size_vec2(),
+        }
+    }
+
+    fn texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        match self {
+            Self::Texture(texture) => texture.clone(),
+            Self::Pixels(image) => {
+                let texture = texture_from_image(ctx, Arc::clone(image));
+                *self = Self::Texture(texture.clone());
+                texture
+            }
+        }
+    }
+}
+
 struct OpenDocument<'engine> {
     has_seals: bool,
     tool_drafts: HashMap<Tool, ToolDraft>,
@@ -132,17 +162,19 @@ struct OpenDocument<'engine> {
     path: PathBuf,
     page: u16,
     texture: Option<egui::TextureHandle>,
-    page_image: Option<egui::ColorImage>,
+    page_image: Option<Arc<egui::ColorImage>>,
     selection_bounds: Option<[usize; 4]>,
     page_sizes: Vec<egui::Vec2>,
-    adjacent_pages: HashMap<u16, (RenderSize, Option<egui::TextureHandle>)>,
+    adjacent_pages: HashMap<u16, (RenderSize, Option<CachedBitmap>)>,
     screen_pages: HashMap<u16, reader_render::ScreenPage>,
     nearby_pages: std::ops::Range<usize>,
     pending_bookmark: Option<(u16, std::ops::Range<usize>)>,
     renderer: Option<reader_render::Worker>,
     full_render_failed: bool,
     last_scroll_time: f64,
+    last_fast_scroll: f64,
     scroll_forward: bool,
+    motion: reader_render::Motion,
     scroll_to_page: bool,
     scroll_position: Option<f32>,
     scroll_anchor: Option<(usize, f32)>,
@@ -240,6 +272,8 @@ impl<'engine> OpenDocument<'engine> {
 
     fn clear_page_caches(&mut self, scope: pdf::EditScope) {
         self.pending_bookmark = None;
+        self.motion = reader_render::Motion::default();
+        self.last_fast_scroll = f64::NEG_INFINITY;
         if scope == pdf::EditScope::Document {
             self.page_sizes = self.document.reader_page_sizes();
             self.navigation.clear_cache();
@@ -321,26 +355,34 @@ impl<'engine> OpenDocument<'engine> {
         if index == self.page {
             return;
         }
-        // Prefetched pages may only have a GPU texture. Keep it when the
-        // page ceases to be active, removing any selection overlay first.
+        // Remove any selection overlay before returning this texture to the cache.
         self.selection.clear();
         if self.selection_bounds.is_some() {
             self.update_selection_texture(context);
         }
         if let Some(previous) = self.texture.take() {
-            self.adjacent_pages
-                .insert(self.page, (RenderSize::Full, Some(previous)));
+            self.adjacent_pages.insert(
+                self.page,
+                (RenderSize::Full, Some(CachedBitmap::Texture(previous))),
+            );
         }
-        self.texture = match self.adjacent_pages.get(&index) {
-            Some((RenderSize::Full, _)) => self
-                .adjacent_pages
-                .remove(&index)
-                .and_then(|(_, texture)| texture),
-            _ => None,
+        self.page_image = None;
+        self.texture = if matches!(self.adjacent_pages.get(&index), Some((RenderSize::Full, _))) {
+            self.adjacent_pages.remove(&index).and_then(|(_, bitmap)| {
+                let mut bitmap = bitmap?;
+                if let CachedBitmap::Pixels(image) = &bitmap {
+                    self.page_image = Some(Arc::clone(image));
+                }
+                Some(bitmap.texture(context))
+            })
+        } else {
+            None
         };
         self.full_render_failed = false;
         self.page = index;
-        self.page_image = None;
+        if let Some(worker) = &mut self.renderer {
+            worker.cancel_text_queries();
+        }
         self.selection_bounds = None;
         let page_tool = match self.page_tool {
             Some(editing::PageTool::HighlightText { color, .. }) => {
@@ -365,14 +407,15 @@ impl<'engine> OpenDocument<'engine> {
     }
 
     fn paint_adjacent_page(&mut self, ui: &egui::Ui, page: u16, rect: egui::Rect) {
-        if let Some((size, Some(texture))) = self.adjacent_pages.get(&page) {
+        if let Some((size, Some(bitmap))) = self.adjacent_pages.get_mut(&page) {
+            let view = PageView::new(rect, bitmap.size(), self.orientation);
             let shown = self
                 .screen_pages
                 .get(&page)
                 .and_then(|p| p.texture.as_ref())
-                .unwrap_or(texture);
-            self.orientation.paint(ui.painter(), rect, shown.id());
-            let view = PageView::new(rect, texture.size_vec2(), self.orientation);
+                .map(egui::TextureHandle::id)
+                .unwrap_or_else(|| bitmap.texture(ui.ctx()).id());
+            self.orientation.paint(ui.painter(), rect, shown);
             let compact = *size == RenderSize::Compact;
             self.paint_notes(ui, view, page, compact);
         } else {
@@ -421,21 +464,30 @@ impl<'engine> OpenDocument<'engine> {
             context.request_repaint();
             return None;
         }
-        let texture = |image| context.load_texture("pdf-page", image, egui::TextureOptions::LINEAR);
+        let result = result.map(|(image, notes)| {
+            if matches!(request.size, RenderSize::Full | RenderSize::Compact) {
+                self.note_hits
+                    .insert((request.page, request.size == RenderSize::Compact), notes);
+            }
+            image
+        });
         match request.size {
             RenderSize::Screen(size) => {
                 if let Some(page) = self.screen_pages.get_mut(&request.page) {
                     page.complete(context, size, result.ok());
                 }
             }
-            RenderSize::Thumbnail => self
-                .navigation
-                .store_thumbnail(request.page, result.ok().map(texture)),
+            RenderSize::Thumbnail => self.navigation.store_thumbnail(
+                request.page,
+                result.ok().map(|image| texture_from_image(context, image)),
+            ),
             RenderSize::Full if request.page == self.page => match result {
                 Ok(image) => {
-                    self.page_image = Some(image.clone());
+                    self.adjacent_pages.remove(&request.page);
+                    let image = Arc::new(image);
+                    self.texture = Some(texture_from_image(context, Arc::clone(&image)));
+                    self.page_image = Some(image);
                     self.selection_bounds = None;
-                    self.texture = Some(texture(image));
                 }
                 Err(error) => {
                     self.full_render_failed = true;
@@ -447,18 +499,90 @@ impl<'engine> OpenDocument<'engine> {
             },
             size => {
                 let existing = self.adjacent_pages.get(&request.page);
-                if existing.is_none_or(|(_, texture)| texture.is_none())
+                if existing.is_none_or(|(_, bitmap)| bitmap.is_none())
                     || (size == RenderSize::Full
                         && result.is_ok()
                         && existing.is_some_and(|(size, _)| *size == RenderSize::Compact))
                 {
-                    self.adjacent_pages
-                        .insert(request.page, (size, result.ok().map(texture)));
+                    self.adjacent_pages.insert(
+                        request.page,
+                        (
+                            size,
+                            result
+                                .ok()
+                                .map(|image| CachedBitmap::Pixels(Arc::new(image))),
+                        ),
+                    );
                 }
             }
         }
         context.request_repaint();
         None
+    }
+
+    // The layout has one entry per page and is refreshed on structural edits.
+    // Asking PDFium for the count each frame can block behind the render worker.
+    fn page_count(&self) -> u16 {
+        self.page_sizes.len() as u16
+    }
+
+    fn scrolling(&self, context: &egui::Context) -> bool {
+        context.input(|input| input.time - self.last_scroll_time < SCROLL_IDLE_DELAY)
+    }
+
+    fn trim_reader_cache(&mut self, visible: std::ops::Range<usize>, mut budget: usize) {
+        self.nearby_pages = reader_render::cache_range(visible.clone());
+        let pending = self.pending_bookmark.as_ref().map(|(_, pages)| pages);
+        self.adjacent_pages.retain(|page, _| {
+            let page = usize::from(*page);
+            self.nearby_pages.contains(&page) || pending.is_some_and(|pages| pages.contains(&page))
+        });
+        self.screen_pages
+            .retain(|page, _| self.nearby_pages.contains(&usize::from(*page)));
+        self.note_hits.retain(|(page, _), _| {
+            *page == self.page || self.nearby_pages.contains(&usize::from(*page))
+        });
+
+        // Visible pages and bookmark destinations are never evicted. Keep the
+        // immediate prefetch pair to avoid repeatedly requesting the same pages.
+        for distance in 1..=reader_render::LOOKAHEAD {
+            for index in [
+                visible.start.checked_sub(distance),
+                Some(visible.end + distance - 1),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if index >= self.page_sizes.len()
+                    || pending.is_some_and(|pages| pages.contains(&index))
+                {
+                    continue;
+                }
+                let page = index as u16;
+                if let Some((size, Some(bitmap))) = self.adjacent_pages.get(&page) {
+                    let pixels = bitmap.size();
+                    let bytes = pixels.x as usize * pixels.y as usize * 4;
+                    if distance > 1 && *size == RenderSize::Full && bytes > budget {
+                        self.adjacent_pages.remove(&page);
+                        self.screen_pages.remove(&page);
+                        continue;
+                    }
+                    budget = budget.saturating_sub(bytes);
+                }
+                if let Some(texture) = self
+                    .screen_pages
+                    .get(&page)
+                    .and_then(|p| p.texture.as_ref())
+                {
+                    let bytes = texture.byte_size();
+                    if bytes > budget {
+                        self.screen_pages.remove(&page);
+                    } else {
+                        budget -= bytes;
+                    }
+                }
+            }
+        }
     }
 
     fn request_render(
@@ -470,11 +594,39 @@ impl<'engine> OpenDocument<'engine> {
     ) -> Result<(), String> {
         let mut requests = Vec::new();
         let active = usize::from(self.page);
+        let profile = self
+            .renderer
+            .as_ref()
+            .map(|r| r.profile())
+            .unwrap_or_default();
+        self.trim_reader_cache(visible.clone(), profile.cache_bytes());
+        let elapsed = context.input(|input| input.time - self.last_fast_scroll);
+        let preview = elapsed < SCROLL_IDLE_DELAY && self.pending_bookmark.is_none();
+        // As motion slows, refine the active page first. Leave previews on its
+        // neighbors until the longer idle delay, in case scrolling resumes.
+        let direct = profile.direct() && !self.motion.flinging;
+        let predicted = self
+            .motion
+            .target
+            .filter(|page| preview && self.nearby_pages.contains(page));
+        let refine_active = (elapsed >= ACTIVE_REFINE_DELAY || predicted == Some(active))
+            && self.has_bitmap(self.page);
+        let needs_preview = |page| preview && (page != active || !refine_active);
+        if preview {
+            let next = if elapsed < ACTIVE_REFINE_DELAY {
+                ACTIVE_REFINE_DELAY
+            } else {
+                SCROLL_IDLE_DELAY
+            };
+            context.request_repaint_after(std::time::Duration::from_secs_f64(next - elapsed));
+        }
         let scale = context.pixels_per_point();
         let bitmap_size = |page: usize| {
             let displayed = stack.rect(page, stack.size.x).size();
             let pixels = self.orientation.displayed_size(displayed) * scale;
-            if page != active && pixels.x <= 480. && pixels.y <= 640. {
+            if (needs_preview(page) && !direct)
+                || (page != active && pixels.x <= 480. && pixels.y <= 640.)
+            {
                 RenderSize::Compact
             } else {
                 RenderSize::Full
@@ -492,43 +644,42 @@ impl<'engine> OpenDocument<'engine> {
                 });
             }
         }
-        if visible.contains(&active)
-            && !pending.contains(&active)
-            && self.texture.is_none()
-            && !self.full_render_failed
-        {
-            requests.push(RenderRequest {
-                page: self.page,
-                size: RenderSize::Full,
-            });
-        }
-        let neighbors = [Some(visible.end), visible.start.checked_sub(1)];
-        let neighbors = if self.scroll_forward {
-            neighbors
-        } else {
-            [neighbors[1], neighbors[0]]
-        };
-        let mut prefetch = Vec::new();
-        for page in visible.clone().chain(neighbors.into_iter().flatten()) {
-            if page == active || pending.contains(&page) || page >= self.page_sizes.len() {
-                continue;
+        let missing_bitmap = |page: usize| {
+            if pending.contains(&page)
+                || (page == active && (self.texture.is_some() || self.full_render_failed))
+            {
+                return None;
             }
             let size = bitmap_size(page);
             let page = page as u16;
-            let cached = self.adjacent_pages.get(&page).map(|(size, _)| *size);
-            if cached.is_none() || (size == RenderSize::Full && cached == Some(RenderSize::Compact))
-            {
-                let request = RenderRequest { page, size };
-                if visible.contains(&usize::from(page)) {
-                    requests.push(request);
-                } else {
-                    prefetch.push(request);
+            match self.adjacent_pages.get(&page) {
+                None => Some(RenderRequest { page, size }),
+                Some((RenderSize::Compact, _)) if size == RenderSize::Full => {
+                    Some(RenderRequest { page, size })
                 }
+                _ => None,
             }
+        };
+        if visible.contains(&active) {
+            requests.extend(missing_bitmap(active));
         }
-        self.screen_pages
-            .retain(|page, _| visible.contains(&usize::from(*page)));
-        for page in visible {
+        // Fill blank neighbors before sharpening. A neighbor with an existing
+        // bitmap can display the screen texture while its full bitmap catches up.
+        let neighbors = visible
+            .clone()
+            .filter(|&page| page != active)
+            .filter_map(missing_bitmap);
+        let cached =
+            |r: &RenderRequest| matches!(self.adjacent_pages.get(&r.page), Some((_, Some(_))));
+        requests.extend(neighbors.clone().filter(|r| !cached(r)));
+        // Give a likely landing page priority over speculative neighbors.
+        if let Some(target) = predicted.filter(|page| !visible.contains(page) && *page != active) {
+            requests.extend(missing_bitmap(target));
+        }
+        let screens = std::iter::once(active)
+            .filter(|page| visible.contains(page))
+            .chain(visible.clone().filter(|&page| page != active));
+        for page in screens {
             let points = self
                 .orientation
                 .displayed_size(stack.rect(page, stack.size.x).size());
@@ -538,12 +689,28 @@ impl<'engine> OpenDocument<'engine> {
                     .screen_pages
                     .entry(page)
                     .or_insert_with(|| reader_render::ScreenPage::new(size));
-                requests.extend(screen.request(page, size));
+                let request = screen.request(page, size);
+                if !needs_preview(usize::from(page)) {
+                    requests.extend(request);
+                }
             } else {
                 self.screen_pages.remove(&page);
             }
         }
-        requests.extend(prefetch);
+        requests.extend(neighbors.filter(cached));
+        requests.extend(
+            reader_render::prefetch_pages(
+                visible.clone(),
+                self.scroll_forward,
+                self.page_sizes.len(),
+                preview && !direct,
+            )
+            .filter(|&page| page != active && Some(page) != predicted)
+            .filter_map(missing_bitmap),
+        );
+        if preview {
+            return self.submit_render(context, engine, requests);
+        }
         requests.extend(
             self.navigation
                 .missing_thumbnails()
@@ -962,7 +1129,11 @@ impl<'engine> Reader<'engine> {
         }
         // Keep settings for inactive tabs without holding each full-page preview.
         if let Some(old) = self.active.filter(|&old| Some(old) != index) {
-            for draft in self.documents[old].tool_drafts.values_mut() {
+            // Do not multiply the active cache allowance across background tabs.
+            let previous = &mut self.documents[old];
+            let current = usize::from(previous.page);
+            previous.trim_reader_cache(current..current + 1, 0);
+            for draft in previous.tool_drafts.values_mut() {
                 if let ToolDraft::Watermark(form) = draft {
                     form.discard_preview();
                 }
@@ -1360,8 +1531,10 @@ impl<'engine> Reader<'engine> {
                 let previous_texture = open.texture.replace(texture);
                 if scope != pdf::EditScope::Document && open.page != entry.page {
                     if let Some(texture) = previous_texture {
-                        open.adjacent_pages
-                            .insert(open.page, (RenderSize::Full, Some(texture)));
+                        open.adjacent_pages.insert(
+                            open.page,
+                            (RenderSize::Full, Some(CachedBitmap::Texture(texture))),
+                        );
                     }
                 }
                 open.document = document;
@@ -3212,56 +3385,38 @@ impl<'engine> Reader<'engine> {
             return;
         };
         let open = &mut self.documents[index];
-        if open.texture.is_none()
-            || context.input(|input| input.time - open.last_scroll_time < 0.12)
-        {
+        if open.texture.is_none() || open.scrolling(context) {
             return;
         }
         if open.ocr.get(open.page).is_some() {
             return;
         }
-        match open.document.page_text(open.page) {
-            Ok(text) if !text.trim().is_empty() => {
-                match open.document.page_has_unicode_map_error(open.page) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        open.ocr.insert(open.page, ocr::Page::Native);
-                        return;
-                    }
-                    Err(error) => {
-                        open.ocr
-                            .insert(open.page, ocr::Page::Error(error.to_string()));
-                        return;
-                    }
-                }
+        let available = self.ocr_engine.is_some();
+        let input = match &mut open.renderer {
+            Some(worker) => {
+                let Some(input) = worker.prepare_ocr(open.page, available) else {
+                    return;
+                };
+                input
             }
-            Err(error) => {
-                open.ocr
-                    .insert(open.page, ocr::Page::Error(error.to_string()));
+            None => open.document.prepare_ocr(open.page, available),
+        };
+        let image = match input {
+            Ok(None) => {
+                open.ocr.insert(open.page, ocr::Page::Native);
                 return;
             }
-            _ => {}
-        }
-        if open.document.check_extraction().is_err() {
-            open.ocr.insert(open.page, ocr::Page::Native);
-            return;
-        }
+            Err(error) => {
+                open.ocr.insert(open.page, ocr::Page::Error(error));
+                return;
+            }
+            Ok(Some(image)) => image,
+        };
         let Some(engine) = self.ocr_engine.as_ref().map(Arc::clone) else {
-            open.ocr.insert(
-                open.page,
-                ocr::Page::Error(
-                    "Tesseract not found. Install it or set PDFSEE_TESSERACT, then restart PDFSee."
-                        .into(),
-                ),
-            );
             return;
         };
         open.ocr.insert(open.page, ocr::Page::Recognizing);
-        let result = open
-            .document
-            .render_image(open.page)
-            .map_err(|error| error.to_string())
-            .and_then(|image| ocr::Worker::start(key, engine, image, context.clone()));
+        let result = ocr::Worker::start(key, engine, image, context.clone());
         match result {
             Ok(worker) => {
                 self.ocr_worker = Some(worker);
@@ -5303,7 +5458,7 @@ impl eframe::App for Reader<'_> {
                         ui.allocate_ui_with_layout(row, layout, |ui| {
                             if let Some(index) = self.active {
                                 let current = self.documents[index].page;
-                                let count = self.documents[index].document.page_count();
+                                let count = self.documents[index].page_count();
                                 let count_label = format!("/ {count}");
                                 Self::fit_toolbar_spacing(ui, &count_label);
                                 if workspace::control(
@@ -5683,7 +5838,7 @@ impl eframe::App for Reader<'_> {
                         .file_name()
                         .unwrap_or(open.path.as_os_str())
                         .to_string_lossy();
-                    let count = open.document.page_count();
+                    let count = open.page_count();
                     let kib = open
                         .path
                         .metadata()
@@ -5902,23 +6057,37 @@ impl eframe::App for Reader<'_> {
                         let width = stack.size.x.max(viewport.width());
                         ui.set_min_size(egui::vec2(width, stack.size.y));
                         let visible = stack.visible(viewport.top(), viewport.bottom());
-                        open.nearby_pages =
-                            visible.start.saturating_sub(2)..visible.end.saturating_add(2);
-                        open.adjacent_pages.retain(|page, _| {
-                            open.nearby_pages.contains(&usize::from(*page))
-                                || open
-                                    .pending_bookmark
-                                    .as_ref()
-                                    .is_some_and(|(_, pages)| pages.contains(&usize::from(*page)))
-                        });
-                        open.note_hits.retain(|(page, _), _| {
-                            *page == open.page || open.nearby_pages.contains(&usize::from(*page))
-                        });
                         let scrolled = open
                             .scroll_position
                             .is_some_and(|old| old != viewport.top());
+                        if jump || layout_changed || ui.input(|i| i.pointer.any_pressed()) {
+                            open.last_fast_scroll = f64::NEG_INFINITY;
+                            open.motion = reader_render::Motion::default();
+                        } else if let Some(old) = open.scroll_position {
+                            let (now, dt) = context.input(|i| (i.time, i.stable_dt));
+                            let delta = viewport.top() - old;
+                            open.motion.target = open
+                                .motion
+                                .projection(delta, viewport.height(), dt)
+                                .and_then(|distance| {
+                                    let top = (viewport.top() + distance).clamp(0., max_scroll);
+                                    let projected =
+                                        viewport.translate(egui::vec2(0., top - viewport.top()));
+                                    stack.most_visible(
+                                        stack.visible(top, projected.bottom()),
+                                        projected,
+                                        active_page,
+                                    )
+                                });
+                            if reader_render::fast_scroll(delta, viewport.height(), dt) {
+                                open.last_fast_scroll = now;
+                            }
+                        }
                         if scrolled && !jump {
                             open.last_scroll_time = context.input(|input| input.time);
+                            context.request_repaint_after(std::time::Duration::from_secs_f64(
+                                SCROLL_IDLE_DELAY,
+                            ));
                             open.scroll_forward =
                                 open.scroll_position.is_none_or(|old| viewport.top() > old);
                         }
@@ -6026,13 +6195,14 @@ impl eframe::App for Reader<'_> {
                                 let Some(texture) = &open.texture else { return };
                                 let view =
                                     PageView::new(rect, texture.size_vec2(), open.orientation);
-                                if let Some(position) = response
-                                    .hover_pos()
-                                    .filter(|position| view.rect.contains(*position))
-                                {
+                                if let Some(position) = response.hover_pos().filter(|position| {
+                                    !open.scrolling(context) && view.rect.contains(*position)
+                                }) {
                                     let pixel = view.pixel_at(position);
                                     let has_text = if let Some(text) = open.ocr.text(open.page) {
                                         text.select([pixel, pixel]).is_some()
+                                    } else if let Some(worker) = &mut open.renderer {
+                                        worker.text_at(open.page, pixel)
                                     } else {
                                         open.document.has_text_at(open.page, pixel).unwrap_or(false)
                                     };
@@ -6199,7 +6369,8 @@ impl eframe::App for Reader<'_> {
                                                 .document
                                                 .render_reader(open.page)
                                                 .ok()
-                                                .map(reader_render::texture_image);
+                                                .map(reader_render::texture_image)
+                                                .map(Arc::new);
                                         }
                                         open.update_selection_texture(context);
                                     }
@@ -6208,6 +6379,8 @@ impl eframe::App for Reader<'_> {
                                             response.clicked_by(egui::PointerButton::Primary);
                                         let position = if clicked {
                                             response.interact_pointer_pos()
+                                        } else if open.scrolling(context) {
+                                            None
                                         } else {
                                             response.hover_pos()
                                         };
@@ -6560,16 +6733,15 @@ fn load_texture(
     Ok(page_texture(context, document.render_reader(index)?))
 }
 
-fn texture_from_image(context: &egui::Context, image: egui::ColorImage) -> egui::TextureHandle {
+fn texture_from_image(
+    context: &egui::Context,
+    image: impl Into<egui::ImageData>,
+) -> egui::TextureHandle {
     context.load_texture("pdf-page", image, egui::TextureOptions::LINEAR)
 }
 
 fn page_texture(context: &egui::Context, page: pdf::RenderedPage) -> egui::TextureHandle {
-    context.load_texture(
-        "pdf-page",
-        reader_render::texture_image(page),
-        egui::TextureOptions::LINEAR,
-    )
+    texture_from_image(context, reader_render::texture_image(page))
 }
 
 #[cfg(test)]
@@ -6715,8 +6887,13 @@ pub(super) fn verify_open_queue(
     let neighbor = if page == 0 { 1 } else { page - 1 };
     let neighbor_texture = load_texture(&context, &open.document, neighbor).unwrap();
     let neighbor_texture_id = neighbor_texture.id();
-    open.adjacent_pages
-        .insert(neighbor, (RenderSize::Full, Some(neighbor_texture)));
+    open.adjacent_pages.insert(
+        neighbor,
+        (
+            RenderSize::Full,
+            Some(CachedBitmap::Texture(neighbor_texture)),
+        ),
+    );
     // Scroll onto a prefetched page and back while both pages remain visible.
     open.select_page(&context, neighbor);
     open.select_page(&context, page);
@@ -6752,8 +6929,10 @@ pub(super) fn verify_open_queue(
         assert_eq!(
             open.adjacent_pages
                 .get(&neighbor)
-                .and_then(|(_, texture)| texture.as_ref())
-                .map(egui::TextureHandle::id),
+                .and_then(|(_, bitmap)| match bitmap {
+                    Some(CachedBitmap::Texture(texture)) => Some(texture.id()),
+                    _ => None,
+                }),
             Some(neighbor_texture_id),
             "an annotation edit must not blank an unedited neighboring page",
         );
