@@ -1037,23 +1037,6 @@ impl<'engine> Reader<'engine> {
         }
     }
 
-    fn external_requests(&mut self, context: &egui::Context) {
-        #[cfg(target_os = "macos")]
-        {
-            let empty = self.documents.is_empty()
-                && self.pending_inputs.is_empty()
-                && self.opening.is_none();
-            self.pending_inputs
-                .extend(super::macos_open::take_paths(empty));
-        }
-        if let Some(inbox) = &self.inbox {
-            for paths in inbox.requests.try_iter() {
-                context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                context.send_viewport_cmd(egui::ViewportCommand::Focus);
-                self.pending_inputs.extend(paths);
-            }
-        }
-    }
     fn next_input_index(&self) -> Option<usize> {
         if self.pending_inputs.is_empty()
             || self.insert_seal.is_some()

@@ -120,27 +120,55 @@ impl<'a> Desktop<'a> {
             reader,
         });
     }
-    fn route(&mut self, ctx: &egui::Context) {
-        if self.windows.is_empty() {
-            return;
-        }
-        let mut remaining = VecDeque::new();
-        while let Some(path) = self.main.pending_inputs.pop_front() {
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-            if let Some(window) = self
-                .windows
-                .iter_mut()
-                .find(|w| w.reader.documents.iter().any(|doc| doc.path == canonical))
-            {
-                window.reader.pending_inputs.push_back(path);
-                ctx.send_viewport_cmd_to(window.id, Command::Minimized(false));
-                ctx.send_viewport_cmd_to(window.id, Command::Focus);
-            } else {
-                remaining.push_back(path);
+    fn external_requests(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        {
+            let empty = self.main.documents.is_empty()
+                && self.main.pending_inputs.is_empty()
+                && self.main.opening.is_none();
+            let paths = crate::macos_open::take_paths(empty);
+            if !paths.is_empty() {
+                self.route(ctx, paths);
             }
         }
-        self.main.pending_inputs = remaining;
+        while let Some(Ok(paths)) = self
+            .main
+            .inbox
+            .as_ref()
+            .map(|inbox| inbox.requests.try_recv())
+        {
+            self.route(ctx, paths);
+        }
     }
+
+    fn route(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        // A launch without files also requests activation of the main window.
+        let mut show_main = paths.is_empty();
+        for path in paths {
+            if !self.windows.is_empty() {
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if let Some(window) = self
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.reader.documents.iter().any(|doc| doc.path == canonical))
+                {
+                    window.reader.pending_inputs.push_back(path);
+                    show_window(ctx, window.id);
+                    continue;
+                }
+            }
+            self.main.pending_inputs.push_back(path);
+            show_main = true;
+        }
+        if show_main {
+            show_window(ctx, ViewportId::ROOT);
+        }
+    }
+}
+
+fn show_window(ctx: &egui::Context, id: ViewportId) {
+    ctx.send_viewport_cmd_to(id, Command::Minimized(false));
+    ctx.send_viewport_cmd_to(id, Command::Focus);
 }
 
 impl App for Desktop<'_> {
@@ -154,8 +182,7 @@ impl App for Desktop<'_> {
         self.main.raw_input_hook(ctx, input);
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.main.external_requests(ctx);
-        self.route(ctx);
+        self.external_requests(ctx);
         let closing = ctx.input(|i| i.viewport().close_requested());
         let multiple = !self.windows.is_empty();
         if multiple && closing {
@@ -279,4 +306,20 @@ fn paint_drag(ctx: &egui::Context, pos: egui::Pos2, palette: &Palette) {
         egui::FontId::proportional(13.),
         egui::Color32::WHITE,
     );
+}
+
+#[test]
+fn external_open_restores_main_window_before_focusing_it() {
+    let ctx = egui::Context::default();
+    let main = Reader::new(Err("test"), VecDeque::new(), None, &ctx);
+    let mut desktop = Desktop::new(main, Default::default());
+    let path = PathBuf::from("sample.pdf");
+    let output = ctx.run(Default::default(), |ctx| {
+        desktop.route(ctx, vec![path.clone()]);
+    });
+    assert_eq!(desktop.main.pending_inputs, [path]);
+    assert!(output.viewport_output[&ViewportId::ROOT]
+        .commands
+        .windows(2)
+        .any(|pair| matches!(pair, [Command::Minimized(false), Command::Focus])));
 }
