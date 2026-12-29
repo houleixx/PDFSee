@@ -538,10 +538,11 @@ impl<'engine> Document<'engine> {
             return Ok(None);
         }
         if !available {
-            return Err(
-                "Tesseract not found. Install it or set PDFSEE_TESSERACT, then restart PDFSee."
-                    .into(),
-            );
+            return Err(super::localization::tr(
+                "Text recognition is unavailable. You can still read this PDF.",
+                "文字识别暂不可用，仍可正常阅读此 PDF。",
+            )
+            .into());
         }
         self.render_image(index).map(Some).map_err(message)
     }

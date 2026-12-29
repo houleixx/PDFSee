@@ -86,6 +86,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let engine = pdf::load_engine()?;
         if let Some(path) = arguments.next() {
             let document = pdf::Document::open(&engine, &PathBuf::from(path), None)?;
+            if std::env::var_os("PDFSEE_CHECK_BUNDLED_OCR").is_some() {
+                ocr::check_bundle(document.render_image(0)?)?;
+            }
             let page = document.render(0)?;
             println!(
                 "PDFium OK: {} pages, {}×{} pixels",

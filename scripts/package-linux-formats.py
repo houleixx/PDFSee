@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an AppImage and RPM from the same Linux payload as the DEB."""
+"""Build an AppImage and RPM from the Linux DEB."""
 
 from __future__ import annotations
 
@@ -42,6 +42,9 @@ Release: 1
 Summary: Cross-platform PDF reader and editor
 License: MIT
 Requires: glibc >= %{glibc_version}
+Recommends: tesseract
+Recommends: tesseract-langpack-eng
+Recommends: tesseract-langpack-chi_sim
 
 %description
 PDFSee is a desktop PDF reader, editor and converter.
@@ -88,6 +91,7 @@ def app_image(work: Path, payload: Path, target: Path, arch: str, version: str, 
     subprocess.run([tool, "--no-appstream", "--runtime-file", runtime, appdir, target], check=True, env=env)
     args = [sample] if sample else []
     env.pop("PDFSEE_PDFIUM_PATH", None)
+    env["PDFSEE_CHECK_BUNDLED_OCR"] = "1"
     subprocess.run([target, "--check-runtime", *args], check=True, env=env)
 
 
@@ -134,6 +138,8 @@ def main() -> None:
         appimage = work / f"PDFSee-linux-{version}-{appimage_suffix}.AppImage"
         package = work / f"PDFSee-linux-{version}-{arch}.rpm"
         app_image(work, payload, appimage, arch, version, args.smoke_pdf)
+        # RPM uses distribution packages. Keep Debian's private libraries out of RPM dependency scans.
+        (payload / "opt/pdfsee/ocr").rename(work / "ocr")
         rpm(work, payload, package, arch, version, glibc.group(1))
         for asset in (appimage, package):
             checksum = asset.with_name(asset.name + ".sha256")

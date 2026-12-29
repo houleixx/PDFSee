@@ -305,13 +305,15 @@ def linux_deb(root: Path, version: str, runtime: Runtime, app: Path, lib: Path, 
     for path in root.rglob("*"):
         if path.is_symlink():
             continue
-        path.chmod(0o755 if path.is_dir() or path == app else 0o644)
+        path.chmod(0o755 if path.is_dir() or path in (app, app.parent / "ocr/tesseract") else 0o644)
     run("dpkg-deb", "--root-owner-group", "--build", root, artifact)
 
 
 def smoke_check(binary: Path, pdf: Path | None, arch: str | None = None) -> None:
     env = os.environ.copy()
     env.pop("PDFSEE_PDFIUM_PATH", None)
+    if (binary.parent / "ocr").is_dir():
+        env["PDFSEE_CHECK_BUNDLED_OCR"] = "1"
     args = (pdf,) if pdf is not None else ()
     prefix = ("/usr/bin/arch", f"-{arch}") if arch else ()
     run(*prefix, binary, "--check-runtime", *args, env=env)
@@ -402,7 +404,7 @@ def windows_imports(path: Path, machine: int) -> set[str]:
 
 def check_windows_payload(directory: Path, arch: str) -> None:
     machine = {"arm64": 0xAA64, "x64": 0x8664}[arch]
-    for filename in ("pdfsee.exe", "pdfium.dll"):
+    for filename in ("pdfsee.exe", "pdfium.dll", "ocr/tesseract.exe"):
         path = directory / filename
         for dll in windows_imports(path, machine):
             if dll.startswith(("vcruntime", "msvcp14", "concrt14", "vcomp14", "vccorlib14")):
@@ -520,6 +522,8 @@ def package(args: argparse.Namespace) -> Path:
             combine_macos(native_library, other_library, library)
         else:
             library = package_runtime(runtime, args.pdfium_archive, work, libdir, notices / "PDFium")
+        if runtime.os in ("windows", "linux"):
+            run(sys.executable, ROOT / "scripts" / "bundle-ocr.py", app / "ocr", runtime.arch)
         if runtime.os == "windows":
             check_windows_payload(app, runtime.arch)
         shutil.copyfile(ROOT / "LICENSE", notices / "PDFSee.txt")

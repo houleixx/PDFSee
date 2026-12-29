@@ -11,7 +11,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl gcc libc6-dev make pkg-config binutils python3 \
     libgl1 libegl1 libx11-6 libx11-xcb1 libxfixes3 libxcursor1 libxi6 libxrandr2 \
     libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1 \
-    cups-client tesseract-ocr tesseract-ocr-eng fonts-dejavu-core fonts-noto-cjk
+    cups-client tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim fonts-dejavu-core fonts-noto-cjk
 
 curl --fail --location --silent --show-error https://sh.rustup.rs > /tmp/pdfsee-rustup.sh
 sh /tmp/pdfsee-rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION"
@@ -33,6 +33,6 @@ glibc=$(dpkg-deb -f "${deb[0]}" Depends | sed -nE 's/.*libc6 \(>= ([0-9.]+)\).*/
 test -n "$glibc"
 dpkg --compare-versions "$glibc" le 2.28
 dpkg-deb -x "${deb[0]}" /tmp/pdfsee-deb
-/tmp/pdfsee-deb/opt/pdfsee/pdfsee --check-runtime /smoke/smoke.pdf
+PDFSEE_CHECK_BUNDLED_OCR=1 /tmp/pdfsee-deb/opt/pdfsee/pdfsee --check-runtime /smoke/smoke.pdf
 
 chmod a+r /out/*

@@ -80,7 +80,7 @@ cargo test --locked -- --include-ignored
 
 可用 `cargo run --locked -- --check-runtime "/path/to/sample.pdf"` 检查 PDFium 是否能加载并渲染样本。Release 构建产物位于 `target/release/`。
 
-在 Windows 上分发程序时，请使用 `python scripts/package-desktop.py --format zip` 构建。打包脚本为 x64 和 ARM64 静态链接 MSVC 运行库，并检查 `pdfsee.exe` 和 `pdfium.dll` 的导入表。直接运行 `cargo build --release` 不会启用这项打包配置。
+在 Windows 上分发程序时，请在目标架构的 Visual Studio 开发人员命令提示符中使用 `python scripts/package-desktop.py --format zip` 构建。打包脚本为 x64 和 ARM64 静态链接 MSVC 运行库，并检查 `pdfsee.exe` 和 `pdfium.dll` 的导入表。打包时还会通过 CMake 和 Ninja 从校验过的源码构建静态 Tesseract，下载并校验中英文模型。构建机需要 Visual Studio C++ 工具链、CMake 和 Ninja。直接运行 `cargo build --release` 不会启用这项打包配置。
 
 单独测试骑缝章处理长文档的速度时，建议使用优化构建并关闭其他高负载任务。
 
@@ -96,7 +96,11 @@ cargo test --locked --release --bin pdfsee large_document_seal_workflow -- --ign
 
 手动双面时，先用两页试印以确认进纸方向。等正面全部出纸后，按打印机标识重新放纸，核对背面顺序再继续。若最后一张背面留白，请先取出该张。Linux 和统信 UOS 使用 CUPS，自动双面和纸张规格取决于所选队列。
 
-Office 文档转 PDF 需要本机安装 LibreOffice。Windows 和 Linux 的扫描页文字识别需要 Tesseract 及相应语言包。
+Office 文档转 PDF 需要本机安装 LibreOffice。扫描页文字识别（OCR）在本机完成。
+
+- Windows 安装版和 ZIP、Linux / 统信 UOS 的 DEB、AppImage 和 tar.gz 内置 Tesseract、简体中文和英文模型，解压或安装后即可离线使用。
+- Linux 的 RPM 将 OCR 引擎和中英文语言包列为推荐依赖。软件源提供对应包且包管理器启用推荐依赖时会自动安装。离线安装或软件源缺包时，可选用同架构的 AppImage。
+- macOS 默认使用系统 Vision。
 
 ## 历史版本
 

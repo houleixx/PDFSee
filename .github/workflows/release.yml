@@ -124,7 +124,7 @@ jobs:
   windows:
     name: Windows ${{ matrix.arch }} portable ZIP
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 65
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -155,11 +155,16 @@ jobs:
         shell: pwsh
         run: python scripts/desktop-smoke.py "$env:RUNNER_TEMP/pdfsee-smoke"
       - name: Build and smoke-test the packaged application
-        shell: pwsh
+        shell: cmd
+        env:
+          BUILD_ARCH: ${{ matrix.arch }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $work = Join-Path $env:RUNNER_TEMP 'pdfsee-smoke'
-          python scripts/package-desktop.py --format zip --pdfium-archive "$work/pdfium.tgz" --smoke-pdf "$work/smoke.pdf"
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSROOT=%%i"
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=%BUILD_ARCH% -host_arch=%BUILD_ARCH%
+          if errorlevel 1 exit /b 1
+          set "work=%RUNNER_TEMP%\pdfsee-smoke"
+          python scripts/package-desktop.py --format zip --pdfium-archive "%work%\pdfium.tgz" --smoke-pdf "%work%\smoke.pdf"
       - uses: actions/upload-artifact@v7
         with:
           name: windows-${{ matrix.arch }}
@@ -245,7 +250,7 @@ jobs:
           if ($result.ExitCode -ne 0) {
             throw "Installer exited with $($result.ExitCode)"
           }
-          foreach ($file in 'pdfsee.exe', 'pdfium.dll') {
+          foreach ($file in 'pdfsee.exe', 'pdfium.dll', 'ocr/tesseract.exe', 'ocr/tessdata/eng.traineddata', 'ocr/tessdata/chi_sim.traineddata') {
             $expected = Get-FileHash -LiteralPath "$reference/$($zip.BaseName)/$file"
             $installed = Get-FileHash -LiteralPath "$destination/$file"
             if ($expected.Hash -ne $installed.Hash) { throw "Wrong payload selected for $file" }
@@ -271,6 +276,7 @@ jobs:
           if ((Get-Item "$class\DefaultIcon").GetValue('') -ne "$exe,0") {
             throw 'Incorrect PDFSee file icon'
           }
+          $env:PDFSEE_CHECK_BUNDLED_OCR = '1'
           $result = Start-Process -FilePath "$destination/pdfsee.exe" -ArgumentList @(
             '--check-runtime', "`"$sample`""
           ) -Wait -PassThru

@@ -67,11 +67,44 @@ impl Engine {
 
 struct Tesseract {
     executable: PathBuf,
+    bundled: bool,
     languages: OnceLock<String>,
 }
 
 impl Tesseract {
+    #[cfg(any(test, windows, target_os = "linux"))]
+    fn bundled(root: &Path) -> Option<Self> {
+        let executable = root.join("ocr").join(if cfg!(windows) {
+            "tesseract.exe"
+        } else {
+            "tesseract"
+        });
+        executable.is_file().then(|| Self {
+            executable,
+            bundled: true,
+            languages: OnceLock::new(),
+        })
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.executable);
+        if self.bundled {
+            let root = self.executable.parent().unwrap();
+            command.env("TESSDATA_PREFIX", root.join("tessdata"));
+            #[cfg(target_os = "linux")]
+            command.env("LD_LIBRARY_PATH", root.join("lib"));
+        }
+        command
+    }
+
     fn find() -> Option<Self> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(engine) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Self::bundled(exe.parent()?))
+        {
+            return Some(engine);
+        }
         let executable = if let Some(path) = std::env::var_os("PDFSEE_TESSERACT") {
             PathBuf::from(path)
         } else {
@@ -116,6 +149,7 @@ impl Tesseract {
         };
         Some(Self {
             executable,
+            bundled: false,
             languages: OnceLock::new(),
         })
     }
@@ -124,7 +158,10 @@ impl Tesseract {
         if let Some(languages) = self.languages.get() {
             return Ok(languages);
         }
-        let languages = if let Ok(config) = std::env::var("PDFSEE_OCR_LANGS") {
+        let config = (!self.bundled)
+            .then(|| std::env::var("PDFSEE_OCR_LANGS").ok())
+            .flatten();
+        let languages = if let Some(config) = config {
             if config.is_empty() {
                 return Err("PDFSEE_OCR_LANGS is empty.".into());
             }
@@ -132,7 +169,7 @@ impl Tesseract {
         } else {
             let listing = directory.join("languages.txt");
             let stdout = File::create(&listing).map_err(message)?;
-            let mut command = Command::new(&self.executable);
+            let mut command = self.command();
             command.arg("--list-langs").stdout(stdout);
             run(&mut command, canceled)?;
             let installed = read_limited(&listing, 64 * 1024)?;
@@ -162,7 +199,7 @@ impl Tesseract {
         image
             .save_with_format(&input, ImageFormat::Png)
             .map_err(message)?;
-        let mut command = Command::new(&self.executable);
+        let mut command = self.command();
         command
             .arg(input)
             .arg(&output)
@@ -176,6 +213,19 @@ impl Tesseract {
         let tsv = read_limited(&output.with_extension("tsv"), MAX_TSV_BYTES)?;
         TextPage::parse(&tsv, image.width(), image.height())
     }
+}
+
+pub fn check_bundle(image: DynamicImage) -> Result<(), String> {
+    let engine = Tesseract::find()
+        .filter(|engine| engine.bundled)
+        .ok_or("Bundled Tesseract missing")?;
+    let canceled = AtomicBool::new(false);
+    let temp = tempfile::tempdir().map_err(message)?;
+    if engine.languages(temp.path(), &canceled)? != "chi_sim+eng" {
+        return Err("Missing bundled Chinese or English OCR model".into());
+    }
+    engine.recognize(image, &canceled)?;
+    Ok(())
 }
 
 fn run(command: &mut Command, canceled: &AtomicBool) -> Result<(), String> {
@@ -599,6 +649,27 @@ mod tests {
         assert_eq!(page.find("pdfsee"), vec![vec![[(12, 40), (67, 56)]]]);
         assert!(page.select([(199, 118), (16, 23)]).is_none());
     }
+}
+
+#[test]
+fn bundled_ocr_uses_private_data_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("PDFSee 测试");
+    assert!(Tesseract::bundled(&root).is_none());
+    let dir = root.join("ocr");
+    fs::create_dir_all(&dir).unwrap();
+    let binary = dir.join(if cfg!(windows) {
+        "tesseract.exe"
+    } else {
+        "tesseract"
+    });
+    File::create(&binary).unwrap();
+    let command = Tesseract::bundled(&root).unwrap().command();
+    assert_eq!(command.get_program(), binary.as_os_str());
+    assert!(command
+        .get_envs()
+        .any(|(key, value)| key == "TESSDATA_PREFIX"
+            && value == Some(dir.join("tessdata").as_os_str())));
 }
 
 #[cfg(test)]
