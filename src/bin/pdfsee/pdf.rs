@@ -50,9 +50,9 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
-const MAX_INPUT: u64 = 1024 * 1024 * 1024;
+pub(super) const LARGE_INPUT: u64 = 2 * 1024 * 1024 * 1024;
 
-fn open_input(path: &Path) -> io::Result<File> {
+pub(super) fn open_input(path: &Path) -> io::Result<(File, u64)> {
     let validate = |metadata: std::fs::Metadata| {
         if !metadata.is_file() {
             return Err(io::Error::new(
@@ -60,10 +60,7 @@ fn open_input(path: &Path) -> io::Result<File> {
                 super::localization::tr("Select a regular PDF file.", "请选择普通 PDF 文件。"),
             ));
         }
-        if metadata.len() > MAX_INPUT {
-            return Err(input_too_large());
-        }
-        Ok(())
+        Ok(metadata.len())
     };
     validate(path.metadata()?)?;
     let mut options = OpenOptions::new();
@@ -74,27 +71,37 @@ fn open_input(path: &Path) -> io::Result<File> {
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
     let file = options.open(path)?;
-    validate(file.metadata()?)?;
-    Ok(file)
+    let len = validate(file.metadata()?)?;
+    Ok((file, len))
 }
 
-fn input_too_large() -> io::Error {
+fn changed_input() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        super::localization::tr("PDF exceeds the 1 GiB limit.", "PDF 超过 1 GiB 大小限制。"),
+        super::localization::tr(
+            "File size changed while reading. Reopen the PDF.",
+            "读取期间文件大小发生变化，请重新打开 PDF。",
+        ),
     )
 }
 
 pub(super) fn read_input(path: &Path) -> io::Result<Vec<u8>> {
-    let file = open_input(path)?;
-    let len = file.metadata()?.len().min(MAX_INPUT);
+    read_exact_input(open_input(path)?)
+}
+
+// Bound reads by the file handle's initial size, even if a writer keeps appending.
+fn read_exact_input((mut file, len): (File, u64)) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len as usize)
-        .map_err(io::Error::other)?;
-    (&file).take(MAX_INPUT).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 == MAX_INPUT && (&file).read(&mut [0])? != 0 {
-        return Err(input_too_large());
+    let size = usize::try_from(len).map_err(io::Error::other)?;
+    bytes.try_reserve_exact(size).map_err(|_| {
+        io::Error::other(super::localization::tr(
+            "Not enough memory to open this PDF.",
+            "可用内存不足，无法打开此 PDF。",
+        ))
+    })?;
+    (&mut file).take(len).read_to_end(&mut bytes)?;
+    if bytes.len() != size || file.read(&mut [0])? != 0 {
+        return Err(changed_input());
     }
     Ok(bytes)
 }
@@ -223,10 +230,11 @@ pub struct SourceVersion([u8; 32]);
 
 impl SourceVersion {
     pub fn read(path: &Path) -> io::Result<Self> {
-        let mut reader = open_input(path)?.take(MAX_INPUT + 1);
+        let (mut file, len) = open_input(path)?;
+        let mut reader = (&mut file).take(len);
         let version = Self::from_reader(&mut reader)?;
-        if reader.limit() == 0 {
-            return Err(input_too_large());
+        if reader.limit() != 0 || file.read(&mut [0])? != 0 {
+            return Err(changed_input());
         }
         Ok(version)
     }
@@ -282,8 +290,10 @@ impl<'engine> Document<'engine> {
         engine.load_pdf_from_byte_vec(bytes, password).map(Self)
     }
 
-    pub(super) fn read_tracked(path: &Path) -> Result<(Vec<u8>, SourceVersion), PdfiumError> {
-        let bytes = read_input(path).map_err(PdfiumError::IoError)?;
+    pub(super) fn read_tracked(
+        input: (File, u64),
+    ) -> Result<(Vec<u8>, SourceVersion), PdfiumError> {
+        let bytes = read_exact_input(input).map_err(PdfiumError::IoError)?;
         let version = SourceVersion(Sha256::digest(&bytes).into());
         Ok((bytes, version))
     }
@@ -294,7 +304,7 @@ impl<'engine> Document<'engine> {
         path: &Path,
         password: Option<&str>,
     ) -> Result<(Self, SourceVersion), PdfiumError> {
-        let (bytes, version) = Self::read_tracked(path)?;
+        let (bytes, version) = Self::read_tracked(open_input(path).map_err(PdfiumError::IoError)?)?;
         let document = engine.load_pdf_from_byte_vec(bytes, password)?;
         Ok((Self(document), version))
     }
@@ -681,6 +691,17 @@ impl<'engine> Document<'engine> {
         bytes: SharedBytes,
         password: Option<&str>,
     ) -> Result<Self, PdfiumError> {
+        // PDFium's custom file accessor stores the length in C unsigned long.
+        // On Windows use its 64-bit memory loader if the length would truncate.
+        #[cfg(windows)]
+        if bytes.as_ref().len() > u32::MAX as usize {
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(bytes.as_ref().len())
+                .map_err(|e| PdfiumError::IoError(io::Error::other(e)))?;
+            owned.extend_from_slice(bytes.as_ref());
+            return Self::from_snapshot(engine, owned, password);
+        }
         engine
             .load_pdf_from_reader(io::Cursor::new(bytes), password)
             .map(Self)
@@ -1840,7 +1861,7 @@ mod tests {
     }
 
     #[test]
-    fn input_rejects_directories_special_files_and_oversized_pdfs() {
+    fn input_rejects_directories_special_files_and_size_changes() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
             read_input(dir.path()).unwrap_err().kind(),
@@ -1855,12 +1876,16 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
-        let path = dir.path().join("oversize.pdf");
-        File::create(&path).unwrap().set_len(MAX_INPUT + 1).unwrap();
-        assert_eq!(
-            read_input(&path).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        let path = dir.path().join("changing.pdf");
+        for (initial, changed) in [("one", "longer"), ("longer", "one")] {
+            std::fs::write(&path, initial).unwrap();
+            let input = open_input(&path).unwrap();
+            std::fs::write(&path, changed).unwrap();
+            assert_eq!(
+                read_exact_input(input).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]

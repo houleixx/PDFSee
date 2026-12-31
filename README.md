@@ -40,7 +40,7 @@ PDFSee 是一款用 Rust 构建的开源桌面 PDF 工具，使用 PDFium 渲染
 
 安装后可在应用内检查更新，也可按需将 PDFSee 设置为默认 PDF 阅读器。下载更新时会核对安装包大小和 SHA-256。
 
-阅读、合并和压缩的单个 PDF 输入须为普通文件，大小上限为 1 GiB。请先拆分超过上限的文件。
+PDF 输入须为普通文件。单个文件超过 2 GiB 时，应用会在读取前提示内存占用风险，可选择继续或取消。
 
 Windows 版优先使用 Direct3D 12 硬件加速。如果初始化失败，PDFSee 会在独立进程中检测 OpenGL，检测通过后尝试使用 OpenGL。如检测失败、超过 5 秒或 OpenGL 初始化返回错误，程序会尝试使用系统提供的 Direct3D 12 软件渲染器。无需手动设置。启动日志位于 `%LOCALAPPDATA%\PDFSee\startup.log`。
 

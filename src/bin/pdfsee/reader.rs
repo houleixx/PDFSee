@@ -897,6 +897,7 @@ pub(super) struct Reader<'engine> {
     preferred_rail_visible: bool,
     rail_width: workspace::SidebarWidth,
     reader_width: workspace::SidebarWidth,
+    large_pdf: Option<opening::LargePdf>,
     password_prompt: Option<PasswordPrompt>,
     password_save: Option<PasswordSaveDialog>,
     pdf_tool: Option<PdfTool>,
@@ -1012,6 +1013,7 @@ impl<'engine> Reader<'engine> {
                 112.0,
                 240.0,
             ),
+            large_pdf: None,
             password_prompt: None,
             password_save: None,
             pdf_tool: None,
@@ -1164,6 +1166,7 @@ impl<'engine> Reader<'engine> {
         self.picker.is_none()
             && self.opening.is_none()
             && self.engine.is_ok()
+            && self.large_pdf.is_none()
             && self.password_prompt.is_none()
             && self.password_save.is_none()
             && self.error_notice.is_none()
@@ -1410,6 +1413,7 @@ impl<'engine> Reader<'engine> {
     fn modal_allowed(&self) -> bool {
         self.picker.is_none()
             && self.opening.is_none()
+            && self.large_pdf.is_none()
             && self.password_prompt.is_none()
             && self.password_save.is_none()
             && self.error_notice.is_none()
@@ -6505,6 +6509,7 @@ impl eframe::App for Reader<'_> {
         }
         self.show_close_prompt(context);
         if self.close_request.is_none() && !self.allow_close {
+            self.show_large_pdf(context);
             self.show_password_prompt(context);
             self.show_password_save(context);
             self.show_page_number_dialog(context);

@@ -774,6 +774,26 @@ fn append_pdfs(paths: &mut Vec<PathBuf>, files: impl IntoIterator<Item = PathBuf
 }
 
 impl Reader<'_> {
+    fn add_merge_files(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) -> Result<(), String> {
+        let mut incoming = Vec::new();
+        append_pdfs(&mut incoming, files);
+        if let Some(PdfTool::Merge { paths, .. }) = &self.pdf_tool {
+            incoming.retain(|path| !paths.contains(path));
+        }
+        self.confirm_inputs(
+            ctx,
+            incoming,
+            tr("Continue merging", "继续合并"),
+            |reader, ctx, files| {
+                if let Some(PdfTool::Merge { paths, .. }) = &mut reader.pdf_tool {
+                    paths.extend(files);
+                    ctx.request_repaint();
+                }
+                Ok(())
+            },
+        )
+    }
+
     pub(super) fn add_current_to_merge(&mut self) {
         let Some(open) = self.active.and_then(|index| self.documents.get(index)) else {
             return;
@@ -1015,12 +1035,15 @@ impl Reader<'_> {
                 *grid = MergeGrid::default();
             }
         }
-        let previous_count = paths.len();
         if enabled && !grid.confirming() {
             let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-            append_pdfs(paths, dropped.into_iter().filter_map(|f| f.path));
+            if !dropped.is_empty() {
+                self.error = self
+                    .add_merge_files(ctx, dropped.into_iter().filter_map(|f| f.path).collect())
+                    .err();
+            }
         }
-        if paths.len() != previous_count || remove {
+        if remove {
             ctx.request_repaint();
         }
         if add_current {
@@ -1028,11 +1051,8 @@ impl Reader<'_> {
             ctx.request_repaint();
         }
         if choose {
-            self.choose_files(FileDialog::pdf().multiple(), |reader, _, files| {
-                if let Some(PdfTool::Merge { paths, .. }) = &mut reader.pdf_tool {
-                    append_pdfs(paths, files);
-                }
-                Ok(())
+            self.choose_files(FileDialog::pdf().multiple(), |reader, ctx, files| {
+                reader.add_merge_files(ctx, files)
             });
         } else if save {
             self.choose_tool_output();

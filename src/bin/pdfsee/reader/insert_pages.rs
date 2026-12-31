@@ -361,10 +361,31 @@ impl Reader<'_> {
             .filter(|path| image_convert::supports(path))
             .cloned()
             .collect();
+        let target = Target::new(index, open);
+        self.confirm_inputs(
+            ctx,
+            paths,
+            tr("Continue inserting", "继续插入"),
+            move |reader, ctx, paths| {
+                let index = target.resolve(reader)?;
+                reader.prepare_confirmed_insert(ctx, index, gap, paths, image_paths)
+            },
+        )
+    }
+
+    fn prepare_confirmed_insert(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        gap: u16,
+        paths: Vec<PathBuf>,
+        image_paths: Vec<PathBuf>,
+    ) -> Result<(), String> {
+        let open = &self.documents[index];
         if image_paths.is_empty() {
             return self.apply_edit_at(ctx, index, pdf::Edit::InsertFiles { gap, paths: &paths });
         }
-        let reference = reference_page(gap, count)
+        let reference = reference_page(gap, open.document.page_count())
             .and_then(|p| open.document.page_size(p).ok().map(|(w, h)| (p, w, h)))
             .filter(|(_, w, h)| {
                 w.is_finite()

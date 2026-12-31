@@ -5,7 +5,40 @@ use std::sync::{
 };
 use std::time::Instant;
 
+type Continue = Box<dyn FnOnce(&mut Reader<'_>, &egui::Context) -> Result<(), String>>;
+
+pub(super) struct LargePdf {
+    name: String,
+    size: u64,
+    count: usize,
+    action: &'static str,
+    proceed: Continue,
+}
+
+impl LargePdf {
+    fn new(
+        path: &std::path::Path,
+        size: u64,
+        count: usize,
+        action: &'static str,
+        proceed: Continue,
+    ) -> Self {
+        Self {
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            size,
+            count,
+            action,
+            proceed,
+        }
+    }
+}
+
 pub(super) struct Task<'a> {
+    approved: u64,
     path: PathBuf,
     password: Option<crate::pdf::Password>,
     existing: Vec<PathBuf>,
@@ -33,6 +66,7 @@ enum Event<'a> {
     Preview(egui::TextureHandle),
     Ready(Box<OpenDocument<'a>>),
     Existing(PathBuf),
+    Large(PathBuf, u64),
     Password(PathBuf, bool),
     Failed(PathBuf, String),
 }
@@ -50,7 +84,11 @@ impl<'a> Task<'a> {
             if self.existing.contains(&path) {
                 return Ok(Some(Event::Existing(path.clone())));
             }
-            let (bytes, source_version) = pdf::Document::read_tracked(&path)?;
+            let input = pdf::open_input(&path).map_err(PdfiumError::IoError)?;
+            if input.1 > self.approved {
+                return Ok(Some(Event::Large(path.clone(), input.1)));
+            }
+            let (bytes, source_version) = pdf::Document::read_tracked(input)?;
             if cancelled() {
                 return Ok(None);
             }
@@ -171,8 +209,25 @@ impl<'a> Reader<'a> {
         password: Option<&str>,
         target: OpenTarget,
     ) {
+        // Password retries follow a read already confirmed for this document.
+        let approved = if password.is_some() {
+            u64::MAX
+        } else {
+            pdf::LARGE_INPUT
+        };
+        self.open_approved(context, path, password, target, approved);
+    }
+
+    fn open_approved(
+        &mut self,
+        context: &egui::Context,
+        path: PathBuf,
+        password: Option<&str>,
+        target: OpenTarget,
+        approved: u64,
+    ) {
         let Ok(engine) = self.engine else { return };
-        if self.opening.is_some() {
+        if self.opening.is_some() || self.large_pdf.is_some() {
             return;
         }
         let (reply, events) = mpsc::channel();
@@ -190,6 +245,7 @@ impl<'a> Reader<'a> {
             preview: None,
         });
         let task = Task {
+            approved,
             path,
             password: password.map(crate::pdf::Password::from),
             existing: self.documents.iter().map(|d| d.path.clone()).collect(),
@@ -203,6 +259,77 @@ impl<'a> Reader<'a> {
         } else {
             task.run(engine);
             self.poll_open(context);
+        }
+    }
+
+    pub(super) fn confirm_inputs(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        action: &'static str,
+        proceed: impl FnOnce(&mut Reader<'_>, &egui::Context, Vec<PathBuf>) -> Result<(), String>
+            + 'static,
+    ) -> Result<(), String> {
+        let mut large = paths
+            .iter()
+            .filter(|path| !crate::image_convert::supports(path))
+            .filter_map(|path| {
+                let meta = path.metadata().ok()?;
+                (meta.is_file() && meta.len() > pdf::LARGE_INPUT).then_some((path, meta.len()))
+            });
+        let Some((path, size)) = large.next() else {
+            return proceed(self, ctx, paths);
+        };
+        let count = 1 + large.count();
+        let first = path.clone();
+        self.large_pdf = Some(LargePdf::new(
+            &first,
+            size,
+            count,
+            action,
+            Box::new(move |reader, ctx| proceed(reader, ctx, paths)),
+        ));
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    pub(super) fn show_large_pdf(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.large_pdf.take() else {
+            return;
+        };
+        let card = workspace::show_dialog(ctx, "large-pdf", |ui| {
+            ui.set_width(370.);
+            workspace::dialog_heading(ui, tr("Large PDF", "PDF 文件较大"));
+            ui.add(egui::Label::new(&prompt.name).truncate())
+                .on_hover_text(&prompt.name);
+            ui.label(format!(
+                "{:.2} GiB",
+                prompt.size as f64 / (1u64 << 30) as f64
+            ));
+            if prompt.count > 1 {
+                ui.label(format!(
+                    "{} {} 2 GiB",
+                    prompt.count,
+                    tr("files exceed", "个文件超过")
+                ));
+            }
+            ui.add_space(8.);
+            ui.label(tr("Opening this file uses a lot of memory. Editing or compressing it may slow down your computer.",
+                "打开文件会占用较多内存，编辑或压缩时可能出现卡顿。"));
+            let (ok, cancel) = workspace::confirm_buttons(ui, prompt.action, true);
+            (ok.clicked(), cancel)
+        });
+        if card.dismissed || card.inner.1 {
+            ctx.request_repaint();
+            return;
+        }
+        if card.inner.0 {
+            if let Err(error) = (prompt.proceed)(self, ctx) {
+                self.error = Some(error);
+            }
+            ctx.request_repaint();
+        } else {
+            self.large_pdf = Some(prompt);
         }
     }
 
@@ -229,6 +356,27 @@ impl<'a> Reader<'a> {
                         self.activate_opened_pdf(context, index, pending.target);
                         self.notify_success(tr("File already open", "文件已打开"));
                     }
+                }
+                Ok(Event::Large(path, size)) => {
+                    let target = pending.target;
+                    let action = if matches!(target, OpenTarget::CurrentWorkspace)
+                        && self.workspace == Tool::Compress
+                    {
+                        tr("Continue to compression", "继续压缩")
+                    } else {
+                        tr("Open anyway", "继续打开")
+                    };
+                    let source = path.clone();
+                    self.large_pdf = Some(LargePdf::new(
+                        &source,
+                        size,
+                        1,
+                        action,
+                        Box::new(move |reader, ctx| {
+                            reader.open_approved(ctx, path, None, target, size);
+                            Ok(())
+                        }),
+                    ));
                 }
                 Ok(Event::Password(path, incorrect)) => {
                     self.error = None;
@@ -270,6 +418,76 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires PDFium"]
+    fn large_pdf_prompts_before_reading_and_resumes_only_on_confirmation() {
+        let engine = pdf::test_engine();
+        let ctx = egui::Context::default();
+        crate::localization::install_fonts(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.pdf");
+        let mut sample = engine.create_new_pdf().unwrap();
+        sample
+            .pages_mut()
+            .create_page_at_end(pdfium_render::prelude::PdfPagePaperSize::a4())
+            .unwrap();
+        sample.save_to_file(&path).unwrap();
+        drop(sample);
+        let size = path.metadata().unwrap().len();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        // Exercise the same threshold logic with a tiny valid PDF.
+        reader.open_approved(&ctx, path.clone(), None, OpenTarget::Reader, size - 1);
+        assert!(reader.documents.is_empty() && !reader.modal_allowed());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| reader.show_large_pdf(ctx));
+        let mut input = egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        };
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(input, |ctx| reader.show_large_pdf(ctx));
+        assert!(reader.large_pdf.is_none() && reader.documents.is_empty());
+        reader.open_approved(&ctx, path.clone(), None, OpenTarget::Reader, size - 1);
+        let prompt = reader.large_pdf.take().unwrap();
+        assert_eq!(prompt.size, size);
+        (prompt.proceed)(&mut reader, &ctx).unwrap();
+        assert!(reader.large_pdf.is_none());
+        assert_eq!(reader.documents.len(), 1);
+        reader.open_approved(&ctx, path, None, OpenTarget::Reader, 0);
+        assert!(reader.large_pdf.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires PDFium"]
+    fn two_gib_is_a_warning_threshold_for_open_and_merge() {
+        let ctx = egui::Context::default();
+        let mut reader = Reader::new(Ok(pdf::test_engine()), VecDeque::new(), None, &ctx);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sparse.pdf");
+        let file = std::fs::File::create(&path).unwrap();
+        let limit = 2u64 << 30;
+        file.set_len(limit).unwrap();
+        reader
+            .confirm_inputs(&ctx, vec![path.clone()], "test", |_, _, _| Ok(()))
+            .unwrap();
+        assert!(reader.large_pdf.is_none());
+        file.set_len(limit + 1).unwrap();
+        reader.open(&ctx, path.clone(), None);
+        assert_eq!(reader.large_pdf.take().unwrap().size, limit + 1);
+        reader
+            .confirm_inputs(&ctx, vec![path], "test", |_, _, _| {
+                panic!("read before approval")
+            })
+            .unwrap();
+        assert_eq!(reader.large_pdf.take().unwrap().size, limit + 1);
+    }
 
     #[test]
     #[ignore = "requires the PDFium 7350 shared library"]
