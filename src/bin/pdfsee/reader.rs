@@ -170,6 +170,7 @@ struct OpenDocument<'engine> {
     nearby_pages: std::ops::Range<usize>,
     pending_bookmark: Option<(u16, std::ops::Range<usize>)>,
     renderer: Option<reader_render::Worker>,
+    render_bytes: std::cell::OnceCell<pdf::SharedBytes>,
     full_render_failed: bool,
     last_scroll_time: f64,
     last_fast_scroll: f64,
@@ -185,7 +186,7 @@ struct OpenDocument<'engine> {
     navigation: Navigation,
     selection: Selection,
     ocr: ocr::Cache,
-    password: Option<String>,
+    password: Option<crate::pdf::Password>,
     source_version: pdf::SourceVersion,
     revision: u64,
     saved_revision: u64,
@@ -225,8 +226,8 @@ struct PasswordSaveDialog {
     remove_password: bool,
     require_password: bool,
     in_place: bool,
-    password: String,
-    confirmation: String,
+    password: crate::pdf::Password,
+    confirmation: crate::pdf::Password,
     visible: [bool; 2],
 }
 
@@ -270,6 +271,14 @@ impl<'engine> OpenDocument<'engine> {
         self.selection_bounds = next;
     }
 
+    fn render_snapshot(&self) -> Result<pdf::SharedBytes, String> {
+        if let Some(bytes) = self.render_bytes.get() {
+            return Ok(bytes.clone());
+        }
+        let bytes = self.document.reader_snapshot().map_err(|e| e.to_string())?;
+        Ok(self.render_bytes.get_or_init(|| bytes.into()).clone())
+    }
+
     fn clear_page_caches(&mut self, scope: pdf::EditScope) {
         self.pending_bookmark = None;
         self.motion = reader_render::Motion::default();
@@ -288,6 +297,7 @@ impl<'engine> OpenDocument<'engine> {
         }
         self.screen_pages.clear();
         self.renderer = None;
+        self.render_bytes.take();
         self.full_render_failed = false;
         self.page_image = None;
         self.selection_bounds = None;
@@ -729,10 +739,7 @@ impl<'engine> OpenDocument<'engine> {
         requests: Vec<RenderRequest>,
     ) -> Result<(), String> {
         if self.renderer.is_none() && !requests.is_empty() {
-            let snapshot = self
-                .document
-                .reader_snapshot()
-                .map_err(|error| error.to_string())?;
+            let snapshot = self.render_snapshot()?;
             self.renderer = Some(
                 reader_render::Worker::start(
                     Arc::clone(engine),
@@ -771,7 +778,7 @@ enum OpenTarget {
 struct PasswordPrompt {
     target: OpenTarget,
     path: PathBuf,
-    password: String,
+    password: crate::pdf::Password,
     incorrect: bool,
 }
 
@@ -783,7 +790,7 @@ enum PdfTool {
     },
     Merge {
         paths: Vec<PathBuf>,
-        passwords: HashMap<PathBuf, String>,
+        passwords: HashMap<PathBuf, crate::pdf::Password>,
         options: super::merge_pdf::Options,
     },
     Split(split::Settings),
@@ -2889,7 +2896,7 @@ impl<'engine> Reader<'engine> {
                 let password = Self::password_save_field(
                     ui,
                     tr("Opening password", "打开密码"),
-                    &mut dialog.password,
+                    dialog.password.edit(),
                     &mut dialog.visible[0],
                     placeholder,
                 );
@@ -2900,7 +2907,7 @@ impl<'engine> Reader<'engine> {
                 let confirmation = Self::password_save_field(
                     ui,
                     tr("Confirm password", "确认密码"),
-                    &mut dialog.confirmation,
+                    dialog.confirmation.edit(),
                     &mut dialog.visible[1],
                     placeholder,
                 );
@@ -3079,8 +3086,9 @@ impl<'engine> Reader<'engine> {
         )?;
         let open = &mut self.documents[index];
         open.renderer = None;
+        open.render_bytes.take();
         open.document = document;
-        open.password = password.map(str::to_owned);
+        open.password = password.map(crate::pdf::Password::from);
         // Older undo snapshots carry the previous security settings.
         open.undo.clear();
         self.finish_saved_document(context, index, destination, version);
@@ -3235,8 +3243,11 @@ impl<'engine> Reader<'engine> {
             ui.add(egui::Label::new(name.as_ref()).truncate())
                 .on_hover_text(name.as_ref());
             ui.add_space(8.0);
-            let input =
-                workspace::form_password(ui, &mut prompt.password, tr("PDF password", "PDF 密码"));
+            let input = workspace::form_password(
+                ui,
+                prompt.password.edit(),
+                tr("PDF password", "PDF 密码"),
+            );
             if !input.has_focus() && !input.lost_focus() {
                 input.request_focus();
             }
@@ -7443,7 +7454,7 @@ fn tool_drafts_survive_switching_and_clear_independently() {
     reader.choose_workspace(Tool::Merge);
     assert!(
         matches!(&reader.pdf_tool, Some(PdfTool::Merge { paths, passwords, options })
-        if *paths == files && passwords[&files[0]] == "test" && options.bookmarks == Bookmarks::Group && options.contents == Contents::Title)
+        if *paths == files && passwords[&files[0]].as_str() == "test" && options.bookmarks == Bookmarks::Group && options.contents == Contents::Title)
     );
     reader.clear_workspace();
     reader.open_images_tool(vec!["a.png".into()]);

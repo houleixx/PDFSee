@@ -68,7 +68,7 @@ impl Contents {
 pub struct Options {
     pub bookmarks: Bookmarks,
     pub contents: Contents,
-    pub output_password: Option<String>,
+    pub output_password: Option<crate::pdf::Password>,
 }
 
 pub fn password_error(password: &str) -> Option<&'static str> {
@@ -86,7 +86,7 @@ pub fn password_error(password: &str) -> Option<&'static str> {
 
 pub struct Input {
     pub path: PathBuf,
-    pub password: Option<String>,
+    pub password: Option<crate::pdf::Password>,
 }
 
 pub fn start(

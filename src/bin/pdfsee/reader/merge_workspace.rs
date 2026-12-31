@@ -9,12 +9,12 @@ enum LoadError {
 
 struct Settings {
     options: Options,
-    confirmation: String,
-    passwords: HashMap<PathBuf, String>,
+    confirmation: crate::pdf::Password,
+    passwords: HashMap<PathBuf, crate::pdf::Password>,
 }
 
 impl Settings {
-    fn new(options: &Options, passwords: &HashMap<PathBuf, String>) -> Self {
+    fn new(options: &Options, passwords: &HashMap<PathBuf, crate::pdf::Password>) -> Self {
         Self {
             options: options.clone(),
             confirmation: options.output_password.clone().unwrap_or_default(),
@@ -25,7 +25,7 @@ impl Settings {
     fn output_error(&self) -> Option<&'static str> {
         let password = self.options.output_password.as_deref()?;
         crate::merge_pdf::password_error(password).or_else(|| {
-            (password != &self.confirmation)
+            (password != self.confirmation.as_str())
                 .then(|| tr("Passwords do not match.", "两次输入的密码不一致。"))
         })
     }
@@ -83,13 +83,13 @@ fn render(
 
 // Only one outstanding render, so changing the selection cannot build up a queue of large PDFs.
 struct Worker {
-    send: mpsc::Sender<(Request, Option<String>)>,
+    send: mpsc::Sender<(Request, Option<crate::pdf::Password>)>,
     receive: mpsc::Receiver<Result<Rendered, LoadError>>,
     pending: Option<Request>,
 }
 impl Worker {
     fn start(engine: Arc<Pdfium>, ctx: egui::Context) -> std::io::Result<Self> {
-        let (send, input) = mpsc::channel::<(Request, Option<String>)>();
+        let (send, input) = mpsc::channel::<(Request, Option<crate::pdf::Password>)>();
         let (output, receive) = mpsc::channel();
         std::thread::Builder::new()
             .name("pdfsee-merge-preview".into())
@@ -146,7 +146,7 @@ impl MergeGrid {
         engine: &Arc<Pdfium>,
         ctx: &egui::Context,
         paths: &[PathBuf],
-        passwords: &HashMap<PathBuf, String>,
+        passwords: &HashMap<PathBuf, crate::pdf::Password>,
         large: bool,
     ) -> Result<(), String> {
         if self.worker.is_none() {
@@ -496,7 +496,7 @@ impl MergeGrid {
         &mut self,
         ctx: &egui::Context,
         paths: &[PathBuf],
-        passwords: &mut HashMap<PathBuf, String>,
+        passwords: &mut HashMap<PathBuf, crate::pdf::Password>,
         options: &mut Options,
     ) {
         let Some(draft) = self.settings.as_mut() else {
@@ -587,7 +587,7 @@ impl MergeGrid {
                             let value = draft.passwords.entry(path.clone()).or_default();
                             let field = workspace::form_password(
                                 ui,
-                                value,
+                                value.edit(),
                                 tr("Enter source password", "输入源文件的打开密码"),
                             );
                             if !value.is_empty() && passwords.get(path) == Some(value) {
@@ -613,22 +613,22 @@ impl MergeGrid {
                     )
                     .changed()
                     {
-                        draft.options.output_password = protect.then(String::new);
-                        draft.confirmation.clear();
+                        draft.options.output_password = protect.then(Default::default);
+                        draft.confirmation = Default::default();
                     }
                     if let Some(password) = &mut draft.options.output_password {
                         ui.add_space(8.);
                         workspace::form_label(ui, tr("Output PDF password", "输出 PDF 密码"));
                         let first = workspace::form_password(
                             ui,
-                            password,
+                            password.edit(),
                             tr("Enter a new password", "输入新密码"),
                         );
                         ui.add_space(8.);
                         workspace::form_label(ui, tr("Confirm password", "确认密码"));
                         let second = workspace::form_password(
                             ui,
-                            &mut draft.confirmation,
+                            draft.confirmation.edit(),
                             tr("Enter the password again", "再次输入新密码"),
                         );
                         let invalid_password = crate::merge_pdf::password_error(password).is_some();
@@ -1049,8 +1049,8 @@ mod tests {
         let mut settings = Settings::new(&Options::default(), &HashMap::new());
         assert!(settings.output_error().is_none());
         for invalid in [String::new(), "   ".into(), "a\0b".into(), "中".repeat(43)] {
-            settings.options.output_password = Some(invalid.clone());
-            settings.confirmation = invalid;
+            settings.options.output_password = Some(invalid.clone().into());
+            settings.confirmation = invalid.into();
             assert!(settings.output_error().is_some());
         }
         settings.options.output_password = Some("new password".into());

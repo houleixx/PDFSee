@@ -1,6 +1,6 @@
 [package]
 name = "pdfsee"
-version = "1.1.38"
+version = "1.1.39"
 edition = "2021"
 rust-version = "1.86"
 license = "MIT"
@@ -9,7 +9,7 @@ default-run = "pdfsee"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:libc", "dep:serde", "dep:ttf-parser", "dep:bytemuck", "dep:objc", "dep:eframe", "dep:wgpu", "dep:ashpd", "dep:zbus", "dep:futures-lite", "dep:flate2", "dep:getrandom", "dep:image", "dep:lopdf", "dep:pdfium-render", "dep:rfd", "dep:rustix", "dep:raw-window-handle", "dep:semver", "dep:serde_json", "dep:sha2", "office-convert"]
+desktop = ["dep:zeroize", "dep:libc", "dep:serde", "dep:ttf-parser", "dep:bytemuck", "dep:objc", "dep:eframe", "dep:wgpu", "dep:ashpd", "dep:zbus", "dep:futures-lite", "dep:flate2", "dep:getrandom", "dep:image", "dep:lopdf", "dep:pdfium-render", "dep:rfd", "dep:rustix", "dep:raw-window-handle", "dep:semver", "dep:serde_json", "dep:sha2", "office-convert"]
 office-convert = ["dep:tempfile", "dep:url", "dep:windows-sys"]
 
 [[bin]]
@@ -19,6 +19,7 @@ required-features = ["desktop"]
 
 
 [dependencies]
+zeroize = { version = "=1.8.2", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 ttf-parser = { version = "0.25", optional = true }
 bytemuck = { version = "1", features = ["extern_crate_alloc"], optional = true }

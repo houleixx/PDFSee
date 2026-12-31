@@ -156,7 +156,7 @@ fn cups_command(name: &str) -> PathBuf {
     if system.is_file() {
         system
     } else {
-        PathBuf::from(name)
+        Path::new("/bin").join(name)
     }
 }
 

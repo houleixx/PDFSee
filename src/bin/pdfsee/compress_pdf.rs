@@ -11,7 +11,7 @@ use image::{
 use lopdf::{Object, Stream};
 use pdfium_render::prelude::Pdfium;
 use std::{
-    io::{Cursor, Read, Write},
+    io::{BufWriter, Cursor, Read, Seek, Write},
     path::PathBuf,
     sync::Arc,
 };
@@ -69,7 +69,7 @@ pub fn start(
         None,
         context,
         move |progress| {
-            let bytes = std::fs::read(&source).map_err(message)?;
+            let bytes = pdf::read_input(&source).map_err(message)?;
             if SourceVersion::from_reader(bytes.as_slice()).map_err(message)? != version {
                 return Err(tr(
                     "The PDF changed. Reopen it first.",
@@ -77,17 +77,17 @@ pub fn start(
                 )
                 .into());
             }
-            let output = compress(&engine, &bytes, level, progress)?;
-            pdf::write_output(&destination, |file| {
-                file.write_all(&output).map_err(message)?;
-                progress.start_commit()
-            })?;
-            let saved = 100.0 * (bytes.len() - output.len()) as f64 / bytes.len() as f64;
+            let original_len = bytes.len() as u64;
+            let mut staged = pdf::stage_output(&destination)?;
+            let output_len = compress(&engine, bytes, level, progress, staged.as_file_mut())?;
+            progress.start_commit()?;
+            staged.persist(&destination).map_err(message)?;
+            let saved = 100.0 * (original_len - output_len) as f64 / original_len as f64;
             let _ = progress.success_message.set(format!(
                 "{} {:.1} KB → {:.1} KB  (−{saved:.1}%)",
                 tr("Compressed", "压缩完成"),
-                bytes.len() as f64 / 1024.,
-                output.len() as f64 / 1024.
+                original_len as f64 / 1024.,
+                output_len as f64 / 1024.
             ));
             Ok(())
         },
@@ -100,33 +100,24 @@ fn message(error: impl std::fmt::Display) -> String {
 
 fn compress(
     engine: &Pdfium,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     level: Level,
     progress: &Progress,
-) -> Result<Vec<u8>, String> {
+    file: &mut std::fs::File,
+) -> Result<u64, String> {
     progress.check()?;
     let original = engine
-        .load_pdf_from_byte_slice(bytes, None)
+        .load_pdf_from_byte_slice(&bytes, None)
         .map_err(message)?;
     let pages = original.pages().len();
     drop(original);
-    let mut pdf = lopdf::Document::load_mem(bytes).map_err(message)?;
+    let original_len = bytes.len() as u64;
+    let mut pdf = lopdf::Document::load_mem(&bytes).map_err(message)?;
+    drop(bytes);
     pdf.prune_objects();
-    for object in pdf.objects.values_mut() {
-        progress.check()?;
-        if let Object::Stream(stream) = object {
-            if !stream.allows_compression {
-                continue;
-            }
-            // Flat graphics can be smaller with lossless Flate than with JPEG.
-            stream.compress().map_err(message)?;
-            if level != Level::Original {
-                shrink_image(stream, level);
-            }
-        }
-    }
+    compress_streams(&mut pdf, level, progress)?;
     progress.check()?;
-    let mut output = Vec::new();
+    let mut output = BufWriter::new(&mut *file);
     // Object streams compact tagged PDFs without removing their structure tree.
     if pdf.version.as_str() >= "1.5" && (100..=8192).contains(&pdf.objects.len()) {
         // lopdf 0.40 only indexes the first new object stream. Keep a single
@@ -142,16 +133,19 @@ fn compress(
     } else {
         pdf.save_to(&mut output).map_err(message)?;
     }
-    if output.len() >= bytes.len() {
+    output.flush().map_err(message)?;
+    drop(output);
+    drop(pdf);
+    let output_len = file.stream_position().map_err(message)?;
+    if output_len >= original_len {
         return Err(tr(
             "No size reduction. No file was written.",
             "文件没有变小，未写入副本。",
         )
         .into());
     }
-    let check = engine
-        .load_pdf_from_byte_slice(&output, None)
-        .map_err(message)?;
+    file.rewind().map_err(message)?;
+    let check = engine.load_pdf_from_reader(file, None).map_err(message)?;
     if check.pages().len() != pages {
         return Err(tr("Page count changed.", "压缩后页数不一致。").into());
     }
@@ -160,7 +154,45 @@ fn compress(
         check.pages().get(index).map_err(message)?;
     }
     drop(check);
-    Ok(output)
+    Ok(output_len)
+}
+
+// Pull disjoint mutable streams directly from the document. Keep at most two
+// decoders active because a single RGB image can occupy 96 MB before resizing.
+fn compress_streams(
+    pdf: &mut lopdf::Document,
+    level: Level,
+    progress: &Progress,
+) -> Result<(), String> {
+    let streams =
+        std::sync::Mutex::new(pdf.objects.values_mut().filter_map(|object| match object {
+            Object::Stream(s) if s.allows_compression => Some(s),
+            _ => None,
+        }));
+    let process = || -> Result<(), String> {
+        loop {
+            progress.check()?;
+            let next = streams.lock().unwrap().next();
+            let Some(stream) = next else { return Ok(()) };
+            stream.compress().map_err(message)?;
+            if level != Level::Original {
+                shrink_image(stream, level);
+            }
+        }
+    };
+    if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+        return process();
+    }
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .spawn_scoped(scope, &process)
+            .map_err(message)?;
+        let result = process();
+        worker
+            .join()
+            .map_err(|_| "PDF compression worker failed.")??;
+        result
+    })
 }
 
 // Only rewrite plain 8-bit images. Masks, predictors and custom color spaces
@@ -218,6 +250,9 @@ fn shrink_image(stream: &mut Stream, level: Level) -> Option<()> {
                     .ok()?;
                 data
             } else {
+                if stream.content.len() as u64 != size {
+                    return None;
+                }
                 stream.content.clone()
             };
             if data.len() as u64 != size {

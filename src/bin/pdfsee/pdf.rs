@@ -5,6 +5,100 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
+use zeroize::Zeroizing;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Password(Zeroizing<String>);
+
+impl From<&str> for Password {
+    fn from(value: &str) -> Self {
+        Self::from(value.to_owned())
+    }
+}
+impl From<String> for Password {
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+impl std::ops::Deref for Password {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+impl Password {
+    pub fn as_str(&self) -> &str {
+        self
+    }
+    pub fn edit(&mut self) -> &mut String {
+        &mut self.0
+    }
+}
+
+// Moving the Vec into Arc preserves its allocation. Each PDFium handle owns
+// a separate Cursor, so neither document borrows the other or the live file.
+#[derive(Clone)]
+pub struct SharedBytes(std::sync::Arc<Vec<u8>>);
+impl From<Vec<u8>> for SharedBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(std::sync::Arc::new(bytes))
+    }
+}
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+const MAX_INPUT: u64 = 1024 * 1024 * 1024;
+
+fn open_input(path: &Path) -> io::Result<File> {
+    let validate = |metadata: std::fs::Metadata| {
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                super::localization::tr("Select a regular PDF file.", "请选择普通 PDF 文件。"),
+            ));
+        }
+        if metadata.len() > MAX_INPUT {
+            return Err(input_too_large());
+        }
+        Ok(())
+    };
+    validate(path.metadata()?)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = options.open(path)?;
+    validate(file.metadata()?)?;
+    Ok(file)
+}
+
+fn input_too_large() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        super::localization::tr("PDF exceeds the 1 GiB limit.", "PDF 超过 1 GiB 大小限制。"),
+    )
+}
+
+pub(super) fn read_input(path: &Path) -> io::Result<Vec<u8>> {
+    let file = open_input(path)?;
+    let len = file.metadata()?.len().min(MAX_INPUT);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len as usize)
+        .map_err(io::Error::other)?;
+    (&file).take(MAX_INPUT).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 == MAX_INPUT && (&file).read(&mut [0])? != 0 {
+        return Err(input_too_large());
+    }
+    Ok(bytes)
+}
+
 pub(super) fn apply_opening_password(
     document: &mut lopdf::Document,
     snapshot: &[u8],
@@ -22,11 +116,11 @@ pub(super) fn apply_opening_password(
         .map_or_else(Permissions::all, EncryptionState::permissions);
     // Permissions may require a security handler even when opening is unrestricted.
     if password.is_some() || permissions != Permissions::all() {
-        let mut key = [0; 32];
-        getrandom::fill(&mut key).map_err(message)?;
-        let mut owner_secret = [0; 32];
-        getrandom::fill(&mut owner_secret).map_err(message)?;
-        let owner_password = format!("{:x}", Sha256::digest(owner_secret));
+        let mut key = Zeroizing::new([0; 32]);
+        getrandom::fill(&mut *key).map_err(message)?;
+        let mut owner_secret = Zeroizing::new([0; 32]);
+        getrandom::fill(&mut *owner_secret).map_err(message)?;
+        let owner_password = Zeroizing::new(format!("{:x}", Sha256::digest(&*owner_secret)));
         if !document.trailer.has(b"ID") {
             let id = lopdf::Object::string_literal(Sha256::digest(snapshot)[..16].to_vec());
             document.trailer.set("ID", vec![id.clone(), id]);
@@ -38,7 +132,7 @@ pub(super) fn apply_opening_password(
         let encryption = EncryptionState::try_from(EncryptionVersion::V5 {
             encrypt_metadata: true,
             crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), filter)]),
-            file_encryption_key: &key,
+            file_encryption_key: &*key,
             stream_filter: b"StdCF".to_vec(),
             string_filter: b"StdCF".to_vec(),
             owner_password: &owner_password,
@@ -129,7 +223,12 @@ pub struct SourceVersion([u8; 32]);
 
 impl SourceVersion {
     pub fn read(path: &Path) -> io::Result<Self> {
-        Self::from_reader(File::open(path)?)
+        let mut reader = open_input(path)?.take(MAX_INPUT + 1);
+        let version = Self::from_reader(&mut reader)?;
+        if reader.limit() == 0 {
+            return Err(input_too_large());
+        }
+        Ok(version)
     }
 
     pub(super) fn from_reader(mut reader: impl Read) -> io::Result<Self> {
@@ -179,12 +278,12 @@ impl<'engine> Document<'engine> {
         path: &Path,
         password: Option<&str>,
     ) -> Result<Self, PdfiumError> {
-        let bytes = std::fs::read(path).map_err(PdfiumError::IoError)?;
+        let bytes = read_input(path).map_err(PdfiumError::IoError)?;
         engine.load_pdf_from_byte_vec(bytes, password).map(Self)
     }
 
     pub(super) fn read_tracked(path: &Path) -> Result<(Vec<u8>, SourceVersion), PdfiumError> {
-        let bytes = std::fs::read(path).map_err(PdfiumError::IoError)?;
+        let bytes = read_input(path).map_err(PdfiumError::IoError)?;
         let version = SourceVersion(Sha256::digest(&bytes).into());
         Ok((bytes, version))
     }
@@ -575,6 +674,16 @@ impl<'engine> Document<'engine> {
     pub fn export_snapshot(&self) -> Result<Vec<u8>, String> {
         self.check_extraction()?;
         self.0.save_to_bytes().map_err(message)
+    }
+
+    pub fn from_shared(
+        engine: &'engine Pdfium,
+        bytes: SharedBytes,
+        password: Option<&str>,
+    ) -> Result<Self, PdfiumError> {
+        engine
+            .load_pdf_from_reader(io::Cursor::new(bytes), password)
+            .map(Self)
     }
 
     pub fn from_snapshot(
@@ -1716,6 +1825,43 @@ pub(super) fn test_engine() -> &'static std::sync::Arc<Pdfium> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn shared_reader_bytes_have_independent_cursors_without_copying() {
+        let bytes = vec![1, 2, 3, 4];
+        let ptr = bytes.as_ptr();
+        let first = SharedBytes::from(bytes);
+        let second = first.clone();
+        assert_eq!(ptr, second.as_ref().as_ptr());
+        let mut a = io::Cursor::new(first);
+        let b = io::Cursor::new(second);
+        a.read_exact(&mut [0; 2]).unwrap();
+        assert_eq!(b.position(), 0);
+    }
+
+    #[test]
+    fn input_rejects_directories_special_files_and_oversized_pdfs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_input(dir.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        #[cfg(unix)]
+        {
+            let path = dir.path().join("special.pdf");
+            std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+            assert_eq!(
+                read_input(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let path = dir.path().join("oversize.pdf");
+        File::create(&path).unwrap().set_len(MAX_INPUT + 1).unwrap();
+        assert_eq!(
+            read_input(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn excerpt_fallback_decodes_only_flagged_codes_from_the_matching_font() {

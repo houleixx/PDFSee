@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "pdfsee"
-version = "1.1.38"
+version = "1.1.39"
 dependencies = [
  "ashpd",
  "bytemuck",
@@ -2428,6 +2428,7 @@ dependencies = [
  "wgpu",
  "windows-sys 0.59.0",
  "zbus",
+ "zeroize",
  "zip",
 ]
 
@@ -4240,6 +4241,12 @@ dependencies = [
  "syn 3.0.10",
  "synstructure",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
 
 [[package]]
 name = "zerotrie"

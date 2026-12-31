@@ -7,7 +7,7 @@ use std::time::Instant;
 
 pub(super) struct Task<'a> {
     path: PathBuf,
-    password: Option<String>,
+    password: Option<crate::pdf::Password>,
     existing: Vec<PathBuf>,
     context: egui::Context,
     cancelled: Arc<AtomicBool>,
@@ -56,8 +56,8 @@ impl<'a> Task<'a> {
             }
             // The render worker needs an independent PDFium document. Reuse the source
             // bytes instead of serializing the entire PDF again on the UI thread.
-            let document =
-                pdf::Document::from_snapshot(engine, bytes.clone(), password.as_deref())?;
+            let bytes = pdf::SharedBytes::from(bytes);
+            let document = pdf::Document::from_shared(engine, bytes.clone(), password.as_deref())?;
             if cancelled() {
                 return Ok(None);
             }
@@ -74,10 +74,10 @@ impl<'a> Task<'a> {
             if cancelled() {
                 return Ok(None);
             }
-            let has_seals = crate::watermark::InsertSeal::has_seals(&bytes);
+            let has_seals = crate::watermark::InsertSeal::has_seals(bytes.as_ref());
             let renderer = reader_render::Worker::start(
                 Arc::clone(engine),
-                bytes,
+                bytes.clone(),
                 password.clone(),
                 context.clone(),
             )
@@ -97,6 +97,7 @@ impl<'a> Task<'a> {
                 nearby_pages: 0..0,
                 pending_bookmark: None,
                 renderer,
+                render_bytes: bytes.into(),
                 full_render_failed: false,
                 last_scroll_time: f64::NEG_INFINITY,
                 last_fast_scroll: f64::NEG_INFINITY,
@@ -190,7 +191,7 @@ impl<'a> Reader<'a> {
         });
         let task = Task {
             path,
-            password: password.map(str::to_owned),
+            password: password.map(crate::pdf::Password::from),
             existing: self.documents.iter().map(|d| d.path.clone()).collect(),
             context: context.clone(),
             cancelled,
@@ -234,7 +235,7 @@ impl<'a> Reader<'a> {
                     self.password_prompt = Some(PasswordPrompt {
                         path,
                         incorrect,
-                        password: String::new(),
+                        password: Default::default(),
                         target: pending.target,
                     });
                 }

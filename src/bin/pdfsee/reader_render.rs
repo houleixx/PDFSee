@@ -191,8 +191,8 @@ pub struct Worker {
 impl Worker {
     pub fn start(
         engine: Arc<Pdfium>,
-        snapshot: Vec<u8>,
-        password: Option<String>,
+        snapshot: crate::pdf::SharedBytes,
+        password: Option<crate::pdf::Password>,
         context: egui::Context,
     ) -> io::Result<Self> {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
@@ -201,7 +201,8 @@ impl Worker {
         std::thread::Builder::new()
             .name("pdfsee-reader-render".into())
             .spawn(move || {
-                let document = Document::from_snapshot(&engine, snapshot, password.as_deref());
+                let document = Document::from_shared(&engine, snapshot, password.as_deref());
+                drop(password);
                 let (lock, wake) = &*background;
                 let mut served_hover = false;
                 let mut memory_checked: Option<Instant> = None;
@@ -496,7 +497,7 @@ mod tests {
         fixture.pages_mut().create_page_at_end(paper()).unwrap();
         let mut worker = Worker::start(
             Arc::clone(engine),
-            fixture.save_to_bytes().unwrap(),
+            fixture.save_to_bytes().unwrap().into(),
             None,
             egui::Context::default(),
         )

@@ -465,7 +465,7 @@ fn check_release(
 }
 
 fn request(url: &str, timeout: &str) -> Result<Vec<u8>, String> {
-    let mut command = curl();
+    let mut command = curl()?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

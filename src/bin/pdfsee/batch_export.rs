@@ -73,7 +73,7 @@ impl Request {
 pub fn start(
     engine: Arc<Pdfium>,
     snapshot: Vec<u8>,
-    password: Option<String>,
+    password: Option<crate::pdf::Password>,
     request: Request,
     context: egui::Context,
 ) -> Result<Job, String> {
@@ -162,17 +162,45 @@ fn export_directory(
         .max()
         .ok_or("Select at least one page.")?;
     let digits = (max_page + 1).to_string().len().max(2);
-    for &page in &request.pages {
-        render_one(document, page, progress)?
-            .save_with_format(
-                staging
-                    .path()
-                    .join(format!("page-{:0digits$}.png", page + 1)),
-                ImageFormat::Png,
-            )
-            .map_err(message)?;
-        progress.advance();
-    }
+    // No queued rasters. At most three encoders plus the render thread each
+    // hold one page (render_image caps the bitmap at 1800 x 2400).
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(3)
+        .min(request.pages.len());
+    std::thread::scope(|scope| -> Result<(), String> {
+        let mut encoders = Vec::new();
+        for _ in 0..workers {
+            let (send, receive) = std::sync::mpsc::sync_channel::<(DynamicImage, PathBuf)>(0);
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || -> Result<(), String> {
+                    for (image, path) in receive {
+                        progress.check()?;
+                        image
+                            .save_with_format(path, ImageFormat::Png)
+                            .map_err(message)?;
+                        progress.advance();
+                    }
+                    Ok(())
+                })
+                .map_err(message)?;
+            encoders.push((send, worker));
+        }
+        for (index, &page) in request.pages.iter().enumerate() {
+            let image = render_one(document, page, progress)?;
+            let path = staging
+                .path()
+                .join(format!("page-{:0digits$}.png", page + 1));
+            if encoders[index % workers].0.send((image, path)).is_err() {
+                break; // Join below to propagate the encoder's actual error.
+            }
+        }
+        for (send, worker) in encoders {
+            drop(send);
+            worker.join().map_err(|_| "PNG encoder failed.")??;
+        }
+        Ok(())
+    })?;
     progress.start_commit()?;
     publish_directory(staging.path(), destination).map_err(message)
 }
@@ -203,7 +231,7 @@ pub struct PageExport {
 pub fn start_page_export(
     engine: Arc<Pdfium>,
     snapshot: Vec<u8>,
-    password: Option<String>,
+    password: Option<crate::pdf::Password>,
     request: PageExport,
     context: egui::Context,
 ) -> Result<Job, String> {
@@ -298,7 +326,7 @@ pub struct SplitRequest {
 pub fn start_split(
     engine: Arc<Pdfium>,
     snapshot: Vec<u8>,
-    password: Option<String>,
+    password: Option<crate::pdf::Password>,
     request: SplitRequest,
     context: egui::Context,
 ) -> Result<Job, String> {

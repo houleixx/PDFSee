@@ -155,7 +155,7 @@ impl Package {
 
     fn download(&self, destination: &Path, progress: &Progress) -> Result<(), String> {
         self.download_with(destination, progress, Instant::now, |url, file, proxy| {
-            let mut command = curl();
+            let mut command = curl()?;
             command.args([
                 "--location",
                 "--max-redirs",
@@ -339,14 +339,33 @@ impl Package {
     }
 }
 
-pub fn curl() -> Command {
-    #[cfg(target_os = "macos")]
-    let executable = "/usr/bin/curl";
+pub fn curl() -> Result<Command, String> {
     #[cfg(windows)]
-    let executable = "curl.exe";
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let executable = "curl";
-
+    let executable = {
+        use std::os::windows::ffi::OsStringExt;
+        let mut directory = [0u16; 32768];
+        // SAFETY: the writable UTF-16 buffer has exactly the supplied capacity.
+        let len = unsafe {
+            windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+                directory.as_mut_ptr(),
+                directory.len() as u32,
+            )
+        } as usize;
+        if len == 0 || len >= directory.len() {
+            return Err(tr(
+                "Cannot locate Windows system directory.",
+                "无法定位 Windows 系统目录。",
+            )
+            .into());
+        }
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&directory[..len])).join("curl.exe")
+    };
+    #[cfg(not(windows))]
+    let executable = if Path::new("/usr/bin/curl").is_file() {
+        "/usr/bin/curl"
+    } else {
+        "/bin/curl"
+    };
     let mut command = Command::new(executable);
     command.args([
         "-q",
@@ -361,7 +380,7 @@ pub fn curl() -> Command {
         concat!("PDFSee/", env!("CARGO_PKG_VERSION")),
     ]);
     command.stdin(Stdio::null());
-    command
+    Ok(command)
 }
 
 fn message(error: impl std::fmt::Display) -> String {
@@ -372,6 +391,12 @@ fn message(error: impl std::fmt::Display) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn update_client_uses_an_absolute_system_path() {
+        let command = curl().unwrap();
+        assert!(Path::new(command.get_program()).is_absolute());
+    }
 
     #[test]
     #[ignore = "downloads a published package without installing it"]

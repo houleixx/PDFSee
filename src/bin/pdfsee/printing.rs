@@ -100,7 +100,7 @@ pub enum Destination {
 pub fn start(
     engine: Arc<Pdfium>,
     source: &Document<'_>,
-    password: Option<String>,
+    password: Option<crate::pdf::Password>,
     request: Request,
     destination: Destination,
     context: egui::Context,

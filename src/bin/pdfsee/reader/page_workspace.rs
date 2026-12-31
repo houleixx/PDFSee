@@ -179,19 +179,15 @@ impl Grid {
 
     fn begin_render(&mut self, ctx: &egui::Context, engine: &Arc<Pdfium>, open: &OpenDocument<'_>) {
         if self.worker.is_none() && self.render_error.is_none() {
-            let worker = open
-                .document
-                .reader_snapshot()
+            let worker = open.render_snapshot().and_then(|bytes| {
+                reader_render::Worker::start(
+                    Arc::clone(engine),
+                    bytes,
+                    open.password.clone(),
+                    ctx.clone(),
+                )
                 .map_err(|e| e.to_string())
-                .and_then(|bytes| {
-                    reader_render::Worker::start(
-                        Arc::clone(engine),
-                        bytes,
-                        open.password.clone(),
-                        ctx.clone(),
-                    )
-                    .map_err(|e| e.to_string())
-                });
+            });
             match worker {
                 Ok(worker) => self.worker = Some(worker),
                 Err(error) => self.render_error = Some(error),
