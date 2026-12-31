@@ -867,6 +867,65 @@ mod interaction_tests {
 
     #[test]
     #[ignore = "requires PDFium 7350"]
+    fn sidebar_tracks_scrollbar_before_mouse_release() {
+        let engine = pdf::test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drag.pdf");
+        fixture(engine, &path, &[500.; 40]);
+        let ctx = test_context();
+        let mut reader = Reader::new(Ok(engine), VecDeque::new(), None, &ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |reader: &mut Reader<'_>, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100., 750.),
+                    )),
+                    max_texture_side: Some(4096),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(reader, ctx, &mut frame),
+            );
+        };
+        draw(&mut reader, vec![]);
+        reader.open(&ctx, path, None);
+        let x = 1100. - reader.workspace_margin() as f32 - 3.;
+        let pos = egui::pos2(x, 300.);
+        for _ in 0..8 {
+            draw(&mut reader, vec![egui::Event::PointerMoved(pos)]);
+        }
+        draw(
+            &mut reader,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+        );
+        for y in [450., 630.] {
+            draw(
+                &mut reader,
+                vec![egui::Event::PointerMoved(egui::pos2(x, y))],
+            );
+            draw(&mut reader, vec![]);
+            draw(&mut reader, vec![]);
+            let open = &reader.documents[0];
+            let top = open.scroll_anchor.unwrap().0;
+            assert!(top > 5, "scrollbar did not move: {top}");
+            assert!(
+                (top..=top + 1).contains(&usize::from(open.page)),
+                "top {top}, active {}",
+                open.page
+            );
+            assert_eq!(open.navigation.visible_selection(), Some(open.page));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PDFium 7350"]
     fn scroll_preview_upgrades_and_reuses_screen_texture() {
         let engine = pdf::test_engine();
         let dir = tempfile::tempdir().unwrap();

@@ -141,6 +141,25 @@ pub fn fast_scroll(delta: f32, height: f32, dt: f32) -> bool {
     delta.abs() > height * dt.clamp(1.0 / 240.0, 0.1)
 }
 
+pub fn queue_background(
+    requests: &mut Vec<Request>,
+    preview: bool,
+    missing: impl Iterator<Item = u16>,
+    prefetch: impl Iterator<Item = Request>,
+) {
+    let mut thumbnails = missing.map(|page| Request {
+        page,
+        size: Size::Thumbnail,
+    });
+    // During motion, let one visible thumbnail progress before lookahead.
+    // The current viewport and predicted landing page are already queued.
+    if preview {
+        requests.extend(thumbnails.next());
+    }
+    requests.extend(prefetch);
+    requests.extend(thumbnails);
+}
+
 pub fn prefetch_pages(
     visible: std::ops::Range<usize>,
     forward: bool,
@@ -571,6 +590,35 @@ mod tests {
         assert!(motion.flinging);
         motion.projection(32., 800., 0.016);
         assert!(!motion.flinging);
+    }
+
+    #[test]
+    fn fast_scroll_keeps_visible_thumbnails_ahead_of_speculative_work() {
+        let active = Request {
+            page: 4,
+            size: Size::Compact,
+        };
+        let ahead = Request {
+            page: 5,
+            size: Size::Compact,
+        };
+        let mut requests = vec![active];
+        queue_background(&mut requests, true, 6..8, std::iter::once(ahead));
+        assert_eq!(
+            requests,
+            [
+                active,
+                Request {
+                    page: 6,
+                    size: Size::Thumbnail
+                },
+                ahead,
+                Request {
+                    page: 7,
+                    size: Size::Thumbnail
+                },
+            ]
+        );
     }
 
     #[test]

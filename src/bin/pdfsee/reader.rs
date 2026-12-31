@@ -708,7 +708,10 @@ impl<'engine> OpenDocument<'engine> {
             }
         }
         requests.extend(neighbors.filter(cached));
-        requests.extend(
+        reader_render::queue_background(
+            &mut requests,
+            preview,
+            self.navigation.missing_thumbnails(),
             reader_render::prefetch_pages(
                 visible.clone(),
                 self.scroll_forward,
@@ -717,17 +720,6 @@ impl<'engine> OpenDocument<'engine> {
             )
             .filter(|&page| page != active && Some(page) != predicted)
             .filter_map(missing_bitmap),
-        );
-        if preview {
-            return self.submit_render(context, engine, requests);
-        }
-        requests.extend(
-            self.navigation
-                .missing_thumbnails()
-                .map(|page| RenderRequest {
-                    page,
-                    size: RenderSize::Thumbnail,
-                }),
         );
         self.submit_render(context, engine, requests)
     }
@@ -6099,9 +6091,14 @@ impl eframe::App for Reader<'_> {
                                     .flatten()
                             })
                             .filter(|point| ui.clip_rect().contains(*point));
-                        let pointer_down = ui.input(|input| {
-                            input.pointer.any_down() || input.pointer.any_released()
-                        });
+                        // Keep a selection or annotation on its original page, but
+                        // let scrollbar and hand-tool drags update the sidebar live.
+                        let surface = ui.id();
+                        let page_id = |page: usize| surface.with(("pdf-page-surface", page));
+                        let active_id = page_id(active_page);
+                        let page_gesture_active = context.is_being_dragged(active_id)
+                            || context.drag_stopped_id() == Some(active_id)
+                            || press.is_some();
                         if scrolled && ui.input(|input| input.pointer.any_released()) {
                             context.request_repaint();
                         }
@@ -6117,7 +6114,7 @@ impl eframe::App for Reader<'_> {
                             && !jump
                             && !layout_changed
                             && scrolled
-                            && !pointer_down
+                            && !page_gesture_active
                         {
                             if self.page_layout == PageLayout::Single
                                 && viewport.bottom() >= stack.size.y - 1.0
@@ -6129,7 +6126,7 @@ impl eframe::App for Reader<'_> {
                         } else {
                             None
                         };
-                        if jump || (can_interact && !pointer_down) {
+                        if jump || (can_interact && !page_gesture_active) {
                             open.scroll_position = Some(viewport.top());
                         }
                         if let Some(page) = clicked_page.filter(|_| can_interact).or(scrolled_page)
@@ -6158,8 +6155,7 @@ impl eframe::App for Reader<'_> {
                                 stack.rect(page, width).translate(origin.to_vec2()),
                                 context.pixels_per_point(),
                             );
-                            let response =
-                                ui.interact(rect, ui.id().with(("pdf-page-surface", page)), sense);
+                            let response = ui.interact(rect, page_id(page), sense);
                             if can_interact {
                                 match open.page_tool {
                                     Some(

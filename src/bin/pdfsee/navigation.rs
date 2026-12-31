@@ -222,7 +222,11 @@ fn can_insert(path: &Path) -> bool {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
+// A 156 x 144 RGBA thumbnail uses at most 88 KiB.
+const THUMBNAIL_LIMIT: usize = 256;
+
 struct CachedThumbnail {
+    last_visible: u64,
     texture: Option<egui::TextureHandle>,
     stale: bool,
 }
@@ -232,6 +236,7 @@ pub struct Navigation {
     show_bookmarks: bool,
     bookmarks: Option<Vec<Bookmark>>,
     collapsed: BTreeSet<usize>,
+    frame: u64,
     thumbnails: BTreeMap<usize, CachedThumbnail>,
     layout: ThumbnailLayout,
     visible_thumbnails: std::ops::Range<usize>,
@@ -245,6 +250,7 @@ impl Default for Navigation {
             show_bookmarks: false,
             bookmarks: None,
             collapsed: BTreeSet::new(),
+            frame: 0,
             thumbnails: BTreeMap::new(),
             layout: ThumbnailLayout::default(),
             visible_thumbnails: 0..0,
@@ -261,6 +267,12 @@ impl Navigation {
         self.layout.offsets.clear();
         self.visible_thumbnails = 0..0;
         self.selected_thumbnail = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn visible_selection(&self) -> Option<u16> {
+        self.selected_thumbnail
+            .filter(|&page| self.visible_thumbnails.contains(&usize::from(page)))
     }
 
     pub fn missing_thumbnails(&self) -> impl Iterator<Item = u16> + '_ {
@@ -288,9 +300,22 @@ impl Navigation {
     }
 
     pub fn store_thumbnail(&mut self, page: u16, texture: Option<egui::TextureHandle>) {
+        let index = usize::from(page);
+        if self.thumbnails.len() >= THUMBNAIL_LIMIT && !self.thumbnails.contains_key(&index) {
+            let oldest = self
+                .thumbnails
+                .iter()
+                .filter(|(page, _)| !self.visible_thumbnails.contains(page))
+                .min_by_key(|(_, entry)| entry.last_visible)
+                .map(|(&page, _)| page);
+            if let Some(oldest) = oldest {
+                self.thumbnails.remove(&oldest);
+            }
+        }
         self.thumbnails.insert(
-            usize::from(page),
+            index,
             CachedThumbnail {
+                last_visible: self.frame,
                 texture,
                 stale: false,
             },
@@ -523,8 +548,10 @@ impl Navigation {
                     }
                 }
             }
-            let keep = visible.start.saturating_sub(4)..visible.end.saturating_add(4);
-            self.thumbnails.retain(|index, _| keep.contains(index));
+            self.frame += 1;
+            for (_, entry) in self.thumbnails.range_mut(visible.clone()) {
+                entry.last_visible = self.frame;
+            }
             for index in visible {
                 let thumbnail = self.thumbnail(index);
                 let size = egui::vec2(ui.available_width(), self.layout.height(index));
@@ -739,12 +766,29 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_cache_protects_visible_pages_at_capacity() {
+        let mut nav = Navigation::default();
+        nav.visible_thumbnails = 0..1;
+        for page in 0..=THUMBNAIL_LIMIT {
+            nav.store_thumbnail(page as u16, None);
+        }
+        assert_eq!(nav.thumbnails.len(), THUMBNAIL_LIMIT);
+        assert!(nav.thumbnails.contains_key(&0));
+        assert!(!nav.thumbnails.contains_key(&1));
+    }
+
+    #[test]
     fn long_document_jumps_only_request_visible_thumbnails() {
         let ctx = egui::Context::default();
         super::super::localization::install_fonts(&ctx);
         let mut nav = Navigation::default();
         let pages = [egui::vec2(1600., 900.), egui::vec2(595., 842.)].repeat(5000);
-        for page in [0, 8751, 9999, 3] {
+        let texture = ctx.load_texture(
+            "first-page",
+            egui::ColorImage::new([2, 2], egui::Color32::WHITE),
+            Default::default(),
+        );
+        for (step, page) in [0, 8751, 9999, 3, 0].into_iter().enumerate() {
             let _ = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -762,6 +806,11 @@ mod tests {
             assert!(nav.visible_thumbnails.contains(&usize::from(page)));
             assert!(nav.missing_thumbnails().count() <= 6);
             assert_eq!(nav.layout.offsets.len(), 10_001);
+            if step == 0 {
+                nav.store_thumbnail(0, Some(texture.clone()));
+            } else if page == 0 {
+                assert_eq!(nav.thumbnail(0).map(|t| t.id()), Some(texture.id()));
+            }
         }
     }
 
